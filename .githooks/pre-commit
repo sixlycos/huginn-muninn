@@ -1,0 +1,9 @@
+#!/bin/sh
+# Huginn & Muninn Pre-Commit Privacy & Secret Gate
+# Enable via: git config core.hooksPath .githooks
+set -e
+PY="python3"
+if ! command -v python3 >/dev/null 2>&1; then
+  PY="python"
+fi
+"$PY" -X utf8 scripts/privacy_audit.py --staged

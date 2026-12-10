@@ -1,0 +1,6 @@
+{
+  "inactive_days": 14,
+  "max_memory_lines": 200,
+  "max_memory_chars": 25000,
+  "archive_after_days": 14
+}

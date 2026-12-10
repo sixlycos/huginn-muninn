@@ -1,0 +1,34 @@
+# Local private memory, personal policies, and denylists (NEVER commit)
+.privacy-denylist.local
+policy.json
+*.local.json
+memory/
+.env
+.env.*
+
+# Runtime caches & telemetry
+**/telemetry/*.jsonl
+**/.cache/
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.lock
+**/*.holder.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Node / Orca generated artifacts
+node_modules/
+dist/
+.orca/types/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.tmp

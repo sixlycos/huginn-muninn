@@ -1,0 +1,65 @@
+{
+  "$comment": "Example Antigravity hooks.json wiring for Huginn & Muninn. Replace <PYTHON> and <MUNINN_BIN> via scripts/install.py.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_session_start.py --harness antigravity"
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_pre_invocation.py --harness antigravity"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_guard.py --harness antigravity"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness antigravity"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness antigravity --failure"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_stop.py --harness antigravity"
+          }
+        ]
+      }
+    ]
+  }
+}

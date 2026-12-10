@@ -1,0 +1,66 @@
+{
+  "manifestVersion": 2,
+  "id": "muninn-panel",
+  "name": "雾尼 Muninn",
+  "version": "7.3.0",
+  "description": "雾尼（Muninn）v7.3 产品负责人拍板操作台（Windows 原生版）：零额度查看待拍板事项与卡片背景、直接填结论落盘、一键划掉已办、或一键切项目拉起 AI 对话讨论与升级教训。",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "muninn-panel",
+        "title": "雾尼 Muninn",
+        "icon": "book",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "muninn.refresh",
+        "title": "雾尼：刷新记忆状态"
+      },
+      {
+        "id": "muninn.curateNow",
+        "title": "雾尼：立即触发一次记忆整理"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "muninn-status",
+        "text": "雾尼",
+        "icon": "book",
+        "tone": "neutral",
+        "tooltip": "雾尼记忆系统状态（点击刷新）",
+        "command": "muninn.refresh"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "notifications:show"
+    }
+  ]
+}

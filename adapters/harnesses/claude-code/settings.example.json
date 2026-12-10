@@ -1,0 +1,67 @@
+{
+  "$comment": "Example Claude Code settings.json snippet for Muninn hooks & MCP.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_session_start.py --harness claude"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_pre_invocation.py --harness claude"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_guard.py --harness claude"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness claude"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_stop.py --harness claude"
+          }
+        ]
+      }
+    ]
+  },
+  "mcpServers": {
+    "muninn": {
+      "command": "<PYTHON>",
+      "args": ["-X", "utf8", "<MUNINN_BIN>/muninn_mcp.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "MUNINN_MEMORY_ROOT": "<MEMORY_ROOT>"
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "framework": "nextjs",
+  "port": 3000,
+  "ready_path": "/api/health",
+  "dev_cmd": ["pnpm", "run", "dev"]
+}

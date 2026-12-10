@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "muninn": {
+      "command": "<PYTHON>",
+      "args": ["-X", "utf8", "<MUNINN_BIN>/muninn_mcp.py"],
+      "env": {
+        "PYTHONUTF8": "1",
+        "MUNINN_MEMORY_ROOT": "<MEMORY_ROOT>"
+      }
+    }
+  }
+}
