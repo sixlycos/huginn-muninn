@@ -397,7 +397,18 @@ def detect_repo(cwd: str | Path) -> dict[str, Any]:
         info["framework"] = "static"
         info["port"] = 4173
         serve_dir = str(root if (root / "index.html").exists() else (root / "public"))
-        info["dev_cmd"] = [get_python_exe(), "-X", "utf8", "-m", "http.server", "{port}", "--directory", serve_dir]
+        info["dev_cmd"] = [
+            get_python_exe(),
+            "-X",
+            "utf8",
+            "-m",
+            "http.server",
+            "{port}",
+            "--bind",
+            "127.0.0.1",
+            "--directory",
+            serve_dir,
+        ]
         return info
 
     if (root / "go.mod").exists():

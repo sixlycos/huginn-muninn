@@ -65,7 +65,8 @@ def probe_ready_fast_fail(
 
         conn: http.client.HTTPConnection | None = None
         try:
-            conn = http.client.HTTPConnection(open_host, port, timeout=2.5)
+            http_host = "[::1]" if open_host == "::1" else open_host
+            conn = http.client.HTTPConnection(http_host, port, timeout=2.5)
             conn.request("GET", path, headers={"User-Agent": "Huginn-Ready/3.2"})
             resp = conn.getresponse()
             last_status = resp.status

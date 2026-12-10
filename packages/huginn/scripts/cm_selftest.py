@@ -90,11 +90,12 @@ class Suite1CmBatch(BaseHuginnTest):
 
     def test_3_fail_fast_kills_slow_sibling_fast(self) -> None:
         py = cm_core.get_python_exe()
+        call_op = "& " if cm_core.IS_WINDOWS else ""
         t0 = time.monotonic()
         code, res = cm_batch.run_batch(
             [
-                f'fast::& "{py}" -c "import sys; sys.exit(1)"',
-                f'slow::& "{py}" -c "import time; time.sleep(8)"',
+                f'fast::{call_op}"{py}" -c "import sys; sys.exit(1)"',
+                f'slow::{call_op}"{py}" -c "import time; time.sleep(8)"',
             ],
             cwd=self.tmp,
             fail_fast=True,
@@ -107,7 +108,12 @@ class Suite1CmBatch(BaseHuginnTest):
 
     def test_4_grep_filter(self) -> None:
         py = cm_core.get_python_exe()
-        code, res = cm_batch.run_batch([f'p::& "{py}" -c "print(\'alpha\'); print(\'KEEP_ME\')"'], cwd=self.tmp, grep_pat="KEEP_ME")
+        call_op = "& " if cm_core.IS_WINDOWS else ""
+        code, res = cm_batch.run_batch(
+            [f'p::{call_op}"{py}" -c "print(\'alpha\'); print(\'KEEP_ME\')"'],
+            cwd=self.tmp,
+            grep_pat="KEEP_ME",
+        )
         self.assertEqual(code, 0)
         self.assertEqual(res["results"][0]["output"].strip(), "KEEP_ME")
 
