@@ -27,9 +27,24 @@ export function resolveMemoryRoot(opts?: {
   const workerDir = opts?.workerDir ?? __dirname
   const homeDir = opts?.homeDir ?? os.homedir()
 
+  let manifestMem = ''
+  try {
+    const manifestPath = path.join(
+      env.HUGINN_MUNINN_HOME?.trim() || path.join(homeDir, '.huginn-muninn'),
+      'install.json'
+    )
+    if (fs.existsSync(manifestPath)) {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'))
+      if (parsed?.memory_root) manifestMem = String(parsed.memory_root).trim()
+    }
+  } catch {
+    // ignore malformed manifest
+  }
+
   const candidates = [
     env.MUNINN_MEMORY_ROOT?.trim(),
     env.MEMORY_ROOT?.trim(),
+    manifestMem,
     env.HUGINN_MUNINN_HOME?.trim() ? path.join(env.HUGINN_MUNINN_HOME.trim(), 'memory') : '',
     env.AI_HQ_DIR?.trim() ? path.join(env.AI_HQ_DIR.trim(), 'memory') : '',
     path.resolve(workerDir, '..', '..', '..'),

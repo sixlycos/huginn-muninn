@@ -13,6 +13,11 @@ Invariants:
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+
 import argparse
 import datetime as dt
 import hashlib
@@ -350,7 +355,8 @@ def claim_next(memory_root: Path | None = None, now: float | None = None, skip_g
         ppaths = project_paths(proj)
         project_path = ppaths[0] if ppaths else ""
         py_exe = get_python_exe()
-        cur_script = str((root / ".config" / "bin" / "curator.py").resolve())
+        cand_cur = root / ".config" / "bin" / "curator.py"
+        cur_script = str((cand_cur if cand_cur.exists() else Path(__file__)).resolve())
 
         start_cmd = f'"{py_exe}" -X utf8 "{cur_script}" start --project {pdir} --cid {cid}'
         done_cmd = f'"{py_exe}" -X utf8 "{cur_script}" done --project {pdir} --cid {cid}'

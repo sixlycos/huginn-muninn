@@ -14,6 +14,11 @@ Enforces all 9 non-negotiable invariants before accepting a curator handoff:
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+
 import hashlib
 import re
 from pathlib import Path

@@ -10,6 +10,11 @@ Provides zero-token atomic actions invoked by local.muninn-panel worker:
 """
 from __future__ import annotations
 
+import sys as _sys
+from pathlib import Path as _Path
+if str(_Path(__file__).resolve().parent) not in _sys.path:
+    _sys.path.insert(0, str(_Path(__file__).resolve().parent))
+
 import argparse
 import datetime as dt
 import hashlib

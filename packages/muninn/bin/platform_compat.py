@@ -125,11 +125,26 @@ def get_hq_root() -> Path:
 get_ai_hq_root = get_hq_root
 
 
+def _read_install_manifest() -> dict[str, Any]:
+    p = get_hq_root() / "install.json"
+    try:
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+
 def get_memory_root() -> Path:
     for var in ("MUNINN_MEMORY_ROOT", "MEMORY_ROOT"):
         env = os.environ.get(var, "").strip()
         if env:
             return Path(env)
+    manifest_mem = str(_read_install_manifest().get("memory_root") or "").strip()
+    if manifest_mem:
+        return Path(manifest_mem)
     return get_hq_root() / "memory"
 
 

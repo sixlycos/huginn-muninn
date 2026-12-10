@@ -5,13 +5,17 @@ Cross-platform installer for Huginn & Muninn (macOS, Windows, Linux).
 Safe by default:
 - Supports --dry-run to preview all planned changes without writing anything.
 - Never overwrites existing user memory files (MEMORY.md, journal.md, policy.json, projects.json).
+- Writes ~/.huginn-muninn/install.json so all 5 Hooks, MCP, cm CLI, and Orca plugin resolve custom
+  --memory-root paths deterministically without shell-specific inline env prefixes.
 - Installs the `cm` CLI wrapper into ~/.local/bin (cm on POSIX; cm.cmd & cm.ps1 on Windows).
-- Initializes a starter memory vault under ~/.huginn-muninn/memory (or --memory-root).
-- Emits ready-to-paste harness config snippets with resolved paths for Antigravity, Claude Code, and Codex.
+- Links `huginn` and `muninn-curator` skills into ~/.agents/skills (POSIX symlink / Windows NTFS junction).
+- Initializes a starter memory vault, builds the initial SQLite FTS5 index, and emits ready-to-merge
+  harness config snippets for Antigravity, Claude Code, and Codex.
 """
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import stat
@@ -29,6 +33,11 @@ def _resolve_python() -> str:
     return shutil.which("python3") or shutil.which("python") or ("python" if IS_WINDOWS else "python3")
 
 
+def _hq_root() -> Path:
+    env = os.environ.get("HUGINN_MUNINN_HOME", "").strip()
+    return Path(env) if env else (Path.home() / ".huginn-muninn")
+
+
 def _write_or_log(path: Path, content: str, dry_run: bool, executable: bool = False) -> None:
     if dry_run:
         print(f"  [dry-run] write {path}")
@@ -39,6 +48,16 @@ def _write_or_log(path: Path, content: str, dry_run: bool, executable: bool = Fa
         mode = path.stat().st_mode
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     print(f"  [ok] wrote {path}")
+
+
+def write_install_manifest(hq_dir: Path, memory_root: Path, dry_run: bool) -> None:
+    manifest = {
+        "repo_root": str(REPO_ROOT),
+        "memory_root": str(memory_root),
+        "muninn_bin": str(REPO_ROOT / "packages" / "muninn" / "bin"),
+        "huginn_root": str(REPO_ROOT / "packages" / "huginn"),
+    }
+    _write_or_log(hq_dir / "install.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", dry_run)
 
 
 def install_cm_shims(bin_dir: Path, python_exe: str, memory_root: Path, dry_run: bool) -> None:
@@ -76,14 +95,45 @@ def install_cm_shims(bin_dir: Path, python_exe: str, memory_root: Path, dry_run:
         _write_or_log(bin_dir / "cm", sh_body, dry_run, executable=True)
 
 
-def init_memory_vault(memory_root: Path, dry_run: bool) -> None:
+def link_skills(skills_dir: Path, dry_run: bool) -> None:
+    print(f"\n[2/5] Linking Huginn & Muninn skills into {skills_dir}...")
+    pairs = [
+        ("huginn", REPO_ROOT / "packages" / "huginn"),
+        ("muninn-curator", REPO_ROOT / "packages" / "muninn" / "skill"),
+    ]
+    for name, target in pairs:
+        dst = skills_dir / name
+        if dst.exists() or dst.is_symlink():
+            print(f"  [skip] skill already present: {dst}")
+            continue
+        if dry_run:
+            kind = "junction" if IS_WINDOWS else "symlink"
+            print(f"  [dry-run] {kind} {dst} -> {target}")
+            continue
+        skills_dir.mkdir(parents=True, exist_ok=True)
+        if IS_WINDOWS:
+            res = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(dst), str(target)],
+                capture_output=True,
+                text=True,
+            )
+            if res.returncode == 0:
+                print(f"  [ok] linked NTFS junction {dst} -> {target}")
+            else:
+                shutil.copytree(target, dst)
+                print(f"  [ok] copied skill {dst} (junction fallback)")
+        else:
+            os.symlink(str(target), str(dst), target_is_directory=True)
+            print(f"  [ok] symlinked {dst} -> {target}")
+
+
+def init_memory_vault(memory_root: Path, python_exe: str, dry_run: bool) -> None:
     starter = REPO_ROOT / "templates" / "memory-starter"
-    print(f"\n[2/4] Initializing memory vault at {memory_root} (non-destructive)...")
+    print(f"\n[3/5] Initializing memory vault at {memory_root} (non-destructive)...")
     for src in sorted(starter.rglob("*")):
         if not src.is_file():
             continue
         rel = src.relative_to(starter)
-        # Strip .example from starter config templates on first init
         target_name = rel.name.replace(".example.json", ".json")
         dst = memory_root / rel.parent / target_name
         if dst.exists():
@@ -106,9 +156,19 @@ def init_memory_vault(memory_root: Path, dry_run: bool) -> None:
             shutil.copy2(curator_src, curator_dst)
             print(f"  [ok] created {curator_dst}")
 
-    if not dry_run and not (memory_root / ".git").exists() and shutil.which("git"):
-        subprocess.run(["git", "-C", str(memory_root), "init", "-b", "main"], capture_output=True)
-        print(f"  [ok] initialized local git repo in {memory_root}")
+    if not dry_run:
+        if not (memory_root / ".git").exists() and shutil.which("git"):
+            subprocess.run(["git", "-C", str(memory_root), "init", "-b", "main"], capture_output=True)
+            print(f"  [ok] initialized local git repo in {memory_root}")
+
+        # Build initial SQLite FTS5 index & hint-index.json immediately
+        sync_py = REPO_ROOT / "packages" / "muninn" / "bin" / "muninn_sync.py"
+        env = os.environ.copy()
+        env["MUNINN_MEMORY_ROOT"] = str(memory_root)
+        env["PYTHONUTF8"] = "1"
+        res = subprocess.run([python_exe, "-X", "utf8", str(sync_py), "--quiet", "--skip-git"], env=env, capture_output=True)
+        if res.returncode == 0:
+            print(f"  [ok] built initial SQLite FTS5 v5 index at {memory_root / '.config' / 'index.sqlite'}")
 
 
 def render_harness_snippets(memory_root: Path, python_exe: str, out_dir: Path, dry_run: bool) -> None:
@@ -116,7 +176,7 @@ def render_harness_snippets(memory_root: Path, python_exe: str, out_dir: Path, d
     py_posix = Path(python_exe).as_posix()
     mem_posix = memory_root.as_posix()
 
-    print(f"\n[3/4] Rendering harness config snippets into {out_dir}...")
+    print(f"\n[4/5] Rendering harness config snippets into {out_dir}...")
     src_root = REPO_ROOT / "adapters" / "harnesses"
     for src in sorted(src_root.rglob("*")):
         if not src.is_file():
@@ -133,7 +193,7 @@ def render_harness_snippets(memory_root: Path, python_exe: str, out_dir: Path, d
 
 
 def enable_repo_hooks(dry_run: bool) -> None:
-    print("\n[4/4] Configuring repository pre-commit privacy gate (.githooks)...")
+    print("\n[5/5] Configuring repository pre-commit privacy gate (.githooks)...")
     if dry_run:
         print(f"  [dry-run] git -C {REPO_ROOT} config core.hooksPath .githooks")
         return
@@ -146,7 +206,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Install Huginn & Muninn locally (macOS / Windows / Linux)")
     ap.add_argument(
         "--memory-root",
-        default=str(Path.home() / ".huginn-muninn" / "memory"),
+        default=str(_hq_root() / "memory"),
         help="Target directory for your private local Muninn memory vault",
     )
     ap.add_argument(
@@ -154,22 +214,34 @@ def main() -> int:
         default=str(Path.home() / ".local" / "bin"),
         help="Directory on PATH where the `cm` CLI shim will be installed",
     )
+    ap.add_argument(
+        "--skills-dir",
+        default=str(Path.home() / ".agents" / "skills"),
+        help="Agent skills directory where huginn & muninn-curator will be linked",
+    )
+    ap.add_argument("--no-link-skills", action="store_true", help="Skip linking skills into --skills-dir")
     ap.add_argument("--dry-run", action="store_true", help="Preview all actions without modifying disk")
     args = ap.parse_args()
 
     python_exe = _resolve_python()
+    hq_dir = _hq_root().resolve()
     memory_root = Path(os.path.expanduser(args.memory_root)).resolve()
     bin_dir = Path(os.path.expanduser(args.bin_dir)).resolve()
+    skills_dir = Path(os.path.expanduser(args.skills_dir)).resolve()
 
     print(f"Huginn & Muninn Installer ({sys.platform})")
     print(f"  Repo root   : {REPO_ROOT}")
     print(f"  Python      : {python_exe}")
+    print(f"  Home config : {hq_dir}")
     print(f"  Memory root : {memory_root}")
     print(f"  CLI bin dir : {bin_dir}")
 
-    print("\n[1/4] Installing `cm` CLI shim...")
+    print("\n[1/5] Writing install manifest & `cm` CLI shim...")
+    write_install_manifest(hq_dir, memory_root, args.dry_run)
     install_cm_shims(bin_dir, python_exe, memory_root, args.dry_run)
-    init_memory_vault(memory_root, args.dry_run)
+    if not args.no_link_skills:
+        link_skills(skills_dir, args.dry_run)
+    init_memory_vault(memory_root, python_exe, args.dry_run)
     render_harness_snippets(memory_root, python_exe, memory_root / ".config" / "rendered-harnesses", args.dry_run)
     enable_repo_hooks(args.dry_run)
 
