@@ -30,7 +30,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from platform_compat import canon_path, get_memory_root, get_orca_scratch_dir, get_receipt_dir, is_abs_path
+from platform_compat import (
+    canon_path,
+    get_memory_root,
+    get_orca_scratch_dir,
+    get_policy_file,
+    get_receipt_dir,
+    is_abs_path,
+)
 
 READ_ONLY_TOOLS = {
     "read_file",
@@ -252,8 +259,10 @@ def _detect_sandbox_mode(payload: dict[str, Any], state: dict[str, Any], cwd: st
         try:
             bdata = json.loads(bots_file.read_text(encoding="utf-8"))
             binfo = (bdata.get("bots") or {}).get(bot_name)
-            if isinstance(binfo, dict) and binfo.get("tier") in {"strict", "advisory"}:
-                return str(binfo["tier"]), ""
+            if isinstance(binfo, dict):
+                btier = str(binfo.get("tier") or binfo.get("sandbox") or "")
+                if btier in {"strict", "advisory"}:
+                    return btier, ""
         except Exception:
             pass
     return "", ""
@@ -266,7 +275,7 @@ def _file_sha256(path_str: str) -> str:
         return ""
 
 
-def _git_staged_files(cwd: str) -> list[str]:
+def _git_staged_files(cwd: str, include_unstaged_tracked: bool = False) -> list[str]:
     if not cwd or not Path(cwd).exists():
         return []
     try:
@@ -284,24 +293,52 @@ def _git_staged_files(cwd: str) -> list[str]:
             return []
         top = top_res.stdout.strip()
         res = subprocess.run(["git", "-C", top, "diff", "--cached", "--name-only"], **kwargs)
-        if res.returncode != 0:
-            return []
-        return [canon_path(os.path.join(top, ln.strip())) for ln in res.stdout.splitlines() if ln.strip()]
+        files = {canon_path(os.path.join(top, ln.strip())) for ln in (res.stdout or "").splitlines() if ln.strip()}
+        if include_unstaged_tracked:
+            res_u = subprocess.run(["git", "-C", top, "diff", "--name-only"], **kwargs)
+            if res_u.returncode == 0:
+                files.update(
+                    canon_path(os.path.join(top, ln.strip())) for ln in (res_u.stdout or "").splitlines() if ln.strip()
+                )
+        return sorted(files)
     except Exception:
         return []
 
 
-def _parse_commit_explicit_targets(seg: str, cwd: str) -> tuple[bool, list[str]]:
-    """Return (has_explicit_paths, list_of_canon_target_paths) for `git commit ... -- path1 path2`."""
-    from redlines_core import _safe_tokenize
+def _parse_git_commit_invocation(seg: str, cwd: str) -> tuple[str, bool, bool, list[str]]:
+    """
+    Parse a `git ... commit ...` segment.
+    Returns (effective_repo_cwd, commit_all_flag, has_explicit_paths, explicit_canon_paths).
+    """
+    from redlines_core import _peel_command_wrappers, _safe_tokenize
 
-    toks = _safe_tokenize(seg)
-    try:
-        c_idx = next(i for i, t in enumerate(toks) if t.lower() == "commit")
-    except StopIteration:
-        return False, []
+    toks = _peel_command_wrappers(_safe_tokenize(seg))
+    eff_cwd = cwd or os.getcwd()
+
+    # Scan global git flags before `commit` (e.g. `git -C /path/to/repo commit ...`)
+    c_idx = -1
+    i = 0
+    while i < len(toks):
+        low = toks[i].lower()
+        if low == "commit":
+            c_idx = i
+            break
+        if toks[i] == "-C" and i + 1 < len(toks):
+            cand = toks[i + 1]
+            eff_cwd = cand if is_abs_path(cand) else os.path.join(eff_cwd, cand)
+            i += 2
+            continue
+        if toks[i] in {"-c", "--git-dir", "--work-tree"} and i + 1 < len(toks):
+            i += 2
+            continue
+        i += 1
+
+    if c_idx == -1:
+        return eff_cwd, False, False, []
+
     rest = toks[c_idx + 1 :]
     explicit: list[str] = []
+    commit_all = False
     skip_next = False
     after_dd = False
     for tok in rest:
@@ -317,17 +354,25 @@ def _parse_commit_explicit_targets(seg: str, cwd: str) -> tuple[bool, list[str]]
         if tok in {"-m", "-F", "--file", "--author", "--date", "-c", "-C", "-t", "--template", "-S"}:
             skip_next = True
             continue
+        if tok == "--all" or (tok.startswith("-") and not tok.startswith("--") and "a" in tok[1:]):
+            commit_all = True
+            # Combined flag ending in `m` or `F` like `-am "msg"` consumes next token as message!
+            if tok[-1] in {"m", "F", "c", "C", "t", "S"}:
+                skip_next = True
+            continue
         if tok.startswith("-"):
+            if not tok.startswith("--") and len(tok) > 2 and tok[-1] in {"m", "F"}:
+                skip_next = True
             continue
         explicit.append(tok)
 
     if not explicit:
-        return False, []
+        return eff_cwd, commit_all, False, []
     out: list[str] = []
     for p in explicit:
-        full = p if is_abs_path(p) else os.path.join(cwd or os.getcwd(), p)
+        full = p if is_abs_path(p) else os.path.join(eff_cwd, p)
         out.append(canon_path(full))
-    return True, out
+    return eff_cwd, commit_all, True, out
 
 
 def _check_git_commit_gates(
@@ -348,8 +393,8 @@ def _check_git_commit_gates(
     if not edited and not ui_edited:
         return None
 
-    has_explicit, explicit_targets = _parse_commit_explicit_targets(seg, cwd)
-    staged = _git_staged_files(cwd)
+    eff_repo_cwd, commit_all, has_explicit, explicit_targets = _parse_git_commit_invocation(seg, cwd)
+    staged = _git_staged_files(eff_repo_cwd, include_unstaged_tracked=commit_all)
 
     if has_explicit:
         targets = set(explicit_targets)
@@ -501,18 +546,18 @@ def evaluate_pre_tool_use(
             if cp == rcp or cp.startswith(rcp + "/") or cp == tmp_ses or cp.startswith(tmp_ses + "/"):
                 append_friction("deny", "protected_vault_read", tool_name, memory_root=root)
                 return format_decision(harness, "deny", f"Blocked read access to protected Muninn vault: {cp}")
-            # Check optional Redline 12 private dirs
-            cfg_p = root / ".config" / "muninn.json"
-            if cfg_p.exists():
-                try:
-                    priv = json.loads(cfg_p.read_text(encoding="utf-8")).get("protected_private_dirs") or []
-                    for d in priv:
-                        dc = canon_path(d)
-                        if dc and (cp == dc or cp.startswith(dc + "/")):
-                            append_friction("deny", "redline_12_private_dir", tool_name, memory_root=root)
-                            return format_decision(harness, "deny", f"Redline 12: Protected private directory blocked: {cp}")
-                except Exception:
-                    pass
+            # Check private protected dirs from both policy.json and muninn.json
+            for cfg_p in (get_policy_file(root), root / ".config" / "muninn.json"):
+                if cfg_p.exists():
+                    try:
+                        priv = json.loads(cfg_p.read_text(encoding="utf-8")).get("protected_private_dirs") or []
+                        for d in priv:
+                            dc = canon_path(d)
+                            if dc and (cp == dc or cp.startswith(dc + "/")):
+                                append_friction("deny", "policy_private_dir", tool_name, memory_root=root)
+                                return format_decision(harness, "deny", f"Policy: Protected private directory blocked: {cp}")
+                    except Exception:
+                        pass
         return format_decision(harness, "allow")
 
     # Lazy import heavy modules only for mutating/shell/MCP tools
@@ -628,7 +673,7 @@ def evaluate_pre_tool_use(
                 append_friction("deny", "strict_bot_shell_blocked", tool_name, proj_name, proj_priv, root)
                 return format_decision(harness, "deny", "Strict read-only Bot sandbox only permits read-only inspection commands.")
         elif sandbox_mode == "curator":
-            if re.search(r"(?i)\b(curl|wget|invoke-webrequest|iwr|irm|agent-browser|playwright|chrome-devtools|git\s+(push|commit|reset|checkout|clean))\b", cmd):
+            if re.search(r"(?i)\b(curl|wget|invoke-webrequest|iwr|irm|agent-browser|playwright|chrome-devtools|git(?:\s+(?:-C\s+\S+|-c\s+\S+))*\s+(push|commit|reset|checkout|clean))\b", cmd):
                 append_friction("deny", "curator_shell_blocked", tool_name, proj_name, proj_priv, root)
                 return format_decision(harness, "deny", "Curator sandbox forbids network, browser, and git mutation commands.")
 

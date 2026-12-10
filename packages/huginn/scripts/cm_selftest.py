@@ -373,6 +373,32 @@ class Suite4CmCheck(BaseHuginnTest):
         self.assertEqual(code, 0)
         self.assertIsNone(cm_core.redlines_core.read_latest_verified_receipt("check", str(repo), receipt_dir=self.receipts))
 
+    def test_5_untracked_subdirectories_discovered_and_verified(self) -> None:
+        repo = self.tmp / "Space Untracked Repo"
+        repo.mkdir()
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "dev@example.com"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "dev"], capture_output=True)
+        (repo / "README.md").write_text("# init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], capture_output=True)
+
+        (repo / "pkg_new").mkdir()
+        (repo / "tests_new").mkdir()
+        (repo / "pkg_new" / "math_util.py").write_text("def mul(a, b): return a * b\n", encoding="utf-8")
+        (repo / "tests_new" / "test_math_util.py").write_text(
+            "import pathlib, sys, unittest\n"
+            "sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'pkg_new'))\n"
+            "from math_util import mul\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_mul(self): self.assertEqual(mul(3, 4), 12)\n",
+            encoding="utf-8",
+        )
+        code, res = cm_check.run_check(repo)
+        self.assertEqual(code, 0)
+        self.assertTrue(res["verified"])
+        self.assertIsNotNone(cm_core.redlines_core.read_latest_verified_receipt("check", str(repo), receipt_dir=self.receipts))
+
 
 # Suite 5: unslop_check (4 tests)
 class Suite5UnslopCheck(BaseHuginnTest):

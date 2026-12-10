@@ -283,7 +283,7 @@ def _split_top_level_chains(cmd: str) -> list[str]:
 
 def _safe_tokenize(seg: str) -> list[str]:
     """Tokenize a single shell segment without losing Windows backslashes."""
-    protected = re.sub(r"\\(?=[A-Za-z0-9_.\-])", lambda m: "\x00", seg)
+    protected = re.sub(r"\\(?=[A-Za-z0-9_.\-\s]|$)", lambda m: "\x00", seg)
     try:
         toks = shlex.split(protected, posix=True)
         return [t.replace("\x00", "\\") for t in toks]
@@ -294,12 +294,18 @@ def _safe_tokenize(seg: str) -> list[str]:
 
 
 def _extract_command_substitutions(seg: str) -> list[str]:
-    """Extract inner commands from $(...) blocks."""
+    """Extract inner commands from $(...) blocks and POSIX `...` backtick substitutions."""
     out: list[str] = []
     i = 0
     n = len(seg)
-    while i < n - 1:
-        if seg[i] == "$" and seg[i + 1] == "(":
+    in_sq = False
+    while i < n:
+        ch = seg[i]
+        if ch == "'" and (i == 0 or seg[i - 1] != "\\"):
+            in_sq = not in_sq
+            i += 1
+            continue
+        if not in_sq and ch == "$" and i + 1 < n and seg[i + 1] == "(":
             depth = 1
             j = i + 2
             while j < n and depth > 0:
@@ -314,8 +320,66 @@ def _extract_command_substitutions(seg: str) -> list[str]:
                     out.append(inner)
                 i = j
                 continue
+        if not in_sq and ch == "`":
+            j = seg.find("`", i + 1)
+            if j != -1:
+                inner_bt = seg[i + 1 : j].strip()
+                # Treat as command substitution when non-empty and contains command-like tokens
+                if inner_bt and re.search(r"[A-Za-z0-9_./\\-]+\s+\S+", inner_bt):
+                    out.append(inner_bt)
+                i = j + 1
+                continue
         i += 1
     return out
+
+
+def _peel_command_wrappers(toks: list[str]) -> list[str]:
+    """Strip leading VAR=val assignments and wrapper utilities (env, sudo, command, nohup, nice, time)."""
+    idx = 0
+    n = len(toks)
+    wrappers = {"env", "sudo", "command", "nohup", "nice", "time", "stdbuf"}
+    while idx < n:
+        tok = toks[idx]
+        # Leading KEY=VALUE assignment
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+            idx += 1
+            continue
+        head = Path(tok.strip("\"'")).name.lower()
+        if head in wrappers:
+            idx += 1
+            while idx < n:
+                flag = toks[idx]
+                if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", flag):
+                    idx += 1
+                    continue
+                if head == "sudo" and flag in {"-u", "-g", "-C", "-D", "-R", "-p"} and idx + 1 < n:
+                    idx += 2
+                    continue
+                if head == "env" and flag in {"-u", "-C", "-S"} and idx + 1 < n:
+                    idx += 2
+                    continue
+                if head == "nice" and flag == "-n" and idx + 1 < n:
+                    idx += 2
+                    continue
+                if flag.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+        break
+    return toks[idx:]
+
+
+def _decode_ps_encoded_command(b64_token: str) -> str:
+    """Decode PowerShell -EncodedCommand (UTF-16LE Base64); fail-closed on malformed payload."""
+    import base64
+
+    cleaned = b64_token.strip().strip("\"'")
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+        return raw.decode("utf-16le", errors="replace")
+    except Exception:
+        raise UnclosedQuoteRisk("Malformed PowerShell -EncodedCommand payload (fail-closed).")
 
 
 def unpack_command_segments(
@@ -323,8 +387,9 @@ def unpack_command_segments(
 ) -> list[tuple[str, str]]:
     """
     Unpack a command string into [(segment_text, effective_cwd), ...].
-    Recursively inspects sh/bash/zsh/cmd/powershell -c, python/node -c/-e, $(...),
-    and cm batch --cmd / cm server --check. Raises RecursionLimitExceeded past depth 3.
+    Recursively inspects sh/bash/zsh/cmd/powershell -c/-enc, wrappers (env/sudo/nohup),
+    python/node -c/-e, $(...), `...`, heredocs, and cm batch --cmd / cm server --check.
+    Raises RecursionLimitExceeded past depth 3.
     """
     if depth > MAX_UNPACK_DEPTH:
         raise RecursionLimitExceeded(f"Command nesting exceeded {MAX_UNPACK_DEPTH} layers.")
@@ -332,9 +397,16 @@ def unpack_command_segments(
     cur_cwd = canon_path(initial_cwd) if initial_cwd else ""
     results: list[tuple[str, str]] = []
 
+    # Extract multi-line heredoc bodies before line-splitting
+    for hd_m in re.finditer(r"<<-?\s*['\"]?([A-Za-z0-9_]+)['\"]?[^\n]*\n([\s\S]*?)\n\1(?:\s|$)", cmd):
+        hd_body = hd_m.group(2).strip()
+        if hd_body:
+            results.extend(unpack_command_segments(hd_body, cur_cwd, depth + 1))
+
     for seg in _split_top_level_chains(cmd):
         results.append((seg, cur_cwd))
-        toks = _safe_tokenize(seg)
+        raw_toks = _safe_tokenize(seg)
+        toks = _peel_command_wrappers(raw_toks)
         if not toks:
             continue
 
@@ -354,11 +426,16 @@ def unpack_command_segments(
 
         inner_payloads: list[str] = []
         if head in {"sh", "bash", "zsh", "dash", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe"}:
+            is_ps = head in {"pwsh", "powershell", "powershell.exe"}
             for idx, tok in enumerate(toks[1:], start=1):
                 low = tok.lower()
-                if low in {"-c", "/c", "-command", "-encodedcommand"} and idx + 1 < len(toks):
-                    inner_payloads.append(" ".join(toks[idx + 1 :]))
+                if is_ps and re.match(r"^-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)$", low) and idx + 1 < len(toks):
+                    inner_payloads.append(_decode_ps_encoded_command(toks[idx + 1]))
                     break
+                if low in {"-c", "/c", "-command"} or (is_ps and re.match(r"^-(?:c|co|com|comm|comma|comman|command)$", low)):
+                    if idx + 1 < len(toks):
+                        inner_payloads.append(" ".join(toks[idx + 1 :]))
+                        break
         elif head in {"python", "python.exe", "python3", "python3.exe", "py", "node", "node.exe"}:
             for idx, tok in enumerate(toks[1:], start=1):
                 if tok in {"-c", "-e", "--eval"} and idx + 1 < len(toks):
@@ -420,6 +497,12 @@ _EXFIL_PREFIXES = (
     + "AK" + r"IA[0-9A-Z]{16}"
 )
 
+# Matches `git` plus any global flags (`-C <dir>`, `-c k=v`, `--git-dir=...`, `--work-tree=...`, `--no-pager`) before subcommand
+GIT_CMD_PREFIX = (
+    r"git(?:\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)|-c\s+(?:\"[^\"]+\"|'[^']+'|\S+)|"
+    r"--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|--no-pager|--bare))*\s+"
+)
+
 CATASTROPHIC_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "root_fs_wipe",
@@ -449,7 +532,7 @@ CATASTROPHIC_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "git_stage_secret_file",
         re.compile(
-            r"(?i)\bgit\s+add\b[^\n]*(\s-[a-z]*f[a-z]*\s+[^\n]*\.env|"
+            r"(?i)\b" + GIT_CMD_PREFIX + r"add\b[^\n]*(\s-[a-z]*f[a-z]*\s+[^\n]*\.env|"
             r"\s[\"']?([^\s\"']*[/\\])?(\.env(\.[a-z0-9._-]+)?|credentials\.json|[^\s\"']+\.(pem|key))[\"']?(\s|$))"
         ),
         "Blocked staging secret/env/key file into Git (.env*, credentials.json, *.pem, *.key).",
@@ -466,7 +549,7 @@ CATASTROPHIC_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "git_commit_bypass_or_amend",
-        re.compile(r"(?i)\bgit\s+commit\b[^\n]*(\s--no-verify\b|\s-n\b|\s--amend\b)"),
+        re.compile(r"(?i)\b" + GIT_CMD_PREFIX + r"commit\b[^\n]*(\s--no-verify\b|\s-n\b|\s--amend\b)"),
         "Policy: git commit --amend / --no-verify (-n) is forbidden; create a new verified commit.",
     ),
 ]
@@ -474,13 +557,13 @@ CATASTROPHIC_RULES: list[tuple[str, re.Pattern[str], str]] = [
 ONE_WAY_DOOR_RULES: list[tuple[str, re.Pattern[str], str]] = [
     (
         "git_force_push",
-        re.compile(r"(?i)\bgit\s+push\b[^\n]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+[A-Za-z0-9_./-]+)"),
+        re.compile(r"(?i)\b" + GIT_CMD_PREFIX + r"push\b[^\n]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+[A-Za-z0-9_./-]+)"),
         "Irreversible Git force push detected. Confirm explicitly before rewriting remote history.",
     ),
     (
         "git_hard_reset",
         re.compile(
-            r"(?i)\bgit\s+(reset\s+--hard|clean\s+-[a-z]*f[a-z]*d|checkout\s+--\s+\.|branch\s+-D\s+(main|master)\b|stash\s+clear\b)"
+            r"(?i)\b" + GIT_CMD_PREFIX + r"(reset\s+--hard|clean\s+-[a-z]*f[a-z]*d|checkout\s+--\s+\.|branch\s+-D\s+(main|master)\b|stash\s+clear\b)"
         ),
         "Destructive Git state loss detected (reset --hard / clean -fd / branch -D main / stash clear).",
     ),
@@ -500,7 +583,7 @@ ONE_WAY_DOOR_RULES: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         "git_push_remote",
-        re.compile(r"(?i)\bgit\s+push\b"),
+        re.compile(r"(?i)\b" + GIT_CMD_PREFIX + r"push\b"),
         "Remote git push requires explicit user confirmation.",
     ),
     (
@@ -663,7 +746,7 @@ def check_command_segment(seg: str, effective_cwd: str) -> tuple[str, str, str] 
     # 4. Readonly / git commit message exemption for SQL words
     is_readonly_or_commit = bool(
         re.match(
-            r"(?i)^\s*(git\s+(grep|log|diff|show|status|commit)\b|rg\b|grep\b|select-string\b|get-content\b|cf\s+(cli\s+search|schema)\b)",
+            r"(?i)^\s*(" + GIT_CMD_PREFIX + r"(grep|log|diff|show|status|commit)\b|rg\b|grep\b|select-string\b|get-content\b|cf\s+(cli\s+search|schema)\b)",
             seg,
         )
     )

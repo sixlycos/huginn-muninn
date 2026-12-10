@@ -1,12 +1,12 @@
 {
-  "$comment": "Example Antigravity hooks.json wiring for Huginn & Muninn. Replace <PYTHON> and <MUNINN_BIN> via scripts/install.py.",
+  "$comment": "Example Antigravity hooks.json wiring for Huginn & Muninn. Rendered with real paths via scripts/install.py.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_session_start.py --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness antigravity"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_pre_invocation.py --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness antigravity"
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_guard.py --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness antigravity"
           }
         ]
       }
@@ -36,7 +36,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity"
           }
         ]
       }
@@ -46,7 +46,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness antigravity --failure"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity --failure"
           }
         ]
       }
@@ -56,7 +56,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_stop.py --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness antigravity"
           }
         ]
       }

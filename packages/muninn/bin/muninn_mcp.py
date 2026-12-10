@@ -33,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 # Keep startup footprint minimal: import lightweight platform helpers only
-from platform_compat import FileLock, atomic_write_text, get_memory_root
+from platform_compat import FileLock, atomic_write_text, canon_path, get_memory_root
 
 SERVER_INFO = {"name": "muninn", "version": "7.3.0-win"}
 PROTOCOL_VERSION = "2024-11-05"
@@ -161,8 +161,9 @@ class _ReadOnlyPool:
         if self._conn is not None and self._path == db_path and self._sig == sig:
             return self._conn
         self.close()
-        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"file:{db_path.as_posix()}?mode=ro", uri=True, timeout=10.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA query_only=ON")
         self._conn = conn
         self._sig = sig
@@ -183,17 +184,40 @@ class _ReadOnlyPool:
 _POOL = _ReadOnlyPool()
 
 
+_SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,80}$")
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    cc = canon_path(child)
+    pc = canon_path(parent).rstrip("/")
+    return bool(cc and pc and cc.startswith(pc + "/"))
+
+
+def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return max(lo, min(hi, int(val)))
+    except (ValueError, TypeError):
+        return default
+
+
 def _resolve_project_dir(project: str | None, memory_root: Path) -> str | None:
     if not project:
         return None
     from project_resolver import resolve_path
 
-    hit = resolve_path(project, memory_root=memory_root)
+    p_clean = str(project).strip()
+    hit = resolve_path(p_clean, memory_root=memory_root)
     if hit:
-        return str(hit.get("dir"))
-    cand = memory_root / "projects" / project
-    if cand.is_dir():
-        return project
+        hdir = str(hit.get("dir") or "")
+        if _SAFE_TOKEN_RE.match(hdir):
+            return hdir
+    if _SAFE_TOKEN_RE.match(p_clean):
+        projects_root = memory_root / "projects"
+        cand = projects_root / p_clean
+        if cand.is_dir() and _is_within(cand, projects_root):
+            return p_clean
     return None
 
 
@@ -240,7 +264,7 @@ def handle_tool(name: str, args: dict[str, Any], memory_root: Path | None = None
         if not q:
             return {"ok": False, "error": "query is required"}
         pdir = _resolve_project_dir(args.get("project"), root) if args.get("project") else None
-        limit = max(1, min(30, int(args.get("limit", 8))))
+        limit = _safe_int(args.get("limit"), 8, 1, 30)
         include_logs = bool(args.get("include_logs", True))
         dbp = index_db_path(root)
         if not dbp.exists():
@@ -269,16 +293,23 @@ def handle_tool(name: str, args: dict[str, Any], memory_root: Path | None = None
             if len(parts) < 2:
                 return {"ok": False, "error": f"Invalid card_id: {card_id}"}
             pdir = parts[0]
+            if not _SAFE_TOKEN_RE.match(pdir) or any(seg in {"", ".", ".."} or "\\" in seg for seg in parts[1:]):
+                return {"ok": False, "error": f"Invalid card_id path: {card_id}"}
+            proj_base = root / "projects" / pdir
             rest = "/".join(parts[1:])
             if rest == "MEMORY":
-                fp = root / "projects" / pdir / "MEMORY.md"
+                fp = proj_base / "MEMORY.md"
             elif rest == "journal":
-                fp = root / "projects" / pdir / "journal.md"
+                fp = proj_base / "journal.md"
             elif rest.startswith("archive/") or rest.startswith("modules/"):
-                fp = root / "projects" / pdir / f"{rest}.md"
+                if len(parts) != 3 or not _SAFE_TOKEN_RE.match(parts[2]):
+                    return {"ok": False, "error": f"Invalid card_id subpath: {card_id}"}
+                fp = proj_base / f"{rest}.md"
             else:
-                fp = root / "projects" / pdir / f"{rest}.md"
-            if not fp.exists():
+                if len(parts) != 2 or not _SAFE_TOKEN_RE.match(parts[1]):
+                    return {"ok": False, "error": f"Invalid card_id slug: {card_id}"}
+                fp = proj_base / f"{rest}.md"
+            if not _is_within(fp, proj_base) or not fp.exists():
                 return {"ok": False, "error": f"Card file not found: {card_id}"}
             raw = fp.read_text(encoding="utf-8", errors="replace")
             if rest == "MEMORY" and not args.get("include_auto_cards"):
@@ -429,8 +460,11 @@ def handle_tool(name: str, args: dict[str, Any], memory_root: Path | None = None
         action = str(args.get("action") or "")
         if not pdir or not slug:
             return {"ok": False, "error": "project and slug are required"}
-        fp = root / "projects" / pdir / f"{slug}.md"
-        if not fp.exists():
+        if not _SAFE_TOKEN_RE.match(slug):
+            return {"ok": False, "error": f"Invalid lesson slug: {slug}"}
+        proj_base = root / "projects" / pdir
+        fp = proj_base / f"{slug}.md"
+        if not _is_within(fp, proj_base) or not fp.exists():
             return {"ok": False, "error": f"Lesson card not found: {pdir}/{slug}.md"}
 
         today = dt.date.today().isoformat()

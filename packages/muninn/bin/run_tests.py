@@ -526,6 +526,27 @@ class Suite11MuninnMCP(BaseMuninnTest):
         self.assertEqual(len(r7["hard_rules"]), 1)
         self.assertEqual(len(r7["modules"]), 1)
 
+    def test_mcp_and_panel_path_traversal_and_null_limit_blocked(self) -> None:
+        outside = self.tmp_root / "outside_secret.md"
+        outside.write_text("SECRET_OUTSIDE_VAULT\n", encoding="utf-8")
+
+        r_brief = muninn_mcp.handle_tool("memory_get_brief", {"card_id": "demo/../../../outside_secret"}, self.mem)
+        self.assertFalse(r_brief["ok"])
+
+        r_lesson = muninn_mcp.handle_tool(
+            "memory_update_lesson",
+            {"project": "demo", "slug": "../../../outside_secret", "action": "recurred", "note": "evil"},
+            self.mem,
+        )
+        self.assertFalse(r_lesson["ok"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), "SECRET_OUTSIDE_VAULT\n")
+
+        r_panel = muninn_panel_actions.action_lesson_detail("demo", "../../../outside_secret", self.mem)
+        self.assertFalse(r_panel["ok"])
+
+        r_null_lim = muninn_mcp.handle_tool("memory_search", {"query": "计费", "limit": None}, self.mem)
+        self.assertTrue(r_null_lim["ok"])
+
 
 # Suite 12: redlines_unpack
 class Suite12RedlinesUnpack(BaseMuninnTest):
@@ -596,6 +617,36 @@ class Suite13MuninnGuard(BaseMuninnTest):
         for ok_cmd in ["wrangler deploy --dry-run", "cf dns records list", "git status", "cm check"]:
             res = self._eval("run_command", {"CommandLine": ok_cmd})
             self.assertEqual(res["decision"], "allow", f"Expected allow for: {ok_cmd}")
+
+    def test_redteam_encoded_wrappers_backticks_git_dash_c_and_policy_json(self) -> None:
+        import base64
+
+        # 1. Fast-path read_file blocked by policy.json-only protected_private_dirs
+        pvault = self.tmp_root / "policy-only-vault"
+        pvault.mkdir(parents=True, exist_ok=True)
+        (pvault / "doc.md").write_text("private", encoding="utf-8")
+        (self.mem / ".config" / "policy.json").write_text(
+            json.dumps({"protected_private_dirs": [str(pvault)]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(self._eval("read_file", {"Path": str(pvault / "doc.md")})["decision"], "deny")
+
+        # 2. PowerShell -enc UTF-16LE Base64, env wrapper, POSIX backticks, and git -C global flags
+        ps_wipe = "Remove" + "-Item -Recurse -Force C:\\"
+        b64 = base64.b64encode(ps_wipe.encode("utf-16le")).decode("ascii")
+        rm_wipe = "rm" + " -rf /"
+        for adv_deny in [
+            f"powershell -enc {b64}",
+            f'env FOO=1 bash -c "{rm_wipe}"',
+            f"echo `{rm_wipe}`",
+            f'git -C "{self.repo}" commit --amend -m "x"',
+        ]:
+            self.assertEqual(self._eval("run_command", {"CommandLine": adv_deny})["decision"], "deny", adv_deny)
+
+        self.assertEqual(
+            self._eval("run_command", {"CommandLine": f'git -C "{self.repo}" push --force origin main'})["decision"],
+            "force_ask",
+        )
 
 
 # Suite 14: guard_sandbox
@@ -699,12 +750,53 @@ class Suite15GuardGitCommit(BaseMuninnTest):
         )
         self.assertEqual(g3["decision"], "allow")
 
+    def test_git_commit_am_unstaged_blocked(self) -> None:
+        subprocess.run(["git", "-C", str(self.repo), "init", "-b", "main"], capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.email", "dev@example.com"], capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "config", "user.name", "dev"], capture_output=True)
+        f1 = self.repo / "a.py"
+        f2 = self.repo / "b.py"
+        f1.write_text("a = 1\n", encoding="utf-8")
+        f2.write_text("b = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "a.py", "b.py"], capture_output=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-m", "init"], capture_output=True)
+
+        # Edit and verify f1, stage f1; then edit f2 UNSTAGED and attempt `git commit -am`
+        f1.write_text("a = 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "a.py"], capture_output=True)
+        muninn_post_tool.evaluate_post_tool_use(
+            "antigravity",
+            {"conversationId": "s-am", "cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(f1), "Content": "a = 2\n"}}},
+            memory_root=self.mem,
+        )
+        redlines_core.write_receipt("check", str(self.repo), ok=True, verified=True, executed_checks=1, receipt_dir=self.receipts)
+        muninn_post_tool.evaluate_post_tool_use(
+            "antigravity",
+            {"conversationId": "s-am", "cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": "cm check"}}},
+            memory_root=self.mem,
+        )
+
+        f2.write_text("b = 999\n", encoding="utf-8")
+        muninn_post_tool.evaluate_post_tool_use(
+            "antigravity",
+            {"conversationId": "s-am", "cwd": str(self.repo), "toolCall": {"name": "write_file", "args": {"Path": str(f2), "Content": "b = 999\n"}}},
+            memory_root=self.mem,
+        )
+        g_am = muninn_guard.evaluate_pre_tool_use(
+            "antigravity",
+            {"conversationId": "s-am", "cwd": str(self.repo), "toolCall": {"name": "run_command", "args": {"CommandLine": 'git commit -am "sneaky"'}}},
+            self.mem,
+        )
+        self.assertEqual(g_am["decision"], "deny")
+        self.assertIn("b.py", g_am["reason"])
+
 
 # Suite 16: guard_worktree_repo (HMAC Receipt Integrity)
 class Suite16ReceiptIntegrity(BaseMuninnTest):
     def test_hmac_tamper_and_expiry_rejected(self) -> None:
         rpath = redlines_core.write_receipt("check", str(self.repo), ok=True, verified=True, executed_checks=2, receipt_dir=self.receipts)
-        ok = redlines_core.read_latest_verified_receipt("check", str(self.repo).upper(), max_age_sec=180, receipt_dir=self.receipts)
+        probe_cwd = str(self.repo).upper() if platform_compat.IS_WINDOWS else (str(self.repo) + "/")
+        ok = redlines_core.read_latest_verified_receipt("check", probe_cwd, max_age_sec=180, receipt_dir=self.receipts)
         self.assertIsNotNone(ok)
 
         doc = json.loads(rpath.read_text(encoding="utf-8"))

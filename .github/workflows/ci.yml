@@ -34,5 +34,7 @@ jobs:
       - name: Run Huginn 7-suite self-test
         run: python -X utf8 packages/huginn/scripts/cm_selftest.py
 
-      - name: Dry-run cross-platform installer
-        run: python -X utf8 scripts/install.py --dry-run
+      - name: Dry-run cross-platform installer & doctor
+        run: |
+          python -X utf8 scripts/install.py --dry-run
+          python -X utf8 scripts/install.py --doctor

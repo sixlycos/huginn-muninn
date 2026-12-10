@@ -1,12 +1,12 @@
 {
-  "$comment": "Example Claude Code settings.json snippet for Muninn hooks & MCP.",
+  "$comment": "Example Claude Code settings.json snippet for Muninn hooks & MCP. Rendered with real paths via scripts/install.py.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_session_start.py --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness claude"
           }
         ]
       }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_pre_invocation.py --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness claude"
           }
         ]
       }
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_guard.py --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness claude"
           }
         ]
       }
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_post_tool.py --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude"
           }
         ]
       }
@@ -48,7 +48,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "<PYTHON> -X utf8 <MUNINN_BIN>/muninn_stop.py --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness claude"
           }
         ]
       }

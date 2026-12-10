@@ -202,6 +202,39 @@ def enable_repo_hooks(dry_run: bool) -> None:
         print("  [ok] core.hooksPath -> .githooks")
 
 
+def run_doctor(memory_root: Path, bin_dir: Path) -> int:
+    import sqlite3
+
+    checks: list[tuple[str, bool, str]] = []
+    py_ok = sys.version_info >= (3, 10)
+    checks.append(("python_version", py_ok, sys.version.split()[0]))
+
+    fts_ok = False
+    try:
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE VIRTUAL TABLE _fts_probe USING fts5(body)")
+        con.close()
+        fts_ok = True
+    except Exception as exc:
+        checks.append(("sqlite_fts5", False, str(exc)))
+    if fts_ok:
+        checks.append(("sqlite_fts5", True, f"SQLite {sqlite3.sqlite_version} FTS5 enabled"))
+
+    git_path = shutil.which("git")
+    checks.append(("git_cli", bool(git_path), git_path or "missing"))
+
+    cm_shim = (bin_dir / "cm.cmd") if IS_WINDOWS else (bin_dir / "cm")
+    cm_on_path = shutil.which("cm")
+    checks.append(("cm_shim", cm_shim.exists() or bool(cm_on_path), str(cm_on_path or cm_shim)))
+
+    checks.append(("memory_vault", (memory_root / ".config").is_dir(), str(memory_root)))
+    checks.append(("fts5_index", (memory_root / ".config" / "index.sqlite").exists(), "index.sqlite"))
+
+    all_ok = all(ok for _, ok, _ in checks[:3])
+    print(json.dumps({"ok": all_ok, "checks": [{"name": n, "ok": o, "detail": d} for n, o, d in checks]}, indent=2))
+    return 0 if all_ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Install Huginn & Muninn locally (macOS / Windows / Linux)")
     ap.add_argument(
@@ -220,6 +253,7 @@ def main() -> int:
         help="Agent skills directory where huginn & muninn-curator will be linked",
     )
     ap.add_argument("--no-link-skills", action="store_true", help="Skip linking skills into --skills-dir")
+    ap.add_argument("--doctor", action="store_true", help="Check Python, SQLite FTS5, git, cm shim, and vault health")
     ap.add_argument("--dry-run", action="store_true", help="Preview all actions without modifying disk")
     args = ap.parse_args()
 
@@ -228,6 +262,9 @@ def main() -> int:
     memory_root = Path(os.path.expanduser(args.memory_root)).resolve()
     bin_dir = Path(os.path.expanduser(args.bin_dir)).resolve()
     skills_dir = Path(os.path.expanduser(args.skills_dir)).resolve()
+
+    if args.doctor:
+        return run_doctor(memory_root, bin_dir)
 
     print(f"Huginn & Muninn Installer ({sys.platform})")
     print(f"  Repo root   : {REPO_ROOT}")

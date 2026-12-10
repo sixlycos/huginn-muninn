@@ -58,13 +58,14 @@ def probe_ready_fast_fail(
                 "ms": int((time.monotonic() - t0) * 1000),
             }
 
-        if not cm_core.is_port_open(port):
+        open_host = cm_core.resolve_loopback_host(port)
+        if not open_host:
             time.sleep(0.25)
             continue
 
         conn: http.client.HTTPConnection | None = None
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.5)
+            conn = http.client.HTTPConnection(open_host, port, timeout=2.5)
             conn.request("GET", path, headers={"User-Agent": "Huginn-Ready/3.2"})
             resp = conn.getresponse()
             last_status = resp.status
@@ -208,9 +209,10 @@ def run_server(
                 )
                 return 1, {"ok": False, "framework": info["framework"], "reused": reused, "port": active_port, **ready}
 
-            # Probe requested routes
+            # Probe requested routes (supports both IPv4 127.0.0.1 and IPv6 [::1] dev servers)
+            url_host = cm_core.loopback_url_host(active_port)
             full_urls = [
-                r if r.startswith("http") else f"http://127.0.0.1:{active_port}{r if r.startswith('/') else '/' + r}"
+                r if r.startswith("http") else f"http://{url_host}:{active_port}{r if r.startswith('/') else '/' + r}"
                 for r in route_list
             ]
             http_code, http_res = cm_batch.run_http(full_urls, check_seo=check_seo)

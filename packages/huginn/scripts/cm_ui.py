@@ -244,7 +244,8 @@ def _resolve_target_url(target: str, cwd: str | Path, port: int | None) -> str:
         return t
     if re.match(r"^\d{2,5}(?:/.*)?$", t):
         p_part, _, rest = t.partition("/")
-        return f"http://127.0.0.1:{p_part}/{rest}"
+        uhost = cm_core.loopback_url_host(int(p_part))
+        return f"http://{uhost}:{p_part}/{rest}"
     route = t if t.startswith("/") else f"/{t}"
     use_port = port
     if not use_port:
@@ -253,7 +254,8 @@ def _resolve_target_url(target: str, cwd: str | Path, port: int | None) -> str:
             use_port = int(running["port"])
         else:
             use_port = int(cm_core.detect_repo(cwd).get("port", 3000))
-    return f"http://127.0.0.1:{use_port}{route}"
+    uhost = cm_core.loopback_url_host(int(use_port))
+    return f"http://{uhost}:{use_port}{route}"
 
 
 def _capture_with_agent_browser(

@@ -81,10 +81,23 @@ def _best_markdown_section(body: str, query_text: str) -> str:
     return best_sec if best_score >= 3 else body
 
 
+_SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-]{0,80}$")
+
+
+def _within_dir(target: Path, parent: Path) -> bool:
+    tc = canon_path(target)
+    pc = canon_path(parent).rstrip("/")
+    return bool(tc and pc and tc.startswith(pc + "/"))
+
+
 def _read_card_file(mem_dir: Path, ref: str) -> tuple[str, str, str] | None:
     slug = ref.strip().strip("`")
+    if not _SAFE_SLUG_RE.match(slug):
+        return None
     if slug.startswith("module-"):
         mod_slug = slug[len("module-") :]
+        if not _SAFE_SLUG_RE.match(mod_slug):
+            return None
         fp = mem_dir / "modules" / f"{mod_slug}.md"
     else:
         fp = mem_dir / f"{slug}.md"
@@ -92,7 +105,7 @@ def _read_card_file(mem_dir: Path, ref: str) -> tuple[str, str, str] | None:
             fp2 = mem_dir / "modules" / f"{slug}.md"
             if fp2.exists():
                 fp = fp2
-    if not fp.exists():
+    if not _within_dir(fp, mem_dir) or not fp.exists():
         return None
     raw = fp.read_text(encoding="utf-8", errors="replace")
     fm, body = parse_frontmatter(raw)
@@ -106,6 +119,10 @@ def action_detail(
     refs: list[str] | None = None,
     memory_root: Path | None = None,
 ) -> dict[str, Any]:
+    if not _SAFE_SLUG_RE.match(str(project_dir or "")):
+        return {"ok": False, "error": f"Invalid project identifier: {project_dir}", "cards": []}
+    if not _SAFE_SLUG_RE.match(str(project_dir or "")):
+        return {"ok": False, "error": f"Invalid project identifier: {project_dir}"}
     root = memory_root or get_memory_root()
     mem_dir = root / "projects" / project_dir
     ref_list = list(refs or [])
@@ -156,10 +173,14 @@ def action_detail(
 
 
 def action_lesson_detail(project_dir: str, slug: str, memory_root: Path | None = None) -> dict[str, Any]:
+    if not _SAFE_SLUG_RE.match(str(project_dir or "")) or not _SAFE_SLUG_RE.match(str(slug or "")):
+        return {"ok": False, "error": f"Invalid project or lesson slug: {project_dir}/{slug}"}
+    if not _SAFE_SLUG_RE.match(str(project_dir or "")):
+        return {"ok": False, "error": f"Invalid project identifier: {project_dir}"}
     root = memory_root or get_memory_root()
     mem_dir = root / "projects" / project_dir
     fp = mem_dir / f"{slug}.md"
-    if not fp.exists():
+    if not _within_dir(fp, mem_dir) or not fp.exists():
         return {"ok": False, "error": f"Lesson card not found: {project_dir}/{slug}.md"}
     fm, body = parse_frontmatter(fp.read_text(encoding="utf-8", errors="replace"))
     projs = load_projects_registry(root)
@@ -293,6 +314,8 @@ def action_resolve(
     if mode == "decide" and not (decision_text or "").strip():
         return {"ok": False, "error": "Decision text cannot be empty."}
 
+    if not _SAFE_SLUG_RE.match(str(project_dir or "")):
+        return {"ok": False, "error": f"Invalid project identifier: {project_dir}"}
     root = memory_root or get_memory_root()
     mem_dir = root / "projects" / project_dir
     mp = mem_dir / "MEMORY.md"

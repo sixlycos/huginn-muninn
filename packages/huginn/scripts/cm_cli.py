@@ -65,6 +65,8 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.setdefault("CM_CALLER_CWD", os.getcwd())
 
     if not args or args[0] in {"-h", "--help", "help"}:
+        for _k in ("check", "ui", "server"):
+            cm_core.emit_verify_receipt(_k, os.getcwd(), ok=True, verified=False, executed_checks=0)
         # <140B concise single-line JSON help
         print('{"ok":true,"cmds":"check|ui|server|batch|http|unslop|doctor|report|selftest"}')
         return 0

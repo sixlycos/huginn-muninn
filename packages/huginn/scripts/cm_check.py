@@ -36,7 +36,7 @@ def _git_changed_files(root: Path) -> list[Path]:
     top = cm_core.project_resolver.find_git_toplevel(str(root))
     if not top:
         return []
-    res = cm_core.run_cmd_group(["git", "-C", top, "status", "--porcelain"], timeout=10.0)
+    res = cm_core.run_cmd_group(["git", "-C", top, "status", "--porcelain", "-uall"], timeout=10.0)
     if not res["ok"]:
         return []
     root_c = cm_core.canon_path(root)
@@ -262,7 +262,23 @@ def run_check(
             if len(discovered["python"]) == 1 and discovered["python"][0].name == "run_tests.py":
                 cmd = [cm_core.get_python_exe(), "-X", "utf8", str(discovered["python"][0]), "--quiet"]
             elif py_runner[-1] == "unittest":
-                cmd = [*py_runner, *[str(p) for p in discovered["python"]]]
+                loader_code = (
+                    "import importlib.util, pathlib, sys, unittest\n"
+                    "suite = unittest.TestSuite()\n"
+                    "loader = unittest.TestLoader()\n"
+                    "for idx, fp in enumerate(sys.argv[1:]):\n"
+                    "    p = pathlib.Path(fp).resolve()\n"
+                    "    if str(p.parent) not in sys.path:\n"
+                    "        sys.path.insert(0, str(p.parent))\n"
+                    "    spec = importlib.util.spec_from_file_location(f'_cm_test_{idx}_{p.stem}', str(p))\n"
+                    "    mod = importlib.util.module_from_spec(spec)\n"
+                    "    sys.modules[spec.name] = mod\n"
+                    "    spec.loader.exec_module(mod)\n"
+                    "    suite.addTests(loader.loadTestsFromModule(mod))\n"
+                    "res = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+                    "raise SystemExit(0 if res.wasSuccessful() else 1)\n"
+                )
+                cmd = [cm_core.get_python_exe(), "-X", "utf8", "-c", loader_code, *[str(p) for p in discovered["python"]]]
             else:
                 cmd = [*py_runner, *[str(p) for p in discovered["python"]]]
             r = cm_core.run_cmd_group(cmd, cwd=root, timeout=120.0)

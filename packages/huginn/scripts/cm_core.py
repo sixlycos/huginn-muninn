@@ -443,7 +443,31 @@ def unregister_server_port(port: int) -> None:
         pass
 
 
-def is_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.25) -> bool:
+def resolve_loopback_host(port: int, timeout: float = 0.25) -> str | None:
+    """Return '127.0.0.1' or '::1' if port is open on either IPv4 or IPv6 loopback, else None."""
+    for family, addr, label in (
+        (socket.AF_INET, ("127.0.0.1", int(port)), "127.0.0.1"),
+        (socket.AF_INET6, ("::1", int(port), 0, 0), "::1"),
+    ):
+        try:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(timeout)
+                s.connect(addr)
+                return label
+        except OSError:
+            continue
+    return None
+
+
+def loopback_url_host(port: int) -> str:
+    """Return URL-formatted loopback host ('127.0.0.1' or '[::1]') matching the active listener."""
+    h = resolve_loopback_host(port)
+    return "[::1]" if h == "::1" else "127.0.0.1"
+
+
+def is_port_open(port: int, host: str | None = None, timeout: float = 0.25) -> bool:
+    if host is None:
+        return resolve_loopback_host(port, timeout=timeout) is not None
     try:
         with socket.create_connection((host, int(port)), timeout=timeout):
             return True
