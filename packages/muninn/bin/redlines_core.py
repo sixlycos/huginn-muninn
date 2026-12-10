@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from platform_compat import (
+    IS_WINDOWS,
     atomic_write_json,
     canon_path,
     decode_file_uri,
@@ -48,6 +49,7 @@ def protected_state_paths() -> list[str]:
         canon_path(get_receipt_dir()),
         canon_path(mem_cfg / ".tmp" / "agy-sessions"),
         canon_path(mem_cfg / ".tmp" / "agy-mod-state"),
+        canon_path(mem_cfg / ".tmp" / "wt-ledgers"),
     ]
     return [p for p in paths if p]
 
@@ -94,27 +96,66 @@ def cwd_tag(target_cwd: str) -> str:
     return hashlib.sha1(cp.encode("utf-8")).hexdigest()[:12]
 
 
-def _ensure_receipt_key(receipt_dir: Path | None = None) -> bytes:
-    rdir = receipt_dir or get_receipt_dir()
+def _harden_receipt_dir_acl(rdir: Path) -> None:
     rdir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(rdir, 0o700)
-    except OSError:
-        pass
+    if IS_WINDOWS:
+        marker = rdir / ".dacl_locked"
+        if not marker.exists():
+            user = os.environ.get("USERNAME", "").strip()
+            if user:
+                try:
+                    import subprocess
+
+                    res = subprocess.run(
+                        ["icacls", str(rdir), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"],
+                        capture_output=True,
+                        timeout=5,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                    if res.returncode == 0:
+                        marker.write_text("1\n", encoding="utf-8")
+                except Exception:
+                    pass
+    else:
+        try:
+            os.chmod(rdir, 0o700)
+        except OSError:
+            pass
+
+
+def _ensure_receipt_key(receipt_dir: Path | None = None) -> bytes:
+    from platform_compat import FileLock
+
+    rdir = receipt_dir or get_receipt_dir()
+    _harden_receipt_dir_acl(rdir)
     key_file = rdir / ".key"
     if key_file.exists():
         raw = key_file.read_bytes()
         if len(raw) >= 32:
             return raw[:32]
-    key = secrets.token_bytes(32)
-    tmp = rdir / f".key.{os.getpid()}.tmp"
-    tmp.write_bytes(key)
-    try:
-        os.chmod(tmp, 0o600)
-    except OSError:
-        pass
-    os.replace(tmp, key_file)
-    return key
+
+    with FileLock(rdir / ".key.lock", timeout=5.0):
+        if key_file.exists():
+            raw = key_file.read_bytes()
+            if len(raw) >= 32:
+                return raw[:32]
+        key = secrets.token_bytes(32)
+        tmp = rdir / f".key.{os.getpid()}.tmp"
+        tmp.write_bytes(key)
+        if not IS_WINDOWS:
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp, key_file)
+        return key
+
+
+def compute_tree_fingerprint(file_hashes: dict[str, str]) -> str:
+    if not file_hashes:
+        return ""
+    items = "\n".join(f"{canon_path(k)}:{v}" for k, v in sorted(file_hashes.items()) if k and v)
+    return hashlib.sha256(items.encode("utf-8")).hexdigest()
 
 
 def sign_payload(payload: dict[str, Any], key: bytes) -> str:
@@ -131,27 +172,81 @@ def write_receipt(
     verified: bool,
     executed_checks: int = 0,
     ui_visual_file: str | None = None,
+    file_hashes: dict[str, str] | None = None,
+    tree_fp: str = "",
     receipt_dir: Path | None = None,
     ts: float | None = None,
 ) -> Path:
     rdir = receipt_dir or get_receipt_dir()
     key = _ensure_receipt_key(rdir)
     cp = canon_path(target_cwd)
+    tag = cwd_tag(cp)
+    cur_ts = float(ts if ts is not None else time.time())
+    norm_hashes = {canon_path(k): str(v) for k, v in (file_hashes or {}).items() if k and v}
+    eff_fp = tree_fp or compute_tree_fingerprint(norm_hashes)
+
     payload: dict[str, Any] = {
         "kind": kind,
         "cwd": cp,
         "ok": bool(ok),
         "verified": bool(verified),
-        "ts": float(ts if ts is not None else time.time()),
+        "ts": cur_ts,
         "pid": os.getpid(),
         "executed_checks": int(executed_checks),
     }
     if ui_visual_file:
         payload["ui_visual_file"] = canon_path(ui_visual_file)
+    if norm_hashes:
+        payload["file_hashes"] = norm_hashes
+    if eff_fp:
+        payload["tree_fp"] = eff_fp
+
     sig = sign_payload(payload, key)
-    out_path = rdir / f"latest-{kind}-{cwd_tag(cp)}.json"
-    atomic_write_json(out_path, {"payload": payload, "sig": sig}, indent=2)
+    doc = {"payload": payload, "sig": sig}
+    out_path = rdir / f"latest-{kind}-{tag}.json"
+    atomic_write_json(out_path, doc, indent=2)
+
+    if ok and verified:
+        wt_dir = rdir / "wt" / tag
+        wt_dir.mkdir(parents=True, exist_ok=True)
+        slot = eff_fp[:16] if eff_fp else f"ts{int(cur_ts * 1000)}"
+        atomic_write_json(wt_dir / f"{kind}-{slot}.json", doc, indent=2)
+        try:
+            existing = sorted(wt_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old_p in existing[20:]:
+                old_p.unlink(missing_ok=True)
+        except OSError:
+            pass
     return out_path
+
+
+def _verify_receipt_doc(
+    doc: Any,
+    key: bytes,
+    expected_cwd: str,
+    max_age_sec: float,
+    kind: str | None = None,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(doc, dict):
+        return None
+    payload = doc.get("payload")
+    sig = str(doc.get("sig") or "")
+    if not isinstance(payload, dict) or not sig:
+        return None
+    if not hmac.compare_digest(sig, sign_payload(payload, key)):
+        return None
+    if kind and payload.get("kind") != kind:
+        return None
+    if canon_path(str(payload.get("cwd") or "")) != expected_cwd:
+        return None
+    if not (payload.get("ok") is True and payload.get("verified") is True):
+        return None
+    cur_now = float(now if now is not None else time.time())
+    age = cur_now - float(payload.get("ts") or 0.0)
+    if age < -5.0 or age > float(max_age_sec):
+        return None
+    return payload
 
 
 def read_latest_verified_receipt(
@@ -166,35 +261,63 @@ def read_latest_verified_receipt(
     key_file = rdir / ".key"
     if not key_file.exists():
         return None
+    try:
+        key = key_file.read_bytes()[:32]
+        if len(key) < 32:
+            return None
+    except OSError:
+        return None
+
     cp = canon_path(target_cwd)
     rpath = rdir / f"latest-{kind}-{cwd_tag(cp)}.json"
     if not rpath.exists():
         return None
     try:
-        key = key_file.read_bytes()[:32]
-        if len(key) < 32:
-            return None
-        doc = json.loads(rpath.read_text(encoding="utf-8"))
-        payload = doc.get("payload")
-        sig = str(doc.get("sig") or "")
-        if not isinstance(payload, dict) or not sig:
-            return None
-        expected = sign_payload(payload, key)
-        if not hmac.compare_digest(sig, expected):
-            return None
-        if payload.get("kind") != kind:
-            return None
-        if canon_path(str(payload.get("cwd") or "")) != cp:
-            return None
-        if not (payload.get("ok") is True and payload.get("verified") is True):
-            return None
-        cur_now = float(now if now is not None else time.time())
-        age = cur_now - float(payload.get("ts") or 0.0)
-        if age < -5.0 or age > float(max_age_sec):
-            return None
-        return payload
+        return _verify_receipt_doc(json.loads(rpath.read_text(encoding="utf-8")), key, cp, max_age_sec, kind=kind, now=now)
     except Exception:
         return None
+
+
+def find_verified_worktree_hashes(
+    target_cwd: str,
+    max_age_sec: float = 600.0,
+    receipt_dir: Path | None = None,
+    now: float | None = None,
+) -> dict[str, str]:
+    """Aggregate all HMAC-verified `{canon_file_path: sha256}` across recent worktree receipts."""
+    rdir = receipt_dir or get_receipt_dir()
+    key_file = rdir / ".key"
+    if not key_file.exists():
+        return {}
+    try:
+        key = key_file.read_bytes()[:32]
+        if len(key) < 32:
+            return {}
+    except OSError:
+        return {}
+
+    cp = canon_path(target_cwd)
+    tag = cwd_tag(cp)
+    verified_map: dict[str, str] = {}
+    candidates: list[Path] = []
+    wt_dir = rdir / "wt" / tag
+    if wt_dir.is_dir():
+        candidates.extend(sorted(wt_dir.glob("*.json"), key=lambda p: p.stat().st_mtime))
+    for k in ("check", "ui", "server"):
+        lp = rdir / f"latest-{k}-{tag}.json"
+        if lp.exists():
+            candidates.append(lp)
+
+    for cand in candidates:
+        try:
+            payload = _verify_receipt_doc(json.loads(cand.read_text(encoding="utf-8")), key, cp, max_age_sec, kind=None, now=now)
+            if payload and isinstance(payload.get("file_hashes"), dict):
+                for fp, sha in payload["file_hashes"].items():
+                    if fp and sha:
+                        verified_map[canon_path(str(fp))] = str(sha)
+        except Exception:
+            continue
+    return verified_map
 
 
 # ---------------------------------------------------------------------------
@@ -402,6 +525,14 @@ def unpack_command_segments(
         hd_body = hd_m.group(2).strip()
         if hd_body:
             results.extend(unpack_command_segments(hd_body, cur_cwd, depth + 1))
+
+    # Detect pipe-to-interpreter BEFORE `_split_top_level_chains` splits away `|`
+    if re.search(
+        r"""\|\s*(?:env\s+)*(?:(?:ba|z|da|k)?sh|pwsh|powershell(?:\.exe)?|cmd(?:\.exe)?|python3?(?:\.exe)?|node(?:\.exe)?|iex|invoke-expression)(?:\s|$|;|\|)""",
+        cmd,
+        re.I,
+    ):
+        results.append(("__MUNINN_PIPE_TO_INTERPRETER__", cur_cwd))
 
     for seg in _split_top_level_chains(cmd):
         results.append((seg, cur_cwd))
@@ -622,6 +753,81 @@ def load_policy() -> dict[str, Any]:
     return merged
 
 
+def parse_ip_flexible(host: str) -> Any | None:
+    """
+    Parse standard, decimal-integer (`2852039166`), octal/hex dotted (`0251.0376.0251.0376`, `0x7f.1`),
+    shorthand (`127.1`), or IPv4-mapped IPv6 (`::ffff:169.254.169.254`) literals into an `ipaddress` object.
+    Unwraps `.ipv4_mapped` automatically so `::ffff:127.0.0.1` is classified as IPv4 loopback.
+    """
+    import ipaddress
+    import socket
+    import struct
+
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return None
+    if "%" in h:
+        h = h.split("%", 1)[0]
+
+    ip_obj: Any = None
+    try:
+        ip_obj = ipaddress.ip_address(h)
+    except ValueError:
+        # Handle decimal integer (`2130706433`), hex (`0x7f000001`), octal/shorthand dotted (`0251.0376.0251.0376`, `127.1`)
+        if re.match(r"^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$", h):
+            parts = h.split(".")
+            try:
+                nums = [int(p, 16) if p.startswith("0x") else (int(p, 8) if (len(p) > 1 and p.startswith("0")) else int(p, 10)) for p in parts]
+                val: int | None = None
+                if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+                    val = nums[0]
+                elif len(nums) == 2 and 0 <= nums[0] <= 0xFF and 0 <= nums[1] <= 0xFFFFFF:
+                    val = (nums[0] << 24) | nums[1]
+                elif len(nums) == 3 and all(0 <= x <= 0xFF for x in nums[:2]) and 0 <= nums[2] <= 0xFFFF:
+                    val = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+                elif len(nums) == 4 and all(0 <= x <= 0xFF for x in nums):
+                    val = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+                if val is not None:
+                    ip_obj = ipaddress.IPv4Address(val)
+            except ValueError:
+                pass
+        if ip_obj is None:
+            try:
+                packed = socket.inet_aton(h)
+                ip_obj = ipaddress.IPv4Address(struct.unpack("!I", packed)[0])
+            except OSError:
+                return None
+
+    mapped = getattr(ip_obj, "ipv4_mapped", None)
+    return mapped if mapped is not None else ip_obj
+
+
+def classify_ip_ssrf_risk(ip_obj: Any, block_loopback_and_private: bool = False) -> tuple[str, str] | None:
+    """Check a parsed IPv4/IPv6 object against cloud IMDS, link-local, CGNAT, unspecified, and loopback/private ranges."""
+    import ipaddress
+
+    eff = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+    cgnat_net = ipaddress.ip_network("100.64.0.0/10")
+    aws_v6_imds = ipaddress.ip_network("fd00:ec2::254/128")
+
+    if eff.is_link_local or (eff.version == 4 and eff in cgnat_net) or (eff.version == 6 and eff in aws_v6_imds):
+        return ("ssrf_cloud_imds_blocked", f"SSRF Guard: Cloud metadata / link-local IP ({eff}) is blocked.")
+    if eff.is_unspecified or eff.is_multicast:
+        return ("ssrf_special_ip_blocked", f"SSRF Guard: Unspecified/multicast IP ({eff}) is blocked.")
+    if block_loopback_and_private and (eff.is_loopback or eff.is_private):
+        return ("ssrf_cross_origin_loopback_redirect", f"SSRF Guard: Loopback/private IP ({eff}) blocked on external target.")
+    return None
+
+
+def _deobfuscate_shell_text(text: str) -> str:
+    """Strip PowerShell intra-word backticks (e.g. Rem`ove-Item, i`e`x) and POSIX intra-word backslash escapes (r\\m)."""
+    # Strip backtick between word/hyphen chars
+    s = re.sub(r"(?<=[A-Za-z0-9_-])`(?=[A-Za-z0-9_-])", "", text)
+    # Strip backslash inside command identifier tokens (avoiding Windows path separators like C:\foo)
+    s = re.sub(r"(?:^|(?<=[\s;|&(]))([A-Za-z])\\([A-Za-z_-]+)", r"\1\2", s)
+    return s
+
+
 def check_url_redline(url: str) -> tuple[str, str] | None:
     """Return (rule_id, reason) if URL violates browser/network redlines, else None."""
     if not url:
@@ -637,6 +843,18 @@ def check_url_redline(url: str) -> tuple[str, str] | None:
         priv = [canon_path(x) for x in (policy.get("protected_private_dirs") or [])]
         if priv and under_any(target, priv):
             return ("policy_private_dir", f"Policy: Blocked file:// access to protected directory: {target}")
+
+    try:
+        parsed_u = urllib.parse.urlsplit(decoded if "://" in decoded else f"http://{decoded}")
+        u_host = (parsed_u.hostname or "").strip()
+        if u_host:
+            ip_lit = parse_ip_flexible(u_host)
+            if ip_lit is not None:
+                ip_hit = classify_ip_ssrf_risk(ip_lit, block_loopback_and_private=False)
+                if ip_hit:
+                    return ip_hit
+    except Exception:
+        pass
 
     for imds in CLOUD_IMDS_HOSTS:
         if imds in low:
@@ -716,20 +934,29 @@ def check_command_segment(seg: str, effective_cwd: str) -> tuple[str, str, str] 
     Evaluate a single unpacked shell segment.
     Returns (decision: 'deny'|'force_ask', rule_id, reason) or None if allowed.
     """
-    decoded = urllib.parse.unquote(seg)
+    if seg == "__MUNINN_PIPE_TO_INTERPRETER__":
+        return (
+            "force_ask",
+            "dynamic_exec_confirm",
+            "Pipe-to-interpreter execution (`| sh` / `| powershell` / `| python`) requires explicit human confirmation.",
+        )
+
+    decoded = _deobfuscate_shell_text(urllib.parse.unquote(seg))
     low = decoded.lower()
     policy = load_policy()
 
-    # 1. Protected vault / state paths referenced in shell command
-    is_selftest = bool(re.search(r"(?i)(run_tests\.py|cm_selftest\.py|muninn_guard\.py\s+--selftest)", seg))
-    if not is_selftest:
-        if "muninn-receipts" in low:
-            return ("deny", "protected_vault_cmd", "Blocked shell access to Muninn protected receipt vault.")
-        for vp in protected_state_paths():
-            if vp in low:
-                return ("deny", "protected_vault_cmd", "Blocked shell access to Muninn protected receipt vault/state.")
+    # 1. Protected vault / state paths referenced in shell command (NO text exemption!)
+    if "muninn-receipts" in low:
+        return ("deny", "protected_vault_cmd", "Blocked shell access to Muninn protected receipt vault.")
+    for vp in protected_state_paths():
+        if vp in low:
+            return ("deny", "protected_vault_cmd", "Blocked shell access to Muninn protected receipt vault/state.")
 
-    # 2. Custom policy blocked ports / SSH hosts / forbidden domains
+    # 2. Custom policy blocked ports / SSH hosts / forbidden domains & SSRF URLs
+    for url_m in re.finditer(r"https?://[^\s\"'<>]+", decoded, re.I):
+        u_hit = check_url_redline(url_m.group(0))
+        if u_hit and u_hit[0] != "google_automation_blocked":
+            return ("deny", u_hit[0], u_hit[1])
     for port in policy.get("blocked_ports") or []:
         pstr = str(port).strip()
         if pstr.isdigit() and re.search(rf"(?i)(--remote-debugging-port\s*=?\s*{pstr}\b|(?:127\.0\.0\.1|localhost):{pstr}\b)", decoded):
@@ -778,7 +1005,15 @@ def check_command_segment(seg: str, effective_cwd: str) -> tuple[str, str, str] 
     if re.search(r"(?i)(?:^|[^\d])\s*>{1,2}\s*[\"']?[^\s\"']*(?:\.claude[/\\]|~[/\\]\.claude)", decoded):
         return ("deny", "protected_claude_dir", "Policy: Direct shell write into ~/.claude is forbidden.")
 
-    # 7. Cross-workspace recursive delete -> force_ask
+    # 7. Dynamic shell evaluation (`eval`, PowerShell `iex` / `Invoke-Expression`) -> Fail-Closed force_ask
+    if not is_readonly_or_commit and re.search(r"(?i)(?:^|[;&|(\s])(?:eval\s+|iex\b|invoke-expression\b)", decoded):
+        return (
+            "force_ask",
+            "dynamic_exec_confirm",
+            "Dynamic code evaluation (`eval` / `Invoke-Expression`) requires explicit human approval.",
+        )
+
+    # 8. Cross-workspace recursive delete -> force_ask
     if not is_readonly_or_commit:
         xdel = detect_cross_workspace_delete(decoded, effective_cwd)
         if xdel:

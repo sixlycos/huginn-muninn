@@ -42,6 +42,8 @@ from muninn_guard import (
     extract_tool,
     load_session_state,
     save_session_state,
+    session_state_lock,
+    update_worktree_ledger,
 )
 from platform_compat import IS_WINDOWS, FileLock, atomic_write_text, canon_path, get_hq_root, get_memory_root
 
@@ -177,19 +179,55 @@ def _stamp_edited_under(
     state: dict[str, Any],
     scope_dir: str | None = None,
     allowed_exts: set[str] | None = None,
+    receipt_file_hashes: dict[str, str] | None = None,
+    memory_root: Path | None = None,
 ) -> None:
     edited: dict[str, str] = dict(state.get("edited_files") or {})
     verified: dict[str, str] = dict(state.get("verified_hashes") or {})
     scope_c = canon_path(scope_dir) if scope_dir else ""
+    norm_rcpt = {canon_path(k): str(v) for k, v in (receipt_file_hashes or {}).items()} if receipt_file_hashes else None
+
+    stamped_by_wt: dict[str, str] = {}
     for fp in list(edited.keys()):
         if scope_c and not (fp == scope_c or fp.startswith(scope_c + "/")):
             continue
         if allowed_exts is not None and Path(fp).suffix.lower() not in allowed_exts:
             continue
         cur = _sha256_disk(fp)
-        if cur:
-            edited[fp] = cur
-            verified[fp] = cur
+        if not cur:
+            continue
+        # Anti-TOCTOU: when receipt binds explicit file_hashes, disk SHA-256 MUST match receipt's signed SHA-256!
+        if norm_rcpt is not None and norm_rcpt.get(fp) != cur:
+            continue
+        edited[fp] = cur
+        verified[fp] = cur
+        stamped_by_wt[fp] = cur
+
+    # Also stamp worktree ledger entries matching receipt_file_hashes or scoped native check
+    target_wt = scope_dir or (next(iter(edited.keys()), "") if edited else "")
+    if target_wt:
+        def _stamp_wt(led: dict[str, Any]) -> None:
+            w_ed = dict(led.get("edited_files") or {})
+            w_ver = dict(led.get("verified_hashes") or {})
+            for fp, sha in list(w_ed.items()):
+                if scope_c and not (fp == scope_c or fp.startswith(scope_c + "/")):
+                    continue
+                if allowed_exts is not None and Path(fp).suffix.lower() not in allowed_exts:
+                    continue
+                cur = _sha256_disk(fp)
+                if not cur:
+                    continue
+                if norm_rcpt is not None and norm_rcpt.get(fp) != cur:
+                    continue
+                w_ed[fp] = cur
+                w_ver[fp] = cur
+            for fp, cur in stamped_by_wt.items():
+                w_ver[fp] = cur
+            led["edited_files"] = w_ed
+            led["verified_hashes"] = w_ver
+
+        update_worktree_ledger(target_wt, _stamp_wt, memory_root=memory_root)
+
     state["edited_files"] = edited
     state["verified_hashes"] = verified
     all_verified = all(verified.get(fp) == sha for fp, sha in edited.items())
@@ -320,35 +358,61 @@ def evaluate_post_tool_use(
                     }
         return {}
 
-    # 2. Code file edit -> SHA-256 track & invalidate verified_hashes
+    # 2. Code file edit -> SHA-256 track & invalidate verified_hashes (session + cross-agent worktree ledger)
     if tool_low in EDIT_TOOLS and not failed:
         fpath = extract_file_path(args)
         if _is_code_file(fpath):
             cp = canon_path(fpath)
-            cur_sha = _sha256_disk(fpath) or hashlib.sha256(str(time.time()).encode()).hexdigest()
-            edited = dict(state.get("edited_files") or {})
-            verified = dict(state.get("verified_hashes") or {})
-            if edited.get(cp) != cur_sha:
-                edited[cp] = cur_sha
-                verified.pop(cp, None)
-            state["edited_files"] = edited
-            state["verified_hashes"] = verified
+            now_ts = time.time()
+            cur_sha = _sha256_disk(fpath) or hashlib.sha256(str(now_ts).encode()).hexdigest()
+            is_ui = _is_ui_file(fpath)
 
-            if _is_ui_file(fpath):
-                ui_ed = dict(state.get("ui_edited_files") or {})
-                ui_ed[cp] = time.time()
-                state["ui_edited_files"] = ui_ed
+            with session_state_lock(session_id, cwd, root):
+                state = load_session_state(session_id, cwd, root)
+                edited = dict(state.get("edited_files") or {})
+                verified = dict(state.get("verified_hashes") or {})
+                if edited.get(cp) != cur_sha:
+                    edited[cp] = cur_sha
+                    verified.pop(cp, None)
+                state["edited_files"] = edited
+                state["verified_hashes"] = verified
 
-            name = Path(fpath).name
-            files = list(state.get("edited_code_files") or [])
-            if name not in files:
-                files.append(name)
-            state["edited_code_files"] = files[-20:]
-            state["last_code_edit_ts"] = time.time()
-            state["verified_after_edit"] = False
-            if MONEY_AUTH_PATH_RE.search(fpath):
-                state["touched_money_or_auth"] = True
-            save_session_state(session_id, cwd, state, root)
+                if is_ui:
+                    ui_ed = dict(state.get("ui_edited_files") or {})
+                    ui_ed[cp] = now_ts
+                    state["ui_edited_files"] = ui_ed
+
+                name = Path(fpath).name
+                files = list(state.get("edited_code_files") or [])
+                if name not in files:
+                    files.append(name)
+                state["edited_code_files"] = files[-20:]
+                state["last_code_edit_ts"] = now_ts
+                state["verified_after_edit"] = False
+                if MONEY_AUTH_PATH_RE.search(fpath):
+                    state["touched_money_or_auth"] = True
+                atomic_p = (root / ".config" / ".tmp" / "agy-sessions")
+                atomic_p.mkdir(parents=True, exist_ok=True)
+                from muninn_guard import _session_file
+                from platform_compat import atomic_write_json
+
+                state["updated_at"] = now_ts
+                atomic_write_json(_session_file(session_id, cwd, root), state, indent=None)
+
+            def _mark_wt_dirty(led: dict[str, Any]) -> None:
+                w_ed = dict(led.get("edited_files") or {})
+                w_ver = dict(led.get("verified_hashes") or {})
+                if w_ed.get(cp) != cur_sha:
+                    w_ed[cp] = cur_sha
+                    w_ver.pop(cp, None)
+                led["edited_files"] = w_ed
+                led["verified_hashes"] = w_ver
+                if is_ui:
+                    w_ui = dict(led.get("ui_edited_files") or {})
+                    w_ui[cp] = now_ts
+                    led["ui_edited_files"] = w_ui
+
+            update_worktree_ledger(fpath, _mark_wt_dirty, memory_root=root)
         return {}
 
     # 3. Shell verification pass -> HMAC receipt check or native verify stamp
@@ -366,7 +430,13 @@ def evaluate_post_tool_use(
                 if not receipt and explicit_cwd:
                     receipt = read_latest_verified_receipt(cm_sub, cwd or os.getcwd(), max_age_sec=300.0)
                 if receipt:
-                    _stamp_edited_under(state, scope_dir=str(receipt.get("cwd") or target_dir))
+                    rcpt_hashes = receipt.get("file_hashes") if isinstance(receipt.get("file_hashes"), dict) else None
+                    _stamp_edited_under(
+                        state,
+                        scope_dir=str(receipt.get("cwd") or target_dir),
+                        receipt_file_hashes=rcpt_hashes,
+                        memory_root=root,
+                    )
                     vis = str(receipt.get("ui_visual_file") or "")
                     if vis and Path(vis).exists():
                         try:
@@ -380,7 +450,12 @@ def evaluate_post_tool_use(
                 return {}
 
             if NATIVE_VERIFY_RE.search(cmd) and not ZERO_TEST_RE.search(output_text):
-                _stamp_edited_under(state, scope_dir=None, allowed_exts=_infer_native_verify_exts(cmd))
+                _stamp_edited_under(
+                    state,
+                    scope_dir=cwd or None,
+                    allowed_exts=_infer_native_verify_exts(cmd),
+                    memory_root=root,
+                )
                 save_session_state(session_id, cwd, state, root)
                 return {}
 

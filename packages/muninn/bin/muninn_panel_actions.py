@@ -369,19 +369,24 @@ def action_resolve(
             heading = f"{stamp} 侧边栏拍板 · {short_label}"
             bullet = f"做了：负责人直接拍板：{scrub(decision_text.strip())[:120]}（见 `〔{card_slug}〕`）"
             _prepend_journal(mem_dir, heading, bullet)
+            dismiss_heading = ""
         else:
             heading = f"{stamp} 侧边栏划掉待办 · {short_label}"
             bullet = f"做了：负责人在侧边栏划掉已办事项：{scrub(clean_label)[:120]}"
             _prepend_journal(mem_dir, heading, bullet)
-            # Record dismissal heading in curator-state seen immediately -> 0-token curator silence!
-            with FileLock(root / ".config" / "curator.lock", timeout=10.0):
-                cstate = load_curator_state(root)
-                pstate = cstate.setdefault("projects", {}).setdefault(project_dir, {})
-                seen = list(pstate.get("seen") or [])
-                if heading not in seen:
-                    seen.insert(0, heading)
-                pstate["seen"] = seen[:200]
-                save_curator_state(cstate, root)
+            dismiss_heading = heading
+
+    # Canonical lock hierarchy: projects.lock (L1) -> curator.lock (L2) -> sync.lock (L3).
+    # Never acquire curator.lock inside sync.lock!
+    if dismiss_heading:
+        with FileLock(root / ".config" / "curator.lock", timeout=10.0):
+            cstate = load_curator_state(root)
+            pstate = cstate.setdefault("projects", {}).setdefault(project_dir, {})
+            seen = list(pstate.get("seen") or [])
+            if dismiss_heading not in seen:
+                seen.insert(0, dismiss_heading)
+            pstate["seen"] = seen[:200]
+            save_curator_state(cstate, root)
 
     sync_res = run_sync(
         memory_root=root,

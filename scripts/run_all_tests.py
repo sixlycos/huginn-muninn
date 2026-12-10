@@ -56,6 +56,7 @@ def main() -> int:
     all_ok = True
 
     all_ok &= _run("Privacy Audit", [py, "-X", "utf8", "scripts/privacy_audit.py"])
+    all_ok &= _run("Standalone Core Sync Check", [py, "-X", "utf8", "scripts/sync_standalone.py", "--check"])
     all_ok &= _run("Muninn 22 Suites", [py, "-X", "utf8", "packages/muninn/bin/run_tests.py"])
     all_ok &= _run("Huginn 7 Suites", [py, "-X", "utf8", "packages/huginn/scripts/cm_selftest.py"])
 

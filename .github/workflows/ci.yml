@@ -25,8 +25,10 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Run privacy audit gate
-        run: python -X utf8 scripts/privacy_audit.py
+      - name: Run privacy audit & standalone core parity gate
+        run: |
+          python -X utf8 scripts/privacy_audit.py
+          python -X utf8 scripts/sync_standalone.py --check
 
       - name: Run Muninn 22-suite test harness
         run: python -X utf8 packages/muninn/bin/run_tests.py

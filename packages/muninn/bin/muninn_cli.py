@@ -280,7 +280,7 @@ def _cmd_curate(argv: list[str]) -> int:
             print(f"  Brief file : {claim['brief']}")
             print(f"  Start cmd  : {claim['start_cmd']}")
             print(f"  Done cmd   : {claim['done_cmd']}")
-            print("\nPaste or pass this prompt to your current AI session (active 30-min lease unlocked for this project):")
+            print(f"\nRun `muninn curate --project {claim['dir']} --run` to execute in an isolated curator sandbox:")
             print("-" * 72)
             print(prompt.strip())
             print("-" * 72)
@@ -298,6 +298,7 @@ def _cmd_curate(argv: list[str]) -> int:
         {
             "MUNINN_SANDBOX_MODE": "curator",
             "MUNINN_CURATOR_PROJECT": str(claim["dir"]),
+            "MUNINN_CURATOR_CID": str(claim["cid"]),
             "MUNINN_MEMORY_ROOT": str(root),
         }
     )

@@ -14,6 +14,7 @@ Huginn Incremental Test & Static Fallback Verification Engine (cm_check.py).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import py_compile
@@ -129,7 +130,7 @@ def _discover_tests(root: Path, changed: list[Path]) -> dict[str, list[Path]]:
     if (root / ".codegraph").exists() and shutil.which("codegraph") and changed:
         rel_in = "\n".join(str(f.relative_to(root)).replace("\\", "/") for f in changed if root in f.parents)
         if rel_in:
-            cg = cm_core.run_cmd_group(["codegraph", "affected", "--stdin"], cwd=root, timeout=8.0)
+            cg = cm_core.run_cmd_group(["codegraph", "affected", "--stdin"], cwd=root, timeout=8.0, stdin_text=rel_in + "\n")
             if cg["ok"]:
                 for ln in (cg["stdout"] or "").splitlines():
                     cand = root / ln.strip()
@@ -259,10 +260,29 @@ def run_check(
             "message": "No changed files detected; pass explicit files or --typecheck to run verification.",
         }
 
-    checks: list[dict[str, Any]] = []
-    with cm_core.ordered_lock("heavy-check", timeout=60.0):
-        discovered = _discover_tests(root, changed)
+    def _snapshot_hashes(paths: list[Path]) -> dict[str, str]:
+        import hashlib
 
+        snap: dict[str, str] = {}
+        for fp in paths:
+            try:
+                if fp.exists() and fp.is_file():
+                    snap[cm_core.canon_path(fp)] = hashlib.sha256(fp.read_bytes()).hexdigest()
+            except OSError:
+                continue
+        return snap
+
+    pre_hashes = _snapshot_hashes(changed)
+    discovered = _discover_tests(root, changed)
+    needs_heavy_lock = bool(discovered["python"] or discovered["js"] or discovered["go"] or typecheck)
+    lock_ctx = (
+        cm_core.ordered_lock("heavy-check", timeout=60.0, scope_cwd=root)
+        if needs_heavy_lock
+        else contextlib.nullcontext()
+    )
+
+    checks: list[dict[str, Any]] = []
+    with lock_ctx:
         # Run Python tests
         if discovered["python"]:
             standalone_runners = [
@@ -384,18 +404,30 @@ def run_check(
                 ucode, ures = unslop_check.run_unslop(md_files, mode="auto")
                 checks.append({"kind": "unslop", "ok": ucode == 0, "details": ures})
 
+    post_hashes = _snapshot_hashes(changed)
+    concurrent_drift = pre_hashes != post_hashes
     executed = len(checks)
-    all_ok = executed > 0 and all(c["ok"] for c in checks)
+    all_ok = executed > 0 and all(c["ok"] for c in checks) and not concurrent_drift
     verified = all_ok and executed > 0
     ms = int((time.monotonic() - t0) * 1000)
 
     cm_core.emit_verify_receipt(
-        "check", root, ok=all_ok, verified=verified, executed_checks=executed, report_only=report_only
+        "check",
+        root,
+        ok=all_ok,
+        verified=verified,
+        executed_checks=executed,
+        file_hashes=post_hashes if verified else None,
+        report_only=report_only,
     )
-    err_code = None if all_ok else ("NO_CHECKS_EXECUTED" if executed == 0 else "CHECK_FAILED")
+    err_code = (
+        "CONCURRENT_EDIT_DURING_CHECK"
+        if concurrent_drift
+        else (None if all_ok else ("NO_CHECKS_EXECUTED" if executed == 0 else "CHECK_FAILED"))
+    )
     cm_core.record_telemetry("check", all_ok, ms, error_code=err_code, framework=repo_info["framework"])
 
-    return (0 if all_ok else 1), {
+    out_doc: dict[str, Any] = {
         "ok": all_ok,
         "verified": verified,
         "framework": repo_info["framework"],
@@ -403,6 +435,9 @@ def run_check(
         "ms": ms,
         "checks": checks,
     }
+    if err_code:
+        out_doc["error_code"] = err_code
+    return (0 if all_ok else 1), out_doc
 
 
 def main(argv: list[str] | None = None) -> int:

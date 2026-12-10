@@ -228,8 +228,8 @@ def extract_query_terms(query: str) -> list[str]:
 # SQLite FTS5 v5 Schema & Document Extraction
 # ---------------------------------------------------------------------------
 
-def _init_db(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode=WAL")
+def _init_db(conn: sqlite3.Connection, use_wal: bool = True) -> None:
+    conn.execute("PRAGMA journal_mode=WAL" if use_wal else "PRAGMA journal_mode=DELETE")
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute(
@@ -489,14 +489,16 @@ def rebuild_index(memory_root: Path | None = None) -> dict[str, Any]:
     try:
         src_conn = sqlite3.connect(tmp_db)
         try:
-            _init_db(src_conn)
+            _init_db(src_conn, use_wal=False)
             for rec in records:
                 _insert_record(src_conn, rec)
             src_conn.commit()
             dst_conn = sqlite3.connect(str(db_path), timeout=10.0)
             try:
-                src_conn.backup(dst_conn)
+                dst_conn.execute("PRAGMA busy_timeout=5000")
+                src_conn.backup(dst_conn, pages=64, sleep=0.005)
                 dst_conn.execute("PRAGMA journal_mode=WAL")
+                dst_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 dst_conn.commit()
             finally:
                 dst_conn.close()
@@ -525,7 +527,10 @@ def upsert_single_file(file_path: Path, project_dir: str, memory_root: Path | No
 
     conn = sqlite3.connect(str(db_path), timeout=10.0)
     try:
-        _init_db(conn)
+        conn.execute("PRAGMA busy_timeout=5000")
+        has_docs = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='docs'").fetchone()
+        if not has_docs:
+            _init_db(conn)
         rows = conn.execute("SELECT doc_id FROM docs WHERE rel_path = ?", (rel,)).fetchall()
         for (doc_id,) in rows:
             conn.execute("DELETE FROM memo WHERE rowid = ?", (doc_id,))
@@ -601,7 +606,9 @@ def search_memory(
     root = memory_root or get_memory_root()
     db_path = index_db_path(root)
     if not db_path.exists():
-        rebuild_index(root)
+        with FileLock(root / ".config" / "sync.lock", timeout=15.0):
+            if not db_path.exists():
+                rebuild_index(root)
 
     terms = extract_query_terms(query)
     if not terms:

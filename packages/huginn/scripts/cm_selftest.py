@@ -189,6 +189,35 @@ class Suite1CmBatch(BaseHuginnTest):
             self.assertFalse(r_loop["ok"])
             self.assertEqual(r_loop["error_code"], "ssrf_cross_origin_loopback_redirect")
 
+        # IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) and decimal/octal IP SSRF blocks
+        for ssrf_u in (
+            "http://2852039166/latest/meta-data/",
+            "http://0251.0376.0251.0376/latest/",
+            "http://[::ffff:169.254.169.254]/latest/",
+            "http://100.100.100.200/latest/meta-data/",
+        ):
+            r_obf = cm_batch.probe_url(ssrf_u)
+            self.assertFalse(r_obf["ok"], ssrf_u)
+            self.assertEqual(r_obf["error_code"], "ssrf_cloud_imds_blocked", ssrf_u)
+
+        class _FakeMappedLoopResp:
+            status = 302
+
+            def getheaders(self) -> list[tuple[str, str]]:
+                return [("Location", "http://[::ffff:127.0.0.1]:9222/json")]
+
+            def read(self, _n: int = -1) -> bytes:
+                return b""
+
+        class _FakeMappedConn(_FakeConn):
+            def getresponse(self) -> _FakeMappedLoopResp:  # type: ignore[override]
+                return _FakeMappedLoopResp()
+
+        with mock.patch("cm_batch.http.client.HTTPConnection", _FakeMappedConn):
+            r_v6loop = cm_batch.probe_url("http://public.example.com/hook2")
+            self.assertFalse(r_v6loop["ok"])
+            self.assertEqual(r_v6loop["error_code"], "ssrf_cross_origin_loopback_redirect")
+
 
 # Suite 2: cm_with_server (8 tests)
 class Suite2CmWithServer(BaseHuginnTest):
@@ -284,6 +313,25 @@ class Suite2CmWithServer(BaseHuginnTest):
             with self.assertRaises(cm_core.LockOrderError):
                 with cm_core.ordered_lock("heavy-check", timeout=2.0):
                     pass
+
+        # Per-worktree 2-slot heavy-check semaphore: 2 distinct worktrees run concurrently, 3rd hits LockBusyError
+        wt1 = self.tmp / "wt-alpha"
+        wt2 = self.tmp / "wt-beta"
+        wt3 = self.tmp / "wt-gamma"
+        for w in (wt1, wt2, wt3):
+            w.mkdir(exist_ok=True)
+        old_held = os.environ.pop("HUGINN_HELD_LOCKS", None)
+        try:
+            with cm_core.ordered_lock("heavy-check", timeout=1.0, scope_cwd=wt1):
+                os.environ.pop("HUGINN_HELD_LOCKS", None)
+                with cm_core.ordered_lock("heavy-check", timeout=1.0, scope_cwd=wt2):
+                    os.environ.pop("HUGINN_HELD_LOCKS", None)
+                    with self.assertRaises(cm_core.LockBusyError):
+                        with cm_core.ordered_lock("heavy-check", timeout=0.1, scope_cwd=wt3):
+                            pass
+        finally:
+            if old_held is not None:
+                os.environ["HUGINN_HELD_LOCKS"] = old_held
 
 
 # Suite 3: cm_ui (6 tests)

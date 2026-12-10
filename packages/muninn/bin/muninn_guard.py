@@ -31,6 +31,8 @@ from pathlib import Path
 from typing import Any
 
 from platform_compat import (
+    FileLock,
+    atomic_write_json,
     canon_path,
     get_memory_root,
     get_orca_scratch_dir,
@@ -118,13 +120,68 @@ def load_session_state(session_id: str, cwd: str, memory_root: Path | None = Non
     }
 
 
-def save_session_state(session_id: str, cwd: str, state: dict[str, Any], memory_root: Path | None = None) -> None:
-    from platform_compat import atomic_write_json
+def session_state_lock(session_id: str, cwd: str, memory_root: Path | None = None) -> FileLock:
+    p = _session_file(session_id, cwd, memory_root)
+    return FileLock(p.with_suffix(".json.lock"), timeout=2.0)
 
+
+def save_session_state(session_id: str, cwd: str, state: dict[str, Any], memory_root: Path | None = None) -> None:
     p = _session_file(session_id, cwd, memory_root)
     state["updated_at"] = time.time()
     try:
-        atomic_write_json(p, state, indent=None)
+        with FileLock(p.with_suffix(".json.lock"), timeout=2.0):
+            atomic_write_json(p, state, indent=None)
+    except Exception:
+        pass
+
+
+def _resolve_wt_key(path_or_cwd: str) -> str:
+    if not path_or_cwd:
+        return ""
+    from project_resolver import find_git_toplevel
+
+    p = Path(path_or_cwd)
+    probe = str(p if p.is_dir() else p.parent)
+    top = find_git_toplevel(probe) or canon_path(probe)
+    if not top:
+        return ""
+    return hashlib.sha1(canon_path(top).encode("utf-8")).hexdigest()[:16]
+
+
+def _wt_ledger_file(path_or_cwd: str, memory_root: Path | None = None) -> Path | None:
+    key = _resolve_wt_key(path_or_cwd)
+    if not key:
+        return None
+    root = memory_root or get_memory_root()
+    return root / ".config" / ".tmp" / "wt-ledgers" / f"{key}.json"
+
+
+def load_worktree_ledger(path_or_cwd: str, memory_root: Path | None = None) -> dict[str, Any]:
+    lp = _wt_ledger_file(path_or_cwd, memory_root)
+    if lp and lp.exists():
+        try:
+            data = json.loads(lp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and (time.time() - float(data.get("updated_at", 0))) < 86400:
+                return data
+        except Exception:
+            pass
+    return {"edited_files": {}, "verified_hashes": {}, "ui_edited_files": {}, "updated_at": time.time()}
+
+
+def update_worktree_ledger(
+    path_or_cwd: str,
+    updater: Any,
+    memory_root: Path | None = None,
+) -> None:
+    lp = _wt_ledger_file(path_or_cwd, memory_root)
+    if not lp:
+        return
+    try:
+        with FileLock(lp.with_suffix(".json.lock"), timeout=2.0):
+            cur = load_worktree_ledger(path_or_cwd, memory_root)
+            updater(cur)
+            cur["updated_at"] = time.time()
+            atomic_write_json(lp, cur, indent=None)
     except Exception:
         pass
 
@@ -212,7 +269,7 @@ def format_decision(
     effective = action
     if action in {"ask", "force_ask"} and auto_approve and harness in {"claude", "grok", "codex"}:
         effective = "deny"
-        reason = f"{reason} (Auto-approve active: confirm with user, then re-run with POTETO_ALLOW_ONCE=1 if approved.)"
+        reason = f"{reason} (Auto-approve active: stop and obtain explicit user approval before running this one-way action.)"
 
     if harness == "antigravity":
         dec = "deny" if effective == "deny" else ("force_ask" if effective == "force_ask" else "ask")
@@ -248,10 +305,6 @@ def _detect_sandbox_mode(payload: dict[str, Any], state: dict[str, Any], cwd: st
 
     if state.get("sandbox_mode") in {"curator", "strict", "advisory"}:
         return str(state["sandbox_mode"]), str(state.get("curator_project") or "")
-
-    last_input = str(payload.get("lastUserInput") or "")
-    if "[MUNINN-CURATOR-AUTO]" in last_input:
-        return "curator", str(state.get("curator_project") or "")
 
     # Check if cwd is an Orca bot folder listed in muninn-bots.json
     bot_name = os.environ.get("ORCA_BOT_NAME", "").strip()
@@ -380,32 +433,48 @@ def _check_git_commit_gates(
     seg: str,
     cwd: str,
     state: dict[str, Any],
+    memory_root: Path | None = None,
 ) -> tuple[str, str, str] | None:
     """
-    Enforce triple git commit gate:
-    1. shared_staged_commit: prevent accidentally committing files edited outside this session
-    2. unverified_commit_gate: every edited code file being committed must match verified_hashes SHA-256
+    Enforce triple git commit gate across both current session AND cross-agent worktree ledger:
+    1. shared_staged_commit: prevent accidentally committing foreign staged files outside tracked edits
+    2. unverified_commit_gate: every edited code file being committed must match verified_hashes or HMAC worktree receipts
     3. ui_visual_delivery_gate: in Orca, UI file edits require a fresh (<512KB) HTML visual artifact
     """
-    edited: dict[str, str] = dict(state.get("edited_files") or {})
-    verified: dict[str, str] = dict(state.get("verified_hashes") or {})
-    ui_edited: dict[str, float] = dict(state.get("ui_edited_files") or {})
+    from project_resolver import find_git_toplevel
+    from redlines_core import find_verified_worktree_hashes
+
+    eff_repo_cwd, commit_all, has_explicit, explicit_targets = _parse_git_commit_invocation(seg, cwd)
+    wt_top = find_git_toplevel(eff_repo_cwd) or eff_repo_cwd
+    wt_ledger = load_worktree_ledger(wt_top, memory_root)
+
+    session_edited: dict[str, str] = dict(state.get("edited_files") or {})
+    edited: dict[str, str] = {**dict(wt_ledger.get("edited_files") or {}), **session_edited}
+
+    rcpt_hashes = {
+        **find_verified_worktree_hashes(eff_repo_cwd),
+        **(find_verified_worktree_hashes(wt_top) if wt_top and canon_path(wt_top) != canon_path(eff_repo_cwd) else {}),
+    }
+    verified: dict[str, str] = {
+        **dict(wt_ledger.get("verified_hashes") or {}),
+        **dict(state.get("verified_hashes") or {}),
+        **rcpt_hashes,
+    }
+    ui_edited: dict[str, float] = {
+        **dict(wt_ledger.get("ui_edited_files") or {}),
+        **dict(state.get("ui_edited_files") or {}),
+    }
 
     if not edited and not ui_edited:
         return None
 
-    eff_repo_cwd, commit_all, has_explicit, explicit_targets = _parse_git_commit_invocation(seg, cwd)
     staged = _git_staged_files(eff_repo_cwd, include_unstaged_tracked=commit_all)
 
     if has_explicit:
         targets = set(explicit_targets)
     elif staged:
-        # Check for mixed staged files not edited by this session
         foreign = [s for s in staged if s not in edited]
-        if foreign and len(edited) > 0:
-            # Allow if session edited files are all staged and foreign is just lockfile/unrelated?
-            # Strict mode: warn/block only when explicit commit targets weren't used and mixed changes exist
-            # (only trigger if session has tracked edits AND staged contains other tracked code files)
+        if foreign and len(session_edited) > 0:
             foreign_code = [
                 f for f in foreign if Path(f).suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".css"}
             ]
@@ -413,7 +482,7 @@ def _check_git_commit_gates(
                 return (
                     "deny",
                     "shared_staged_commit",
-                    f"Staged area contains files outside this session's edits ({Path(foreign_code[0]).name}). "
+                    f"Staged area contains files outside tracked edits ({Path(foreign_code[0]).name}). "
                     "Commit explicitly with `git commit -m '...' -- <your-files>` to avoid mixing concurrent edits.",
                 )
         targets = set(staged)
@@ -614,7 +683,20 @@ def evaluate_pre_tool_use(
             append_friction("deny", "strict_bot_readonly", tool_name, proj_name, proj_priv, root)
             return format_decision(harness, "deny", "Strict read-only Bot sandbox forbids file writes.")
         if sandbox_mode == "curator":
-            allowed_base = canon_path(root / "projects" / curator_proj) if curator_proj else canon_path(root / "projects")
+            if not curator_proj or "/" in curator_proj or "\\" in curator_proj or ".." in curator_proj:
+                append_friction("deny", "curator_missing_project", tool_name, proj_name, proj_priv, root)
+                return format_decision(harness, "deny", "Fail-closed: Curator sandbox requires explicit MUNINN_CURATOR_PROJECT.")
+            cid_env = os.environ.get("MUNINN_CURATOR_CID", "").strip()
+            if cid_env:
+                try:
+                    cs = json.loads((root / ".config" / "curator-state.json").read_text(encoding="utf-8"))
+                    p_cs = (cs.get("projects") or {}).get(curator_proj) or {}
+                    if cid_env in (p_cs.get("superseded") or []):
+                        append_friction("deny", "curator_cid_superseded", tool_name, proj_name, proj_priv, root)
+                        return format_decision(harness, "deny", f"Curator lease {cid_env} was superseded.")
+                except Exception:
+                    pass
+            allowed_base = canon_path(root / "projects" / curator_proj)
             if not under_any(norm_p, [allowed_base]):
                 append_friction("deny", "curator_write_boundary", tool_name, proj_name, proj_priv, root)
                 return format_decision(harness, "deny", f"Curator sandbox only allows writes inside {allowed_base}.")
@@ -629,25 +711,8 @@ def evaluate_pre_tool_use(
                     auto_approve=auto_approve,
                 )
 
-        # Protected vault / raw memory write check (permits curator mode OR active on-demand curation lease for that project)
+        # Protected vault / raw memory write check (strictly requires authenticated curator sandbox)
         allow_mem = sandbox_mode == "curator"
-        if not allow_mem and norm_p:
-            mem_proj_base = canon_path(root / "projects")
-            if norm_p.startswith(mem_proj_base + "/"):
-                rel_parts = norm_p[len(mem_proj_base) + 1 :].split("/")
-                cand_pdir = rel_parts[0] if rel_parts else ""
-                if cand_pdir:
-                    try:
-                        cstate_p = root / ".config" / "curator-state.json"
-                        if cstate_p.exists():
-                            cs = json.loads(cstate_p.read_text(encoding="utf-8"))
-                            ac = ((cs.get("projects") or {}).get(cand_pdir) or {}).get("active_claim")
-                            if isinstance(ac, dict):
-                                lease_ts = max(float(ac.get("started_at") or 0), float(ac.get("claimed_at") or 0))
-                                if lease_ts > 0 and (time.time() - lease_ts) < 1800:
-                                    allow_mem = True
-                    except Exception:
-                        pass
         p_hit = check_path_redline(fpath, allow_memory_write=allow_mem)
         if p_hit:
             append_friction("deny", p_hit[0], tool_name, proj_name, proj_priv, root)
@@ -688,10 +753,6 @@ def evaluate_pre_tool_use(
         if not cmd:
             return format_decision(harness, "allow")
 
-        if "POTETO_ALLOW_ONCE=1" in cmd:
-            append_friction("allow", "override_once", tool_name, proj_name, proj_priv, root)
-            return format_decision(harness, "allow")
-
         # Sandbox shell restrictions
         if sandbox_mode == "strict":
             if not re.match(r"(?i)^\s*(git\s+(status|log|diff|show|grep)\b|rg\b|dir\b|ls\b|get-childitem\b|get-content\b|python\b.*--version)", cmd):
@@ -727,7 +788,7 @@ def evaluate_pre_tool_use(
             # Check git commit triple verification gate (except inside curator/memory repo)
             if re.search(r"(?i)\bgit\b[^\n]*\bcommit\b", seg) and not re.search(r"(?i)--dry-run\b|--help\b", seg):
                 if canon_path(eff_cwd or cwd) != canon_path(root):
-                    g_hit = _check_git_commit_gates(seg, eff_cwd or cwd, state)
+                    g_hit = _check_git_commit_gates(seg, eff_cwd or cwd, state, memory_root=root)
                     if g_hit:
                         dec, rule_id, reason = g_hit
                         append_friction(dec, rule_id, tool_name, proj_name, proj_priv, root)

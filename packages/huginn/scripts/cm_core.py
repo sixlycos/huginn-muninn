@@ -124,12 +124,17 @@ def _server_reg_dir() -> Path:
 
 
 @contextlib.contextmanager
-def ordered_lock(name: str, timeout: float = 30.0) -> Iterator[None]:
+def ordered_lock(name: str, timeout: float = 30.0, scope_cwd: str | Path | None = None) -> Iterator[None]:
     """
     3-tier ordered concurrency slot lock: L1 heavy-check -> L2 dev-server -> L3 webkit.
-    Supports nested re-entry of already-held lock via HUGINN_HELD_LOCKS env var.
-    Raises LockOrderError on inverse lock order to prevent deadlocks.
+    - Supports nested re-entry of already-held lock via HUGINN_HELD_LOCKS env var.
+    - Raises LockOrderError on inverse lock order to prevent deadlocks.
+    - When `name == 'heavy-check'` and `scope_cwd` is given, locks per-worktree AND claims one
+      of 2 machine-wide slots (`heavy-slot-{0,1}.lock`) so independent worktrees run in parallel
+      without starving machine RAM.
     """
+    import hashlib
+
     if name not in LOCK_ORDER:
         raise ValueError(f"Unknown lock tier: {name}")
     level = LOCK_ORDER[name]
@@ -144,18 +149,50 @@ def ordered_lock(name: str, timeout: float = 30.0) -> Iterator[None]:
             f"Lock order violation: cannot acquire L{level} '{name}' while holding {held} (max L{max_held})."
         )
 
-    lk = FileLock(_lock_dir() / f"{name}.lock", timeout=timeout)
-    lk.acquire()
-    prev_env = os.environ.get("HUGINN_HELD_LOCKS")
-    os.environ["HUGINN_HELD_LOCKS"] = ",".join(held + [name])
+    acquired_locks: list[FileLock] = []
+    ldir = _lock_dir()
     try:
-        yield
-    finally:
-        if prev_env is None:
-            os.environ.pop("HUGINN_HELD_LOCKS", None)
+        if name == "heavy-check" and scope_cwd is not None:
+            wt_top = project_resolver.find_git_toplevel(str(scope_cwd)) or canon_path(scope_cwd)
+            wt_tag = hashlib.sha1(canon_path(wt_top).encode("utf-8")).hexdigest()[:12]
+            wt_lk = FileLock(ldir / f"heavy-wt-{wt_tag}.lock", timeout=timeout)
+            wt_lk.acquire()
+            acquired_locks.append(wt_lk)
+
+            deadline = time.monotonic() + max(0.05, float(timeout))
+            slot_lk: FileLock | None = None
+            while True:
+                for slot_idx in (0, 1):
+                    cand = FileLock(ldir / f"heavy-slot-{slot_idx}.lock", timeout=0.02)
+                    try:
+                        cand.acquire()
+                        slot_lk = cand
+                        break
+                    except LockBusyError:
+                        continue
+                if slot_lk is not None:
+                    acquired_locks.append(slot_lk)
+                    break
+                if time.monotonic() >= deadline:
+                    raise LockBusyError(str(ldir / "heavy-slot-{0,1}.lock"))
+                time.sleep(0.04)
         else:
-            os.environ["HUGINN_HELD_LOCKS"] = prev_env
-        lk.release()
+            lk = FileLock(ldir / f"{name}.lock", timeout=timeout)
+            lk.acquire()
+            acquired_locks.append(lk)
+
+        prev_env = os.environ.get("HUGINN_HELD_LOCKS")
+        os.environ["HUGINN_HELD_LOCKS"] = ",".join(held + [name])
+        try:
+            yield
+        finally:
+            if prev_env is None:
+                os.environ.pop("HUGINN_HELD_LOCKS", None)
+            else:
+                os.environ["HUGINN_HELD_LOCKS"] = prev_env
+    finally:
+        for lk_item in reversed(acquired_locks):
+            lk_item.release()
 
 
 def _sig_cleanup(_signum: int, _frame: Any) -> None:
@@ -214,6 +251,7 @@ def run_cmd_group(
     env: dict[str, str] | None = None,
     abort_event: threading.Event | None = None,
     shell: bool = False,
+    stdin_text: str | None = None,
 ) -> dict[str, Any]:
     """Run command in its own process group; kill entire tree on timeout or abort_event."""
     run_env = safe_subprocess_env(env)
@@ -221,6 +259,7 @@ def run_cmd_group(
     kwargs: dict[str, Any] = {
         "cwd": str(cwd) if cwd else None,
         "env": run_env,
+        "stdin": subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
         "shell": shell,
@@ -231,6 +270,16 @@ def run_cmd_group(
         kwargs["start_new_session"] = True
 
     proc = subprocess.Popen(cmd, **kwargs)
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
     pid = proc.pid
     _ACTIVE_PIDS.add(pid)
     out_chunks: list[bytes] = []
@@ -680,7 +729,7 @@ def find_running_repo_server(cwd: str | Path) -> dict[str, Any] | None:
             cl_norm = cmdline.replace("\\", "/").lower()
             matched = any(vr in cl_norm for vr in valid_roots)
             if not matched and (Path(cwd) / ".next" / "dev" / "lock").exists() and "next" in cl_norm:
-                matched = root_name in cl_norm or True
+                matched = bool(root_name and len(root_name) >= 3 and f"/{root_name}" in cl_norm)
             if matched:
                 ports = sorted(by_pid.get(pid) or [])
                 if ports:
@@ -714,6 +763,7 @@ def emit_verify_receipt(
     verified: bool,
     executed_checks: int = 0,
     ui_visual_file: str | None = None,
+    file_hashes: dict[str, str] | None = None,
     report_only: bool = False,
 ) -> list[str]:
     """
@@ -743,6 +793,7 @@ def emit_verify_receipt(
             verified=r_ver,
             executed_checks=executed_checks if (r_ok and r_ver) else 0,
             ui_visual_file=ui_visual_file if (r_ok and r_ver) else None,
+            file_hashes=file_hashes if (r_ok and r_ver) else None,
         )
         written_targets.append(str(p))
 

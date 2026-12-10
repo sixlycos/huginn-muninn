@@ -141,11 +141,11 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 
 
 class _ReadOnlyPool:
-    """In-process read-only SQLite connection keyed by (st_ino, st_mtime_ns, st_size)."""
+    """In-process read-only SQLite connection keyed by main DB + `-wal` stat signature."""
 
     def __init__(self) -> None:
         self._conn: sqlite3.Connection | None = None
-        self._sig: tuple[int, int, int] | None = None
+        self._sig: tuple[int, int, int, int, int] | None = None
         self._path: Path | None = None
 
     def get(self, db_path: Path) -> sqlite3.Connection | None:
@@ -154,7 +154,13 @@ class _ReadOnlyPool:
             return None
         try:
             st = db_path.stat()
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            wal_p = Path(str(db_path) + "-wal")
+            if wal_p.exists():
+                wst = wal_p.stat()
+                wal_m, wal_s = wst.st_mtime_ns, wst.st_size
+            else:
+                wal_m, wal_s = 0, 0
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size, wal_m, wal_s)
         except OSError:
             self.close()
             return None
@@ -271,14 +277,29 @@ def handle_tool(name: str, args: dict[str, Any], memory_root: Path | None = None
             with FileLock(root / ".config" / "sync.lock", timeout=15.0):
                 rebuild_index(root)
         conn = _POOL.get(dbp)
-        hits = search_memory(
-            q,
-            project=pdir,
-            limit=limit,
-            include_logs=include_logs,
-            memory_root=root,
-            conn=conn,
-        )
+        sid = str(args.get("session_id") or f"mcp-{os.getpid()}")
+        try:
+            hits = search_memory(
+                q,
+                project=pdir,
+                limit=limit,
+                include_logs=include_logs,
+                session_id=sid,
+                memory_root=root,
+                conn=conn,
+            )
+        except sqlite3.DatabaseError:
+            _POOL.close()
+            conn = _POOL.get(dbp)
+            hits = search_memory(
+                q,
+                project=pdir,
+                limit=limit,
+                include_logs=include_logs,
+                session_id=sid,
+                memory_root=root,
+                conn=conn,
+            )
         return {"ok": True, "query": q, "project": pdir, "count": len(hits), "hits": hits}
 
     if name == "memory_get_brief":

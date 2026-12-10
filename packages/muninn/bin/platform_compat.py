@@ -395,6 +395,13 @@ def read_lock_holder(lock_path: str | Path) -> dict[str, Any]:
         if hp.exists():
             data = json.loads(hp.read_text(encoding="utf-8"))
             if isinstance(data, dict):
+                pid = int(data.get("pid") or 0)
+                if pid > 0 and not is_pid_alive(pid):
+                    try:
+                        hp.unlink()
+                    except OSError:
+                        pass
+                    return {}
                 return data
     except Exception:
         pass
@@ -416,14 +423,11 @@ class FileLock:
         self._fd: int | None = None
 
     def acquire(self) -> None:
+        if self._fd is not None:
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        flags = os.O_RDWR | os.O_CREAT
+        flags = os.O_RDWR | os.O_CREAT | (getattr(os, "O_BINARY", 0) if IS_WINDOWS else 0)
         fd = os.open(str(self.path), flags, 0o600)
-        try:
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-        except OSError:
-            pass
 
         deadline = time.monotonic() + self.timeout
         while True:
@@ -433,6 +437,12 @@ class FileLock:
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                 else:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    if os.fstat(fd).st_size == 0:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        os.write(fd, b"\0")
+                except OSError:
+                    pass
                 self._fd = fd
                 try:
                     atomic_write_json(

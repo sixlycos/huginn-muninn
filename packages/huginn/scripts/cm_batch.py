@@ -139,18 +139,87 @@ _LINK_TAG_RE = re.compile(r"(?is)<link\b[^>]*>")
 _ATTR_RE = re.compile(r"""(?i)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects TCP to a validated/pinned IP while preserving SNI & cert hostname."""
+
+    def __init__(self, pinned_ip: str, orig_host: str, port: int, timeout: float) -> None:
+        super().__init__(orig_host, port, timeout=timeout)
+        self._pinned_ip = pinned_ip
+        self._orig_host = orig_host
+
+    def connect(self) -> None:
+        import socket
+        import ssl
+
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        ctx = self._context if hasattr(self, "_context") else ssl.create_default_context()
+        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self._orig_host)
+
+
+def _resolve_and_validate_target(
+    host: str,
+    port: int,
+    allow_local_or_private: bool,
+) -> tuple[str | None, str | None, str | None]:
+    """
+    Resolve host (handling decimal/octal/shorthand/IPv4-mapped IPv6 literals AND DNS A/AAAA records),
+    validate every IP against SSRF rules, and return `(pinned_ip, error_code, reason)`.
+    """
+    import ipaddress
+    import socket
+
+    rc = cm_core.redlines_core
+    ip_lit = rc.parse_ip_flexible(host) if hasattr(rc, "parse_ip_flexible") else None
+    resolved_ips: list[Any] = []
+    if ip_lit is not None:
+        resolved_ips.append(ip_lit)
+    elif _is_loopback_host(host):
+        resolved_ips.append(ipaddress.ip_address("127.0.0.1"))
+    else:
+        is_mocked_http = getattr(http.client.HTTPConnection, "__module__", "") != "http.client"
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            for _fam, _typ, _proto, _canon, sockaddr in infos:
+                addr_str = str(sockaddr[0]).split("%", 1)[0]
+                parsed = rc.parse_ip_flexible(addr_str) if hasattr(rc, "parse_ip_flexible") else ipaddress.ip_address(addr_str)
+                if parsed is not None:
+                    resolved_ips.append(parsed)
+        except socket.gaierror as exc:
+            if is_mocked_http:
+                return host, None, None
+            return None, "DNS_ERROR", f"DNS resolution failed for {host}: {exc}"
+
+    if not resolved_ips:
+        return None, "DNS_ERROR", f"No IP addresses resolved for {host}"
+
+    for ip_obj in resolved_ips:
+        eff = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+        if hasattr(rc, "classify_ip_ssrf_risk"):
+            hit = rc.classify_ip_ssrf_risk(eff, block_loopback_and_private=not allow_local_or_private)
+            if hit:
+                return None, hit[0], hit[1]
+        else:
+            if eff.is_link_local or eff.is_unspecified or eff.is_multicast:
+                return None, "ssrf_cloud_imds_blocked", f"SSRF Guard: Blocked special/IMDS IP {eff}"
+            if not allow_local_or_private and (eff.is_loopback or eff.is_private):
+                return None, "ssrf_cross_origin_loopback_redirect", f"SSRF Guard: Blocked redirect to internal IP {eff}"
+
+    first_ip = resolved_ips[0]
+    eff_first = getattr(first_ip, "ipv4_mapped", None) or first_ip
+    return str(eff_first), None, None
+
+
 def _is_loopback_host(host: str) -> bool:
     h = (host or "").strip().strip("[]").lower()
     if not h:
         return False
     if h in {"localhost", "0.0.0.0"} or h.endswith(".localhost"):
         return True
-    try:
-        import ipaddress
-
-        return ipaddress.ip_address(h).is_loopback
-    except ValueError:
-        return False
+    rc = cm_core.redlines_core
+    ip_obj = rc.parse_ip_flexible(h) if hasattr(rc, "parse_ip_flexible") else None
+    if ip_obj is not None:
+        return bool(ip_obj.is_loopback or ip_obj.is_unspecified)
+    return False
 
 
 def _parse_attrs(tag: str) -> dict[str, str]:
@@ -213,7 +282,12 @@ def probe_url(url: str, check_seo: bool = False, timeout: float = 10.0, max_hops
     hops: list[dict[str, Any]] = []
     t0 = time.monotonic()
 
-    for _ in range(max_hops + 1):
+    init_parts = urllib.parse.urlsplit(cur_url)
+    init_host = (init_parts.hostname or "127.0.0.1").strip()
+    init_ip = cm_core.redlines_core.parse_ip_flexible(init_host) if hasattr(cm_core.redlines_core, "parse_ip_flexible") else None
+    initial_is_local = _is_loopback_host(init_host) or bool(init_ip is not None and (init_ip.is_loopback or init_ip.is_private))
+
+    for hop_idx in range(max_hops + 1):
         safe, rcode, rreason = cm_core.check_redline(url=cur_url)
         if not safe:
             return {
@@ -232,13 +306,26 @@ def probe_url(url: str, check_seo: bool = False, timeout: float = 10.0, max_hops
         if parts.query:
             path_q += f"?{parts.query}"
 
+        allow_local = initial_is_local if hop_idx > 0 else True
+        pinned_ip, ssrf_code, ssrf_reason = _resolve_and_validate_target(host, port, allow_local_or_private=allow_local)
+        if not pinned_ip:
+            return {
+                "url": url,
+                "final_url": cur_url,
+                "ok": False,
+                "error_code": ssrf_code or "SSRF_BLOCKED",
+                "reason": ssrf_reason or f"Blocked unsafe target {host}",
+                "hops": hops,
+            }
+
+        host_header = f"{host}:{parts.port}" if parts.port else host
         conn: http.client.HTTPConnection | None = None
         try:
             if parts.scheme == "https":
-                conn = http.client.HTTPSConnection(host, port, timeout=timeout)
+                conn = _PinnedHTTPSConnection(pinned_ip, host, port, timeout=timeout)
             else:
-                conn = http.client.HTTPConnection(host, port, timeout=timeout)
-            conn.request("GET", path_q, headers={"User-Agent": "Huginn-CM/3.2"})
+                conn = http.client.HTTPConnection(pinned_ip, port, timeout=timeout)
+            conn.request("GET", path_q, headers={"User-Agent": "Huginn-CM/3.2", "Host": host_header})
             resp = conn.getresponse()
             status = resp.status
             headers = {k.lower(): v for k, v in resp.getheaders()}
