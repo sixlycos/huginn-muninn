@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 356" width="880" height="356" role="img" aria-label="Huginn and Muninn measured benchmark comparison">
+  <defs>
+    <linearGradient id="accentLight" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="amberLight" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#D97706"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="880" height="356" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" fill="#0F172A" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" letter-spacing="0.2">
+    Measured Engineering Benchmarks — Stock Agent Stack vs. Huginn &amp; Muninn
+  </text>
+  <text x="852" y="34" text-anchor="end" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    python3 -X utf8 scripts/benchmark.py (120 cards)
+  </text>
+  <line x1="28" y1="48" x2="852" y2="48" stroke="#E2E8F0" stroke-width="1"/>
+
+  <!-- Row 1: Memory Retrieval Latency -->
+  <text x="28" y="74" fill="#1E293B" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12.5" font-weight="600">
+    1. Hybrid Memory Search Latency
+  </text>
+  <rect x="28" y="83" width="520" height="14" rx="4" fill="#E2E8F0"/>
+  <text x="558" y="94" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    Remote Embedding + Vector DB: ~450 ms
+  </text>
+  <rect x="28" y="102" width="12" height="14" rx="4" fill="url(#accentLight)"/>
+  <text x="50" y="113" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    Muninn SQLite FTS5 v5: 1.11 ms p50
+  </text>
+  <rect x="708" y="88" width="144" height="24" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1"/>
+  <text x="780" y="104" text-anchor="middle" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
+    400x faster · $0
+  </text>
+
+  <!-- Row 2: Broken Dev Server Fast-Fail -->
+  <text x="28" y="140" fill="#1E293B" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12.5" font-weight="600">
+    2. Broken Dev Server Detection (HTTP 404 / 500)
+  </text>
+  <rect x="28" y="149" width="520" height="14" rx="4" fill="#E2E8F0"/>
+  <text x="558" y="160" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    Stock Agent Blind Timeout: 60 - 90 s
+  </text>
+  <rect x="28" y="168" width="14" height="14" rx="4" fill="url(#amberLight)"/>
+  <text x="52" y="179" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    Huginn cm server Fast-Fail: 0.35 s (404) / 0.77 s (500)
+  </text>
+  <rect x="708" y="154" width="144" height="24" rx="12" fill="#F0F9FF" stroke="#0284C7" stroke-width="1"/>
+  <text x="780" y="170" text-anchor="middle" fill="#0369A1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
+    115x faster stop
+  </text>
+
+  <!-- Row 3: Context Injection Payload -->
+  <text x="28" y="206" fill="#1E293B" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12.5" font-weight="600">
+    3. Project Brief Context Payload (120 Indexed Cards)
+  </text>
+  <rect x="28" y="215" width="520" height="14" rx="4" fill="#E2E8F0"/>
+  <text x="558" y="226" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    Full Memory Index Dump: 26,168 B (~6.5k tok)
+  </text>
+  <rect x="28" y="234" width="10" height="14" rx="4" fill="url(#accentLight)"/>
+  <text x="48" y="245" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    Muninn memory_get_brief: 427 B (~110 tok)
+  </text>
+  <rect x="708" y="220" width="144" height="24" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1"/>
+  <text x="780" y="236" text-anchor="middle" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
+    -98.4% context
+  </text>
+
+  <!-- Row 4: Scheduled Idle Curation Burn -->
+  <text x="28" y="272" fill="#1E293B" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="12.5" font-weight="600">
+    4. Scheduled 6h Memory Curation When Repo Is Idle
+  </text>
+  <rect x="28" y="281" width="520" height="14" rx="4" fill="#E2E8F0"/>
+  <text x="558" y="292" fill="#64748B" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    Cron LLM Polling Loop: ~1.8M tokens / mo
+  </text>
+  <rect x="28" y="300" width="6" height="14" rx="3" fill="#059669"/>
+  <text x="44" y="311" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    Muninn --precheck Gate: 14.8 ms · 0 LLM tokens
+  </text>
+  <rect x="708" y="286" width="144" height="24" rx="12" fill="#ECFDF5" stroke="#10B981" stroke-width="1"/>
+  <text x="780" y="302" text-anchor="middle" fill="#047857" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
+    100% idle saved
+  </text>
+
+  <!-- Footer KPI Strip -->
+  <line x1="28" y1="324" x2="852" y2="324" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="440" y="343" text-anchor="middle" fill="#475569" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
+    0 pip packages (Python stdlib)  ·  0.71 ms read-only guard  ·  5.19 ms 3-layer AST + -enc guard  ·  77 B cm --help  ·  HMAC-SHA256 commit gate
+  </text>
+</svg>

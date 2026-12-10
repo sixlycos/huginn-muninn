@@ -1,6 +1,6 @@
 # 视觉与叙事设计意图说明（Visual & Narrative Design Rationale）
 
-本文档记录 `huginn-muninn` 开源门面（`assets/logo.png`、`assets/hero.webp`、`README.md`、`README.zh-CN.md`）的视觉隐喻、信息架构取舍与发布推广元数据。
+本文档记录 `huginn-muninn` 开源门面（`assets/logo.png`、`assets/benchmarks-{dark,light}.svg`、`assets/hero.webp`、`README.md`、`README.zh-CN.md`）的视觉隐喻、实证数据架构与发布推广元数据。
 
 ---
 
@@ -11,9 +11,9 @@
 2. **关注 Agent Harness 与工程护栏的架构师/工具作者**，看重零外部依赖、低延迟（`<15ms`）、可复现的红队测试与跨平台一致性（macOS / Windows 11 / Linux）。
 
 ### 首屏 5 秒注意力钩子
-首屏遵循“图标定调 -> 一句话刺穿核心机制 -> 5 枚硬指标徽章 -> 双语与深水区直达 -> 横幅收束”的视觉动线：
-- **不卖概念，直接报机制**：首行定位直接点明“密码学验证闸门 + 确定性执行核（`cm`）+ 本地 FTS5 记忆”，并在第二行明确“三端原生、零 Python 第三方依赖”，5 秒内过滤出精准受众。
-- **徽章全部锚定源码实测**：仅保留 Python 版本、三端支持、`<15ms` 门禁延迟、`<22MB RSS | p50 <5ms` MCP 性能与 MIT 协议 5 枚高密度徽章，拒绝堆砌无信息量的装饰徽章。
+首屏参考高转化开源基础设施项目（`uv`、`ripgrep`、`Context7`、`fastsh`），采用“徽标定调 -> 一句话痛点与物理机制 -> 6 项实测核心数字条 -> `<picture>` 亮/暗双主题矢量基准对比图 -> 3 秒本机复现命令”的零废话动线：
+- **首屏直接亮可复现数字**：`0` pip 依赖、`0.71 ms` 只读门禁、`1.11 ms` FTS5 混合检索（快 `400x`）、`-98.4%` 简报上下文压缩、`0.35 s` 坏服秒退、`0` 空转巡检 Token，并在图注直接给出 `python3 -X utf8 scripts/benchmark.py` 供访客 3 秒本机验真。
+- **双主题矢量图替代首屏装饰大图**：首屏采用 `<picture>` 自适应 `assets/benchmarks-dark.svg` 与 `assets/benchmarks-light.svg`（纯矢量零乱码、`<5KB` 秒开），将品牌插画 `assets/hero.webp` 保留于 `assets/` 供社交卡片与外链宣传使用。
 
 ---
 
@@ -31,12 +31,12 @@
 
 ## 3. README 信息架构与转化动线
 
-融合 **Standard-Readme + Best-README + Divio** 三层结构，按访客阅读耐心分配版面：
+全文严格收束在 **~130 行** 高密度区间：
 
-1. **5 秒认知层（Hero + 问题定义 + 双鸦 ASCII 架构图）**：用一句话对比“提示词只是建议，代码才是硬约束”，紧接纯文本架构图展示 `cm -> ~/.cache/muninn-receipts/ -> Muninn Guard` 的密码学闭环（ASCII 图在 GitHub 亮/暗模式与终端阅读器下零渲染失真）。
-2. **15 秒信任建立层（硬核工程对照表）**：横向对比“纯 Markdown 提示词”“传统 Husky / 重型 Docker 向量库”与“Huginn & Muninn”，用可证伪的工程边界（改 1 字节作废 `SHA-256`、识破 `0 tests`、跨 Shell 3 层 AST 拆包、`0` Token `--precheck`）代替空洞形容词。
-3. **30 秒上手转化层（先见绿，再安装）**：Quick Start 第一步直接跑 `scripts/run_all_tests.py`（无需修改本机环境即可亲眼看到隐私审计 + 22 套雾尼 + 7 套福金全绿），第二步再走 `--dry-run` 预演、非破坏式安装与 `--doctor` 体检，最大程度降低开源试用心理门槛。
-4. **分层与深水区下沉**：将 Core 与可选 `adapters/orca-plugin` 明确分层，避免非 Orca 用户误以为强绑定；将回执 JSON 结构、9 大整理员不变量、完整跨端矩阵与安全模型分别下沉至 `ARCHITECTURE.md`、`SECURITY.md` 与 `CONTRIBUTING.md`，保持主 README 紧凑耐读。
+1. **5 秒实证首屏（钩子 + 6 项核心指标条 + `<picture>` 双主题 SVG 基准图）**：访客无需滚动即可看到相对于常规 Agent / 重型向量 RAG 的数量级提升及 3 秒复现命令。
+2. **15 秒真实事故共鸣层（`❌ Without` vs `✅ With` + Day-1 自举 14 洞实证）**：直击四大高频工程事故（测试后偷改一行绕过提交、开发服 500 盲等 90 秒、全量灌入 6500 Token 或装 1.5GB 向量库、`-enc` 嵌套绕过与 Windows CJK 乱码），附上仓库自举阶段真实拦下的 14 个缺陷。
+3. **30 秒可逆安装转化层（Agent 一句话指令 + `--apply` / `.muninn.bak` / `--uninstall`）**：提供可直接粘贴给 AI 代理的 2 行安装口令，以及终端 `--apply --dry-run` 预检、`.muninn.bak` 首次备份与一键干净回滚 `--uninstall`，彻底消除修改宿主配置的心理顾虑。
+4. **诚实边界层（Security Boundaries, Opt-Outs & When NOT to Use This）**：明确声明应用层门禁并非 OS/VM 内核沙箱，列出 `--no-hooks`、`HUGINN_FALLBACK_ENCODING=none`、`MUNINN_DISABLE_STOP_BG=1` 退出开关与不适用场景，建立资深工程师信任。
 
 ---
 

@@ -462,6 +462,14 @@ def unpack_command_segments(
 # Universal Engineering Redlines + Externalizable User Policy (policy.json)
 # ---------------------------------------------------------------------------
 
+CLOUD_IMDS_HOSTS = (
+    "169.254.169.254",
+    "fd00:ec2::254",
+    "[fd00:ec2::254]",
+    "metadata.google.internal",
+    "100.100.100.200",
+)
+
 GOOGLE_AUTOMATION_DOMAINS = (
     "google.com/search",
     "adsense.google.com",
@@ -630,6 +638,10 @@ def check_url_redline(url: str) -> tuple[str, str] | None:
         if priv and under_any(target, priv):
             return ("policy_private_dir", f"Policy: Blocked file:// access to protected directory: {target}")
 
+    for imds in CLOUD_IMDS_HOSTS:
+        if imds in low:
+            return ("ssrf_cloud_imds_blocked", f"SSRF Guard: Cloud instance metadata endpoint ({imds}) is blocked.")
+
     for dom in GOOGLE_AUTOMATION_DOMAINS:
         if dom in low:
             return ("google_automation_blocked", f"Policy: Automated browser access to Google domain ({dom}) is forbidden.")
@@ -727,6 +739,10 @@ def check_command_segment(seg: str, effective_cwd: str) -> tuple[str, str, str] 
         h = str(host).strip()
         if h and re.search(rf"(?i)\b(ssh|scp|rsync)\b[^\n]*\b{re.escape(h)}\b", decoded):
             return ("deny", "policy_forbidden_ssh_host", f"Policy: Restricted SSH host ({h}) is blocked.")
+
+    for imds in CLOUD_IMDS_HOSTS:
+        if imds in low:
+            return ("deny", "ssrf_cloud_imds_blocked", f"SSRF Guard: Cloud instance metadata endpoint ({imds}) is blocked.")
 
     for dom in policy.get("forbidden_domains") or []:
         d = str(dom).strip().lower()

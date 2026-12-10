@@ -155,6 +155,40 @@ class Suite1CmBatch(BaseHuginnTest):
             srv.shutdown()
             srv.server_close()
 
+        # Cloud IMDS & cross-origin external -> loopback redirect SSRF blocks
+        r_imds = cm_batch.probe_url("http://169.254.169.254/latest/meta-data/")
+        self.assertFalse(r_imds["ok"])
+        self.assertEqual(r_imds["error_code"], "ssrf_cloud_imds_blocked")
+
+        from unittest import mock
+
+        class _FakeResp:
+            status = 302
+
+            def getheaders(self) -> list[tuple[str, str]]:
+                return [("Location", "http://127.0.0.2:8080/internal-admin")]
+
+            def read(self, _n: int = -1) -> bytes:
+                return b""
+
+        class _FakeConn:
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def request(self, *args: object, **kwargs: object) -> None:
+                pass
+
+            def getresponse(self) -> _FakeResp:
+                return _FakeResp()
+
+            def close(self) -> None:
+                pass
+
+        with mock.patch("cm_batch.http.client.HTTPConnection", _FakeConn):
+            r_loop = cm_batch.probe_url("http://public.example.com/webhook")
+            self.assertFalse(r_loop["ok"])
+            self.assertEqual(r_loop["error_code"], "ssrf_cross_origin_loopback_redirect")
+
 
 # Suite 2: cm_with_server (8 tests)
 class Suite2CmWithServer(BaseHuginnTest):

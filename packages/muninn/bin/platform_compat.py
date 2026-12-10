@@ -239,6 +239,81 @@ def get_orca_exe() -> str | None:
     return None
 
 
+def decode_subprocess_bytes(raw: bytes) -> str:
+    """
+    Decode child process stdout/stderr bytes without mojibake on CJK/legacy Windows consoles.
+    1. Try strict UTF-8 first.
+    2. Honor HUGINN_FALLBACK_ENCODING (set to 'none' to disable fallback).
+    3. Prioritize active Windows CJK ACP / multi-byte CJK codepages before single-byte Latin
+       fallbacks (so cp1252 runners never swallow valid GB18030/CP932 pairs as mojibake, while
+       isolated Western accents like 'Accès refusé.' still fall through cleanly to cp1252).
+    """
+    if not raw:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    fb_env = os.environ.get("HUGINN_FALLBACK_ENCODING", "").strip()
+    if fb_env.lower() == "none":
+        return raw.decode("utf-8", errors="replace")
+
+    import locale
+
+    single_byte_latin = {
+        "cp1252",
+        "windows-1252",
+        "latin-1",
+        "latin1",
+        "iso-8859-1",
+        "iso8859-1",
+        "cp437",
+        "cp850",
+        "ascii",
+        "us-ascii",
+        "ansi_x3.4-1968",
+    }
+
+    candidates: list[str] = []
+    if fb_env:
+        candidates.append(fb_env)
+
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            acp = int(ctypes.windll.kernel32.GetACP())
+            if acp == 54936:
+                candidates.append("gb18030")
+            elif acp in {936, 932, 949, 950}:
+                candidates.append(f"cp{acp}")
+        except Exception:
+            pass
+
+    pref = (locale.getpreferredencoding(False) or "").strip()
+    if pref and pref.lower() not in single_byte_latin:
+        candidates.append(pref)
+
+    candidates.extend(["gb18030", "cp932", "cp949", "cp950"])
+
+    if pref and pref.lower() in single_byte_latin:
+        candidates.append(pref)
+    candidates.append("cp1252")
+
+    seen: set[str] = set()
+    for enc in candidates:
+        key = enc.lower()
+        if not key or key in seen or key in {"utf-8", "utf8", "cp65001"}:
+            continue
+        seen.add(key)
+        try:
+            return raw.decode(enc)
+        except (LookupError, UnicodeDecodeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def safe_subprocess_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"

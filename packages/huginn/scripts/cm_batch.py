@@ -139,6 +139,20 @@ _LINK_TAG_RE = re.compile(r"(?is)<link\b[^>]*>")
 _ATTR_RE = re.compile(r"""(?i)([a-zA-Z0-9_-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 
 
+def _is_loopback_host(host: str) -> bool:
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
+        return False
+    if h in {"localhost", "0.0.0.0"} or h.endswith(".localhost"):
+        return True
+    try:
+        import ipaddress
+
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
 def _parse_attrs(tag: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for m in _ATTR_RE.finditer(tag):
@@ -233,6 +247,17 @@ def probe_url(url: str, check_seo: bool = False, timeout: float = 10.0, max_hops
 
             if status in {301, 302, 303, 307, 308} and headers.get("location"):
                 next_url = urllib.parse.urljoin(cur_url, headers["location"])
+                next_host = (urllib.parse.urlsplit(next_url).hostname or "").lower()
+                cur_host = (parts.hostname or "").lower()
+                if not _is_loopback_host(cur_host) and _is_loopback_host(next_host):
+                    return {
+                        "url": url,
+                        "final_url": next_url,
+                        "ok": False,
+                        "error_code": "ssrf_cross_origin_loopback_redirect",
+                        "reason": f"SSRF Guard: Blocked external redirect from {cur_host} to loopback {next_host}.",
+                        "hops": hops,
+                    }
                 cur_url = next_url
                 continue
 

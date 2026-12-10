@@ -229,6 +229,152 @@ class Suite01PlatformInvariants(BaseMuninnTest):
         with platform_compat.FileLock(lock_p, timeout=0.2):
             pass
 
+    def test_decode_subprocess_bytes_cjk_and_opt_out(self) -> None:
+        self.assertEqual(platform_compat.decode_subprocess_bytes("hello UTF-8 🚀".encode("utf-8")), "hello UTF-8 🚀")
+        gb_raw = "中文进程输出正常\r\n".encode("gb18030")
+        self.assertEqual(platform_compat.decode_subprocess_bytes(gb_raw), "中文进程输出正常\r\n")
+        fr_raw = "Accès refusé.\r\n".encode("cp1252")
+        self.assertEqual(platform_compat.decode_subprocess_bytes(fr_raw), "Accès refusé.\r\n")
+
+        old_fb = os.environ.get("HUGINN_FALLBACK_ENCODING")
+        os.environ["HUGINN_FALLBACK_ENCODING"] = "none"
+        try:
+            opted_out = platform_compat.decode_subprocess_bytes(gb_raw)
+            self.assertIn("\ufffd", opted_out)
+        finally:
+            if old_fb is None:
+                os.environ.pop("HUGINN_FALLBACK_ENCODING", None)
+            else:
+                os.environ["HUGINN_FALLBACK_ENCODING"] = old_fb
+
+    def test_installer_apply_idempotent_backup_and_uninstall(self) -> None:
+        import importlib.util
+
+        repo_root = Path(__file__).resolve().parents[3]
+        spec = importlib.util.spec_from_file_location("hm_install", str(repo_root / "scripts" / "install.py"))
+        assert spec and spec.loader
+        hm_install = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hm_install)
+
+        fake_home = self.tmp_root / "fake-user-home"
+        agy_cfg = fake_home / ".gemini" / "config"
+        claude_dir = fake_home / ".claude"
+        codex_dir = fake_home / ".codex"
+        agy_cfg.mkdir(parents=True)
+        claude_dir.mkdir(parents=True)
+        codex_dir.mkdir(parents=True)
+
+        (agy_cfg / "mcp_config.json").write_text(
+            json.dumps({"mcpServers": {"github": {"command": "npx"}}}), encoding="utf-8"
+        )
+        (agy_cfg / "hooks.json").write_text(
+            json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo user-keep"}]}]}}),
+            encoding="utf-8",
+        )
+        (claude_dir / "settings.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {"context7": {"command": "npx"}},
+                    "hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "fastsh-hook"}]}]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (fake_home / ".claude.json").write_text(
+            json.dumps({"mcpServers": {"stripe": {"command": "npx"}}}), encoding="utf-8"
+        )
+        (codex_dir / "config.toml").write_text(
+            'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "npx"\n', encoding="utf-8"
+        )
+
+        fake_hq = fake_home / ".huginn-muninn"
+        fake_mem = fake_hq / "memory"
+        fake_bin = fake_home / ".local" / "bin"
+        fake_skills = fake_home / ".agents" / "skills"
+
+        old_test_home = os.environ.get("HUGINN_MUNINN_TEST_HOME")
+        old_hq = os.environ.get("HUGINN_MUNINN_HOME")
+        os.environ["HUGINN_MUNINN_TEST_HOME"] = str(fake_home)
+        os.environ["HUGINN_MUNINN_HOME"] = str(fake_hq)
+        try:
+            import contextlib
+            import io
+
+            argv_apply = [
+                "--apply",
+                "--only",
+                "antigravity,claude,codex",
+                "--memory-root",
+                str(fake_mem),
+                "--bin-dir",
+                str(fake_bin),
+                "--skills-dir",
+                str(fake_skills),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hm_install.main(argv_apply), 0)
+                # Re-run --apply to verify idempotence (no duplicate hooks, original .muninn.bak preserved)
+                self.assertEqual(hm_install.main(argv_apply), 0)
+
+            self.assertTrue((agy_cfg / "mcp_config.json.muninn.bak").exists())
+            self.assertTrue((agy_cfg / "hooks.json.muninn.bak").exists())
+            self.assertTrue((claude_dir / "settings.json.muninn.bak").exists())
+            self.assertTrue((fake_home / ".claude.json.muninn.bak").exists())
+            self.assertTrue((codex_dir / "config.toml.muninn.bak").exists())
+
+            agy_hooks_after = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            self.assertEqual(len(agy_hooks_after), 2)
+            claude_doc_after = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("context7", claude_doc_after["mcpServers"])
+            self.assertIn("muninn", claude_doc_after["mcpServers"])
+            self.assertEqual(len(claude_doc_after["hooks"]["PreToolUse"]), 2)
+            codex_after = (codex_dir / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other]", codex_after)
+            self.assertEqual(codex_after.count("[mcp_servers.muninn]"), 1)
+
+            # Uninstall and confirm clean rollback while preserving user configs & memory vault
+            argv_un = [
+                "--uninstall",
+                "--memory-root",
+                str(fake_mem),
+                "--bin-dir",
+                str(fake_bin),
+                "--skills-dir",
+                str(fake_skills),
+            ]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(hm_install.main(argv_un), 0)
+
+            agy_mcp_un = json.loads((agy_cfg / "mcp_config.json").read_text(encoding="utf-8"))
+            self.assertIn("github", agy_mcp_un["mcpServers"])
+            self.assertNotIn("muninn", agy_mcp_un["mcpServers"])
+            agy_hooks_un = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            self.assertEqual(len(agy_hooks_un), 1)
+            self.assertIn("user-keep", agy_hooks_un[0]["hooks"][0]["command"])
+
+            claude_un = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("context7", claude_un["mcpServers"])
+            self.assertNotIn("muninn", claude_un["mcpServers"])
+            self.assertEqual(len(claude_un["hooks"]["PreToolUse"]), 1)
+
+            codex_un = (codex_dir / "config.toml").read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.other]", codex_un)
+            self.assertNotIn("muninn", codex_un)
+
+            self.assertFalse((fake_skills / "huginn").exists())
+            self.assertTrue((repo_root / "packages" / "huginn" / "SKILL.md").exists())
+            self.assertTrue((fake_mem / "curator.md").exists())
+            self.assertFalse((fake_hq / "install.json").exists())
+        finally:
+            if old_test_home is None:
+                os.environ.pop("HUGINN_MUNINN_TEST_HOME", None)
+            else:
+                os.environ["HUGINN_MUNINN_TEST_HOME"] = old_test_home
+            if old_hq is None:
+                os.environ.pop("HUGINN_MUNINN_HOME", None)
+            else:
+                os.environ["HUGINN_MUNINN_HOME"] = old_hq
+
 
 # Suite 2: redact
 class Suite02Redact(BaseMuninnTest):
@@ -596,6 +742,8 @@ class Suite13MuninnGuard(BaseMuninnTest):
             "chrome-devtools --remote-debugging-port=9876",
             "ssh restricted-prod-box ls",
             "curl https://forbidden.example.test/api",
+            "curl http://169.254.169.254/latest/meta-data/",
+            "curl http://metadata.google.internal/computeMetadata/v1/",
             "git add .env.local",
             "psql -c 'DROP TABLE users;'",
             "cat ~/.cache/muninn-receipts/.key",

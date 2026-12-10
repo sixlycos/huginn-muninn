@@ -58,6 +58,7 @@ from platform_compat import (  # noqa: E402
     LockBusyError,
     atomic_write_json,
     canon_path,
+    decode_subprocess_bytes,
     get_huginn_root,
     get_memory_root,
     get_orca_exe,
@@ -190,9 +191,6 @@ def run_cmd_group(
         "env": run_env,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
         "shell": shell,
     }
     if IS_WINDOWS:
@@ -203,12 +201,12 @@ def run_cmd_group(
     proc = subprocess.Popen(cmd, **kwargs)
     pid = proc.pid
     _ACTIVE_PIDS.add(pid)
-    out_chunks: list[str] = []
-    err_chunks: list[str] = []
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
 
-    def _drain(stream: Any, target: list[str]) -> None:
+    def _drain(stream: Any, target: list[bytes]) -> None:
         try:
-            for chunk in iter(lambda: stream.read(4096), ""):
+            for chunk in iter(lambda: stream.read(4096), b""):
                 target.append(chunk)
         except Exception:
             pass
@@ -259,8 +257,8 @@ def run_cmd_group(
         "timed_out": timed_out,
         "aborted": aborted,
         "ms": ms,
-        "stdout": "".join(out_chunks),
-        "stderr": "".join(err_chunks),
+        "stdout": decode_subprocess_bytes(b"".join(out_chunks)),
+        "stderr": decode_subprocess_bytes(b"".join(err_chunks)),
     }
 
 
