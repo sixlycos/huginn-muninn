@@ -11,10 +11,10 @@
 [![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB?style=flat-square&logo=python&logoColor=white)](./pyproject.toml)
 [![Platforms](https://img.shields.io/badge/OS-macOS%20%7C%20Windows%2011%20%7C%20Linux-0F172A?style=flat-square)](./ARCHITECTURE.md#4-dual-os-compatibility-matrix-platform_compatpy)
-[![Tests](https://img.shields.io/badge/Tests-29%20suites%20%7C%2061%20checks-16A34A?style=flat-square)](./scripts/run_all_tests.py)
+[![Tests](https://img.shields.io/badge/Tests-29%20suites%20%7C%2063%20checks-16A34A?style=flat-square)](./scripts/run_all_tests.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [简体中文](./README.zh-CN.md) · [实测基准](#实测基准与-token-节省) · [10 秒可逆安装](#10-秒预检与一键可逆安装) · [安全边界与退出开关](#安全边界退出开关与不适用场景) · [架构深潜](./ARCHITECTURE.md)
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [实测基准](#实测基准与-token-节省) · [分合安装](#可分可合的-agent-友好安装codex--claude-code--antigravity) · [安全边界与退出开关](#安全边界退出开关与不适用场景) · [AGENTS.md](./AGENTS.md) · [架构深潜](./ARCHITECTURE.md)
 
 <br />
 
@@ -67,41 +67,48 @@
 
 ---
 
-## 10 秒预检与一键可逆安装
+## 可分可合的 Agent 友好安装（Codex · Claude Code · Antigravity）
 
-**方式 A · 直接发给你的 AI 编程代理执行：**
+福金与雾尼**彻底解耦，可分可合**：合装解锁 HMAC-SHA256 防伪提交握手，也可单独只装福金 `cm` 或只装雾尼记忆库（`--component both | huginn | muninn`）。首次修改宿主配置前自动留存 `.muninn.bak` 备份，`--verify --json` 装完当场执行 STDIO MCP JSON-RPC 握手与三宿主 Hook 协议冒烟自检并输出确定性 JSON 回执。
+
+**方式 A · 直接丢给 Codex、Claude Code 或 Antigravity 执行**（仓库根目录内置 [`AGENTS.md`](./AGENTS.md) 自动引导）：
 
 ```text
-克隆 https://github.com/sixlycos/huginn-muninn.git，运行 `python3 -X utf8 scripts/run_all_tests.py`，
-先执行 `python3 -X utf8 scripts/install.py --apply --dry-run` 预检，再正式 `--apply` 并跑 `--doctor` 验收。
+克隆 https://github.com/sixlycos/huginn-muninn.git 并按 AGENTS.md 执行 `--component both --apply --verify --json`
+（或只装 `huginn` / `muninn`），验收通过后用 `muninn register` 纳管我当前的项目仓库。
 ```
 
-**方式 B · 终端直接执行（macOS / Linux / Windows）：**
+**方式 B · 终端一行确定性安装（macOS/Linux 用 `python3` · Windows 用 `python`）：**
 
 ```bash
-git clone https://github.com/sixlycos/huginn-muninn.git
-cd huginn-muninn
-python3 -X utf8 scripts/run_all_tests.py            # ~12 秒跑通 29 个测试套件 + 隐私审计
-python3 -X utf8 scripts/install.py --apply --dry-run # 预览全部 JSON/TOML 合并项与技能挂载路径
-python3 -X utf8 scripts/install.py --apply           # 非破坏性合入配置，首次修改前自动留存 .muninn.bak
-python3 -X utf8 scripts/install.py --doctor          # 检查 Python、SQLite FTS5、git、cm 与记忆库健康度
+git clone https://github.com/sixlycos/huginn-muninn.git && cd huginn-muninn
+
+# 1. 双鸦合装（cm + muninn 双命令、FTS5 MCP、5 大生命周期 Hook 与 HMAC 提交验证）
+python3 -X utf8 scripts/install.py --component both --apply --verify --json
+
+# 2. 仅装福金 Huginn（独立 `cm` 执行核 + 8 微剧本；不改 MCP、不挂 Hook、不建记忆库）
+python3 -X utf8 scripts/install.py --component huginn --apply --verify --json
+
+# 3. 仅装雾尼 Muninn（本地 SQLite FTS5 记忆 MCP + 按需 `muninn curate` + 可选门禁）
+python3 -X utf8 scripts/install.py --component muninn --apply --verify --json
 ```
 
-- **Windows PowerShell**：将 `python3` 换为 `python`（自动生成 `cm.cmd` + `cm.ps1` 与免管理员权限的 NTFS 目录联接）。
-- **按需选择宿主或免 Hook 模式**：支持 `--only claude,codex,antigravity`，或加 `--no-hooks`（仅启用 `cm` CLI 与雾尼 FTS5 MCP 记忆工具）。
-- **一键干净回滚**：随时运行 `python3 -X utf8 scripts/install.py --uninstall`，仅剥离双鸦自身的 Hook、MCP 条目、技能链接与 `cm` 入口，完好保留你原有的其他 MCP/Hook 配置以及 `~/.huginn-muninn/memory` 记忆金库。
+- **精准对齐三大宿主原生规范**：支持 `--only claude`、`--only codex`、`--only antigravity`（原生写入 Antigravity 顶层 `"muninn"` 命名包 `hooks.json`、Codex `config.toml` + `hooks.json`、Claude `.claude.json` + `settings.json`）；加 `--no-hooks` 可仅启用 MCP 记忆。
+- **按组件一键干净卸载**：`python3 -X utf8 scripts/install.py --uninstall --component both`（或单拆 `huginn` / `muninn`）仅移除所选双鸦条目，完好保留你原有的其他 MCP/Hook 配置与 `~/.huginn-muninn/memory` 记忆金库。
 
 ---
 
-## 日常 `cm` 口令、7 大 MCP 工具与可选 Orca 侧边栏
+## 日常 `cm` 与 `muninn` 口令（按需整理记忆，无需常驻定时任务）
 
 | 命令 / 模块 | 核心职责 |
 |---|---|
-| `cm check [files...] [--typecheck] [--unslop]` | 五步增量单测发现（0 单测自动回退 `tsc`、`py_compile`、`node --check`、`go vet`）并签发 HMAC 回执 |
+| `cm check [files...] [--typecheck] [--unslop]` | 五步增量与 Monorepo 单测发现（0 单测自动回退 `tsc`、`py_compile`、`node --check`、`go vet`）并签发 HMAC 回执 |
 | `cm ui /route [--before\|--after]` | 双视口（`390x844` + `1440x900`）视觉验收，生成 `<512 KB` 纯 HTML+CSS 对比页，`--before` 独立暂存不污染草稿 |
 | `cm server [/a,/b] [--seo] [--ui /a --after]` | `<60 ms` 同仓开发服安全复用或托管拉起，内置 `4xx`/`5xx` 秒退探针与退出进程树清理 |
-| `cm batch --cmd 'a::cmd1' --cmd 'cmd2' --fail-fast` | 并发批处理执行器；首错 `<0.2 s` 内联动终止慢速兄弟进程树 |
-| `cm http <url...> [--seo]` / `cm unslop <file...>` | 带重定向/SSRF/noindex 检测的 HTTP 探针与中英双语去 AI 腔检查器 |
+| `cm batch --cmd 'a::cmd1' --cmd 'cmd2' --fail-fast` | 并发批处理执行器；首错 `<0.2 s` 联动终止兄弟进程树（内置 `150 ms` 孤儿管道强断防挂死） |
+| `muninn register [repo_path]` | 一键将本地 Git 仓库纳管进雾尼 FTS5 记忆库（每次 `git commit` 零 Token 自动向 `journal.md` 记录脱敏变更摘要） |
+| `muninn curate [--project <slug>] [--force] [--run]` | **按需记忆整理**（无需配后台定时任务）：签发 30 分钟单项目写租约并强制核验 9 大整理员不变量 |
+| `muninn status [--json]` / `muninn search <query>` | 秒看记忆库健康快照，或终端直跑 `1.1 ms` 中英双语 FTS5 混合检索 |
 | **Muninn 7 个 STDIO MCP 工具** | `memory_search`、`memory_get_brief`、`memory_pending_decisions`、`memory_record_card`、`memory_update_lesson`、`memory_mark_done`、`memory_impact_check` |
 | **Orca 桌面侧边栏插件** *(可选)* | `orca plugin install adapters/orca-plugin`（`local.muninn-panel` v7.3.0：零额度拍板台与 `--surface chat` CLI 联动） |
 

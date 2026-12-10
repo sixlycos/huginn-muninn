@@ -29,44 +29,76 @@ from pathlib import Path
 from typing import Any, Iterator
 
 
-def _resolve_muninn_bin() -> Path:
-    """Resolve Muninn's shared bin directory (monorepo sibling first, then env/memory vault)."""
+def _resolve_muninn_bin() -> Path | None:
+    """Resolve Muninn's shared bin directory if installed; return None in standalone Huginn mode."""
+    if os.environ.get("HUGINN_STANDALONE") == "1":
+        return None
     env_bin = os.environ.get("MUNINN_BIN", "").strip()
-    if env_bin and Path(env_bin).is_dir():
+    if env_bin and (Path(env_bin) / "platform_compat.py").exists():
         return Path(env_bin)
-    # In-repo monorepo layout: packages/huginn/scripts/cm_core.py -> packages/muninn/bin
     repo_sibling = Path(__file__).resolve().parents[2] / "muninn" / "bin"
     if (repo_sibling / "platform_compat.py").exists():
         return repo_sibling
     hq_env = os.environ.get("HUGINN_MUNINN_HOME") or os.environ.get("AI_HQ_DIR")
     hq_root = Path(hq_env) if hq_env else (Path.home() / ".huginn-muninn")
+    try:
+        inst = hq_root / "install.json"
+        if inst.exists():
+            mb = str(json.loads(inst.read_text(encoding="utf-8")).get("muninn_bin") or "").strip()
+            if mb and (Path(mb) / "platform_compat.py").exists():
+                return Path(mb)
+    except Exception:
+        pass
     mem_env = os.environ.get("MUNINN_MEMORY_ROOT") or os.environ.get("MEMORY_ROOT")
     mem_root = Path(mem_env) if mem_env else (hq_root / "memory")
-    return mem_root / ".config" / "bin"
+    cand = mem_root / ".config" / "bin"
+    return cand if (cand / "platform_compat.py").exists() else None
 
 
-_MUNINN_BIN = _resolve_muninn_bin()
-if str(_MUNINN_BIN) not in sys.path:
-    sys.path.insert(0, str(_MUNINN_BIN))
+_RESOLVED_MUNINN_BIN = _resolve_muninn_bin()
+HAS_MUNINN = _RESOLVED_MUNINN_BIN is not None
+_MUNINN_BIN = _RESOLVED_MUNINN_BIN or (Path(__file__).resolve().parent / "_standalone_muninn_absent")
 
-import project_resolver  # noqa: E402
-import redact  # noqa: E402
-import redlines_core  # noqa: E402
-from platform_compat import (  # noqa: E402
-    FileLock,
-    IS_WINDOWS,
-    LockBusyError,
-    atomic_write_json,
-    canon_path,
-    decode_subprocess_bytes,
-    get_huginn_root,
-    get_memory_root,
-    get_orca_exe,
-    get_python_exe,
-    is_pid_alive,
-    safe_subprocess_env,
-    terminate_process_tree,
-)
+if HAS_MUNINN and _RESOLVED_MUNINN_BIN is not None:
+    if str(_RESOLVED_MUNINN_BIN) not in sys.path:
+        sys.path.insert(0, str(_RESOLVED_MUNINN_BIN))
+    import project_resolver  # type: ignore  # noqa: E402
+    import redact  # type: ignore  # noqa: E402
+    import redlines_core  # type: ignore  # noqa: E402
+    from platform_compat import (  # type: ignore  # noqa: E402
+        FileLock,
+        IS_WINDOWS,
+        LockBusyError,
+        atomic_write_json,
+        canon_path,
+        decode_subprocess_bytes,
+        get_huginn_root,
+        get_memory_root,
+        get_orca_exe,
+        get_python_exe,
+        is_pid_alive,
+        safe_subprocess_env,
+        terminate_process_tree,
+    )
+else:
+    import cm_standalone as _sa  # noqa: E402
+
+    project_resolver = _sa.StandaloneProjectResolver  # type: ignore
+    redact = _sa.StandaloneRedact  # type: ignore
+    redlines_core = _sa.StandaloneRedlinesCore  # type: ignore
+    FileLock = _sa.FileLock
+    IS_WINDOWS = _sa.IS_WINDOWS
+    LockBusyError = _sa.LockBusyError
+    atomic_write_json = _sa.atomic_write_json
+    canon_path = _sa.canon_path
+    decode_subprocess_bytes = _sa.decode_subprocess_bytes
+    get_huginn_root = _sa.get_huginn_root
+    get_memory_root = _sa.get_memory_root
+    get_orca_exe = _sa.get_orca_exe
+    get_python_exe = _sa.get_python_exe
+    is_pid_alive = _sa.is_pid_alive
+    safe_subprocess_env = _sa.safe_subprocess_env
+    terminate_process_tree = _sa.terminate_process_tree
 
 _MEM_ROOT = get_memory_root()
 
@@ -232,8 +264,9 @@ def run_cmd_group(
             time.sleep(0.03)
     finally:
         _ACTIVE_PIDS.discard(pid)
-        t_out.join(timeout=1.0)
-        t_err.join(timeout=1.0)
+        # 150ms orphan pipe cutoff prevents grandchild handle leaks from hanging the agent
+        t_out.join(timeout=0.15)
+        t_err.join(timeout=0.15)
         try:
             if proc.stdout:
                 proc.stdout.close()

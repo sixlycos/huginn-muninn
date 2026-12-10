@@ -1,64 +1,49 @@
 {
-  "$comment": "Example Antigravity hooks.json wiring for Huginn & Muninn. Rendered with real paths via scripts/install.py.",
-  "hooks": {
+  "muninn": {
+    "enabled": true,
     "SessionStart": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness antigravity"
-          }
-        ]
+        "type": "command",
+        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness antigravity",
+        "timeout": 10
       }
     ],
     "PreInvocation": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness antigravity"
-          }
-        ]
+        "type": "command",
+        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness antigravity",
+        "timeout": 10
       }
     ],
     "PreToolUse": [
       {
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness antigravity"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness antigravity",
+            "timeout": 10
           }
         ]
       }
     ],
     "PostToolUse": [
       {
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity"
-          }
-        ]
-      }
-    ],
-    "PostToolUseFailure": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity --failure"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity",
+            "timeout": 10
           }
         ]
       }
     ],
     "Stop": [
       {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness antigravity"
-          }
-        ]
+        "type": "command",
+        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness antigravity",
+        "timeout": 10
       }
     ]
   }

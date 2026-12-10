@@ -35,6 +35,7 @@ from muninn_guard import (
     EDIT_TOOLS,
     READ_ONLY_TOOLS,
     SHELL_TOOLS,
+    _parse_git_commit_invocation,
     append_friction,
     extract_command,
     extract_file_path,
@@ -42,7 +43,7 @@ from muninn_guard import (
     load_session_state,
     save_session_state,
 )
-from platform_compat import canon_path, get_hq_root, get_memory_root
+from platform_compat import IS_WINDOWS, FileLock, atomic_write_text, canon_path, get_hq_root, get_memory_root
 
 CODE_EXTENSIONS = {
     ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs",
@@ -172,12 +173,18 @@ def _deliver_module_l1_on_read(
     return None
 
 
-def _stamp_edited_under(state: dict[str, Any], scope_dir: str | None = None) -> None:
+def _stamp_edited_under(
+    state: dict[str, Any],
+    scope_dir: str | None = None,
+    allowed_exts: set[str] | None = None,
+) -> None:
     edited: dict[str, str] = dict(state.get("edited_files") or {})
     verified: dict[str, str] = dict(state.get("verified_hashes") or {})
     scope_c = canon_path(scope_dir) if scope_dir else ""
     for fp in list(edited.keys()):
         if scope_c and not (fp == scope_c or fp.startswith(scope_c + "/")):
+            continue
+        if allowed_exts is not None and Path(fp).suffix.lower() not in allowed_exts:
             continue
         cur = _sha256_disk(fp)
         if cur:
@@ -191,6 +198,81 @@ def _stamp_edited_under(state: dict[str, Any], scope_dir: str | None = None) -> 
         state["last_verify_ts"] = time.time()
         state["edited_code_files"] = []
         state["touched_money_or_auth"] = False
+
+
+def _infer_native_verify_exts(cmd: str) -> set[str] | None:
+    """Narrow native verification commands to their language family so `py_compile` never stamps `.ts`."""
+    low = cmd.lower()
+    if "run_all_tests.py" in low:
+        return None
+    exts: set[str] = set()
+    if re.search(r"\b(pytest|unittest|py_compile|ruff\s+check|run_tests\.py|cm_selftest\.py)\b", low):
+        exts.update({".py"})
+    if re.search(
+        r"\b(tsc|typecheck|type-check|next\s+build|vite\s+build|vitest|jest|eslint|oxlint|biome|playwright\s+test|orca(?:\.exe)?\s+plugin|wrangler\b|pnpm\b|npm\b|bun\b)\b",
+        low,
+    ):
+        exts.update({".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte", ".astro", ".css", ".scss", ".html"})
+    if re.search(r"\bcargo\s+(test|check)\b", low):
+        exts.update({".rs"})
+    if re.search(r"\bgo\s+(test|vet)\b", low):
+        exts.update({".go"})
+    return exts if exts else None
+
+
+def _auto_log_git_commit(cmd: str, cwd: str, memory_root: Path) -> None:
+    """Zero-token deterministic journal entry on successful `git commit` for registered non-private repos."""
+    if not re.search(r"(?i)\bgit\b[^\n]*\bcommit\b", cmd) or re.search(r"(?i)--dry-run\b|--help\b", cmd):
+        return
+    try:
+        import subprocess
+        from project_resolver import resolve_path
+        from redact import scrub
+
+        eff_cwd, _, _, _ = _parse_git_commit_invocation(cmd, cwd)
+        if not eff_cwd or canon_path(eff_cwd) == canon_path(memory_root):
+            return
+        proj = resolve_path(eff_cwd, memory_root=memory_root)
+        if not proj or proj.get("private") or proj.get("is_outer") or proj.get("is_global"):
+            return
+        pdir = str(proj.get("dir") or "")
+        if not pdir or pdir == "_global":
+            return
+        mem_dir = memory_root / "projects" / pdir
+        if not mem_dir.is_dir():
+            return
+
+        kwargs: dict[str, Any] = {"capture_output": True, "text": True, "timeout": 3.0, "encoding": "utf-8", "errors": "replace"}
+        if IS_WINDOWS:
+            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        log_r = subprocess.run(["git", "-C", eff_cwd, "log", "-1", "--pretty=format:%h|%s"], **kwargs)
+        if log_r.returncode != 0 or "|" not in (log_r.stdout or ""):
+            return
+        sha_raw, subj_raw = (log_r.stdout or "").strip().split("|", 1)
+        tag5 = sha_raw[:5]
+        subj = scrub(re.sub(r"\s+", " ", subj_raw).strip())[:72]
+        if not tag5 or not subj:
+            return
+
+        files_r = subprocess.run(["git", "-C", eff_cwd, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"], **kwargs)
+        fnames = [Path(x.strip()).name for x in (files_r.stdout or "").splitlines() if x.strip()]
+        f_summary = ", ".join(dict.fromkeys(fnames))[:90] if fnames else "tracked files"
+
+        jp = mem_dir / "journal.md"
+        with FileLock(memory_root / ".config" / "sync.lock", timeout=3.0):
+            existing = jp.read_text(encoding="utf-8", errors="replace") if jp.exists() else "# 工作日志\n"
+            if f"[c:{tag5}]" in existing:
+                return
+            stamp = time.strftime("%Y-%m-%d %H:%M")
+            entry = f"## {stamp} Commit · {subj}\n- 做了：提交变更（{f_summary}）[c:{tag5}]\n\n"
+            if existing.lstrip().startswith("# "):
+                first_nl = existing.find("\n")
+                updated = existing[: first_nl + 1] + "\n" + entry + existing[first_nl + 1 :].lstrip("\n")
+            else:
+                updated = "# 工作日志\n\n" + entry + existing.lstrip("\n")
+            atomic_write_text(jp, updated)
+    except Exception:
+        pass
 
 
 def _extract_cm_cwd_arg(cmd: str) -> str:
@@ -298,9 +380,14 @@ def evaluate_post_tool_use(
                 return {}
 
             if NATIVE_VERIFY_RE.search(cmd) and not ZERO_TEST_RE.search(output_text):
-                _stamp_edited_under(state, scope_dir=None)
+                _stamp_edited_under(state, scope_dir=None, allowed_exts=_infer_native_verify_exts(cmd))
                 save_session_state(session_id, cwd, state, root)
                 return {}
+
+            if re.search(r"(?i)\b(npm\s+run\s+dev|pnpm\s+(?:run\s+)?dev|yarn\s+dev|next\s+dev|vite(?:\s+dev)?)\b", cmd):
+                append_friction("info", "bare_dev_server", tool_name, memory_root=root)
+
+            _auto_log_git_commit(cmd, cwd, root)
 
     # 4. Tool failure -> friction telemetry + 3x repeat-failure alert
     if failed:

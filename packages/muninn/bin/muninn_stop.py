@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from muninn_guard import append_friction, load_session_state, save_session_state
-from platform_compat import IS_WINDOWS, get_hq_root, get_memory_root, get_python_exe
+from platform_compat import IS_WINDOWS, get_hq_root, get_memory_root, get_python_exe, is_huginn_installed
 
 
 def _load_stop_cfg() -> dict[str, Any]:
@@ -114,15 +114,16 @@ def evaluate_stop(
             "Stop",
             memory_root=root,
         )
+        v_cmd = "`cm check`" if is_huginn_installed() else "your project's test suite (`pytest` / `vitest` / `tsc`)"
         if money_auth:
             reason = (
                 f"[Muninn Money/Auth Gate] Payment/auth files modified ({file_list}) without verification. "
-                "Run `cm check` (and verify idempotency, signature checks, and race conditions) before shipping."
+                f"Run {v_cmd} (and verify idempotency, signature checks, and race conditions) before shipping."
             )
         else:
             reason = (
                 f"[Muninn Verify Gate] Code files modified ({file_list}) without verification. "
-                "Run `cm check` and include real command output before declaring completion."
+                f"Run {v_cmd} and include real command output before declaring completion."
             )
         if harness == "antigravity":
             return {"decision": "continue", "reason": reason}

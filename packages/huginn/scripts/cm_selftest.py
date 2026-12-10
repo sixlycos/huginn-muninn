@@ -543,6 +543,36 @@ class Suite7CmCli(BaseHuginnTest):
         self.assertLess(len(out.encode("utf-8")), 140)
         self.assertTrue(json.loads(out)["ok"])
 
+    def test_3_huginn_runs_100pct_standalone_without_muninn(self) -> None:
+        import shutil
+
+        isolated_huginn = self.tmp / "isolated-only-huginn" / "huginn"
+        shutil.copytree(SCRIPTS_DIR.parent, isolated_huginn, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        iso_cli = isolated_huginn / "scripts" / "cm_cli.py"
+        sample_proj = self.tmp / "iso-proj"
+        sample_proj.mkdir()
+        sample_py = sample_proj / "calc.py"
+        sample_py.write_text("def inc(x):\n    return x + 1\n", encoding="utf-8")
+
+        env = os.environ.copy()
+        env["HUGINN_STANDALONE"] = "1"
+        env["HUGINN_ROOT"] = str(isolated_huginn)
+        env["MUNINN_RECEIPT_DIR"] = str(self.tmp / "iso-receipts")
+        env.pop("MUNINN_BIN", None)
+        py = cm_core.get_python_exe()
+
+        r_doc = subprocess.run([py, "-X", "utf8", str(iso_cli), "doctor", str(sample_proj)], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_doc.returncode, 0, r_doc.stderr)
+        doc_json = json.loads(r_doc.stdout)
+        self.assertTrue(doc_json["ok"])
+        self.assertTrue(doc_json["standalone"])
+
+        r_chk = subprocess.run([py, "-X", "utf8", str(iso_cli), "check", str(sample_py), "--cwd", str(sample_proj)], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(r_chk.returncode, 0, r_chk.stderr)
+        chk_json = json.loads(r_chk.stdout)
+        self.assertTrue(chk_json["ok"])
+        self.assertTrue(chk_json["verified"])
+
 
 ALL_SUITES = [
     Suite1CmBatch,

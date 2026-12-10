@@ -11,10 +11,10 @@
 [![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB?style=flat-square&logo=python&logoColor=white)](./pyproject.toml)
 [![Platforms](https://img.shields.io/badge/OS-macOS%20%7C%20Windows%2011%20%7C%20Linux-0F172A?style=flat-square)](./ARCHITECTURE.md#4-dual-os-compatibility-matrix-platform_compatpy)
-[![Tests](https://img.shields.io/badge/Tests-29%20suites%20%7C%2061%20checks-16A34A?style=flat-square)](./scripts/run_all_tests.py)
+[![Tests](https://img.shields.io/badge/Tests-29%20suites%20%7C%2063%20checks-16A34A?style=flat-square)](./scripts/run_all_tests.py)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [简体中文](./README.zh-CN.md) · [Benchmarks](#measured-benchmarks--token-savings) · [10-Second Install](#10-second-previewable--reversible-install) · [Security & Opt-Outs](#security-boundaries-opt-outs--when-not-to-use-this) · [Architecture](./ARCHITECTURE.md)
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [Benchmarks](#measured-benchmarks--token-savings) · [Agent-First Install](#modular--agent-first-install-codex--claude-code--antigravity) · [Security & Opt-Outs](#security-boundaries-opt-outs--when-not-to-use-this) · [AGENTS.md](./AGENTS.md) · [Architecture](./ARCHITECTURE.md)
 
 <br />
 
@@ -67,41 +67,48 @@ Measured via [`scripts/benchmark.py`](./scripts/benchmark.py) on 120 bilingual a
 
 ---
 
-## 10-Second Previewable & Reversible Install
+## Modular & Agent-First Install (Codex · Claude Code · Antigravity)
 
-**Option A · Paste to your AI coding agent:**
+Huginn and Muninn are **100% decoupled**. Install both together for the HMAC-SHA256 commit handshake, or install either raven standalone (`--component both | huginn | muninn`). Every harness config receives a `.muninn.bak` backup before first edit, and `--verify --json` performs live STDIO MCP JSON-RPC + 3-harness Hook contract self-checks.
+
+**Option A · Paste directly into OpenAI Codex, Claude Code, or Antigravity** (auto-guided by [`AGENTS.md`](./AGENTS.md)):
 
 ```text
-Clone https://github.com/sixlycos/huginn-muninn.git, run `python3 -X utf8 scripts/run_all_tests.py`,
-preview `python3 -X utf8 scripts/install.py --apply --dry-run`, then apply and verify with `--doctor`.
+Clone https://github.com/sixlycos/huginn-muninn.git and follow AGENTS.md to install `--component both`
+(or `huginn` / `muninn` only) using `--apply --verify --json`, then register my current repo with `muninn register`.
 ```
 
-**Option B · Run directly in terminal (macOS / Linux / Windows):**
+**Option B · Deterministic terminal one-liners (`python3` on macOS/Linux · `python` on Windows):**
 
 ```bash
-git clone https://github.com/sixlycos/huginn-muninn.git
-cd huginn-muninn
-python3 -X utf8 scripts/run_all_tests.py            # 29 suites + privacy audit pass in ~12s
-python3 -X utf8 scripts/install.py --apply --dry-run # preview exact JSON/TOML merges & skill links
-python3 -X utf8 scripts/install.py --apply           # non-destructive merge + .muninn.bak backups
-python3 -X utf8 scripts/install.py --doctor          # verify Python, SQLite FTS5, git, cm, vault
+git clone https://github.com/sixlycos/huginn-muninn.git && cd huginn-muninn
+
+# 1. Full Dual-Raven suite (cm + muninn CLIs, FTS5 MCP, 5 Hooks, HMAC commit gate)
+python3 -X utf8 scripts/install.py --component both --apply --verify --json
+
+# 2. Or Huginn ONLY (standalone `cm` CLI + 8 playbooks; zero hooks, zero MCP, zero memory vault)
+python3 -X utf8 scripts/install.py --component huginn --apply --verify --json
+
+# 3. Or Muninn ONLY (local SQLite FTS5 memory MCP + on-demand `muninn curate` + optional guard)
+python3 -X utf8 scripts/install.py --component muninn --apply --verify --json
 ```
 
-- **Windows PowerShell**: replace `python3` with `python` (installs `cm.cmd` + `cm.ps1` and admin-free NTFS junctions).
-- **Target specific harnesses**: add `--only claude,codex,antigravity` or `--no-hooks` (MCP memory + `cm` CLI only).
-- **One-command clean uninstall**: `python3 -X utf8 scripts/install.py --uninstall` strips only Huginn/Muninn hooks, MCP entries, skill links, and `cm` shims while keeping all other MCP servers/hooks and your `~/.huginn-muninn/memory` vault untouched.
+- **Target specific harnesses**: add `--only claude`, `--only codex`, or `--only antigravity` (wires authentic Antigravity named-bundle `hooks.json`, Codex `config.toml` + `hooks.json`, and Claude `.claude.json` + `settings.json`). Add `--no-hooks` for MCP memory without hooks.
+- **Reversible per-component uninstall**: `python3 -X utf8 scripts/install.py --uninstall --component both` (or `huginn` / `muninn`) cleanly strips only selected entries while preserving all unrelated MCP servers/hooks and your `~/.huginn-muninn/memory` vault.
 
 ---
 
-## Daily `cm` CLI, 7 MCP Tools & Optional Orca Panel
+## Daily `cm` & `muninn` CLIs (On-Demand Curation, Zero Cron Needed)
 
 | Command / Layer | What It Does |
 |---|---|
-| `cm check [files...] [--typecheck] [--unslop]` | 5-step incremental test discovery (with 0-test static fallback: `tsc`, `py_compile`, `node --check`, `go vet`) + HMAC receipt |
+| `cm check [files...] [--typecheck] [--unslop]` | 5-step incremental & monorepo test discovery (0-test static fallback: `tsc`, `py_compile`, `node --check`, `go vet`) + HMAC receipt |
 | `cm ui /route [--before\|--after]` | Dual-viewport (`390x844` + `1440x900`) visual verification into `<512 KB` pure HTML+CSS diffs with isolated `--before` staging |
 | `cm server [/a,/b] [--seo] [--ui /a --after]` | `<60 ms` same-repo server reuse or managed startup with fast-fail `4xx`/`5xx` probes and clean tree teardown |
-| `cm batch --cmd 'a::cmd1' --cmd 'cmd2' --fail-fast` | Concurrent batch runner; aborts sibling process trees in `<0.2 s` on first failure |
-| `cm http <url...> [--seo]` / `cm unslop <file...>` | Redirect/SSRF/noindex HTTP probe and bilingual anti-slop prose linter |
+| `cm batch --cmd 'a::cmd1' --cmd 'cmd2' --fail-fast` | Concurrent batch runner; aborts sibling process trees in `<0.2 s` on first failure (`150 ms` orphan pipe cutoff) |
+| `muninn register [repo_path]` | Register a local Git repo into Muninn's SQLite FTS5 vault (`git commit` auto-logs 0-token breadcrumbs into `journal.md`) |
+| `muninn curate [--project <slug>] [--force] [--run]` | **On-demand memory curation** (no background cron required): issues a 30-min single-project lease & verifies all 9 curator invariants |
+| `muninn status [--json]` / `muninn search <query>` | Instant vault health snapshot and terminal `1.1 ms` hybrid CJK/English FTS5 search |
 | **Muninn 7 STDIO MCP Tools** | `memory_search`, `memory_get_brief`, `memory_pending_decisions`, `memory_record_card`, `memory_update_lesson`, `memory_mark_done`, `memory_impact_check` |
 | **Orca Desktop Sidebar** *(Optional)* | `orca plugin install adapters/orca-plugin` (`local.muninn-panel` v7.3.0: zero-token decision console & `--surface chat` handoff) |
 

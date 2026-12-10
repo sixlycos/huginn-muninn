@@ -77,7 +77,7 @@ def build_report(
     fric_counts = collections.Counter(str(r.get("rule")) for r in frics if r.get("rule"))
 
     guard_ok = True
-    if run_guard_selftest:
+    if run_guard_selftest and cm_core.HAS_MUNINN:
         guard_py = mroot / ".config" / "bin" / "muninn_guard.py"
         if not guard_py.exists():
             guard_py = cm_core._MUNINN_BIN / "muninn_guard.py"

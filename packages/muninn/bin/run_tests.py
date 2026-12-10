@@ -268,14 +268,20 @@ class Suite01PlatformInvariants(BaseMuninnTest):
             json.dumps({"mcpServers": {"github": {"command": "npx"}}}), encoding="utf-8"
         )
         (agy_cfg / "hooks.json").write_text(
-            json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo user-keep"}]}]}}),
+            json.dumps(
+                {
+                    "orca-status": {
+                        "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "echo user-keep"}]}]
+                    }
+                }
+            ),
             encoding="utf-8",
         )
         (claude_dir / "settings.json").write_text(
             json.dumps(
                 {
                     "mcpServers": {"context7": {"command": "npx"}},
-                    "hooks": {"PreToolUse": [{"matcher": ".*", "hooks": [{"type": "command", "command": "fastsh-hook"}]}]},
+                    "hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "fastsh-hook"}]}]},
                 }
             ),
             encoding="utf-8",
@@ -285,6 +291,10 @@ class Suite01PlatformInvariants(BaseMuninnTest):
         )
         (codex_dir / "config.toml").write_text(
             'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "npx"\n', encoding="utf-8"
+        )
+        (codex_dir / "hooks.json").write_text(
+            json.dumps({"hooks": {"PreToolUse": [{"hooks": [{"type": "command", "command": "codex-user-hook"}]}]}}),
+            encoding="utf-8",
         )
 
         fake_hq = fake_home / ".huginn-muninn"
@@ -300,8 +310,42 @@ class Suite01PlatformInvariants(BaseMuninnTest):
             import contextlib
             import io
 
+            # 1. Test standalone --component huginn first (must NOT touch MCP, Hooks, or create memory vault)
+            h_only_buf = io.StringIO()
+            with contextlib.redirect_stdout(h_only_buf):
+                rc_h = hm_install.main(
+                    [
+                        "--component",
+                        "huginn",
+                        "--apply",
+                        "--verify",
+                        "--json",
+                        "--only",
+                        "antigravity,claude,codex",
+                        "--memory-root",
+                        str(fake_mem),
+                        "--bin-dir",
+                        str(fake_bin),
+                        "--skills-dir",
+                        str(fake_skills),
+                    ]
+                )
+            self.assertEqual(rc_h, 0, h_only_buf.getvalue())
+            h_res = json.loads(h_only_buf.getvalue())
+            self.assertTrue(h_res["ok"])
+            self.assertTrue(h_res["verification"]["ok"])
+            self.assertFalse(fake_mem.exists())
+            self.assertTrue((fake_skills / "huginn").exists())
+            self.assertFalse((fake_skills / "muninn-curator").exists())
+            self.assertNotIn("muninn", json.loads((agy_cfg / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"])
+
+            # 2. Now install --component both with --verify --json and test idempotence
             argv_apply = [
+                "--component",
+                "both",
                 "--apply",
+                "--verify",
+                "--json",
                 "--only",
                 "antigravity,claude,codex",
                 "--memory-root",
@@ -311,9 +355,13 @@ class Suite01PlatformInvariants(BaseMuninnTest):
                 "--skills-dir",
                 str(fake_skills),
             ]
-            with contextlib.redirect_stdout(io.StringIO()):
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
                 self.assertEqual(hm_install.main(argv_apply), 0)
-                # Re-run --apply to verify idempotence (no duplicate hooks, original .muninn.bak preserved)
+            apply_res = json.loads(out_buf.getvalue())
+            self.assertTrue(apply_res["ok"])
+            self.assertTrue(apply_res["verification"]["ok"])
+            with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(hm_install.main(argv_apply), 0)
 
             self.assertTrue((agy_cfg / "mcp_config.json.muninn.bak").exists())
@@ -321,20 +369,55 @@ class Suite01PlatformInvariants(BaseMuninnTest):
             self.assertTrue((claude_dir / "settings.json.muninn.bak").exists())
             self.assertTrue((fake_home / ".claude.json.muninn.bak").exists())
             self.assertTrue((codex_dir / "config.toml.muninn.bak").exists())
+            self.assertTrue((codex_dir / "hooks.json.muninn.bak").exists())
 
-            agy_hooks_after = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-            self.assertEqual(len(agy_hooks_after), 2)
+            # Antigravity official named-bundle top-level `"muninn"` + `"orca-status"` preserved
+            agy_hooks_doc = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("orca-status", agy_hooks_doc)
+            self.assertIn("muninn", agy_hooks_doc)
+            self.assertTrue(agy_hooks_doc["muninn"]["enabled"])
+
+            # Claude settings.json & .claude.json both wired
             claude_doc_after = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("context7", claude_doc_after["mcpServers"])
             self.assertIn("muninn", claude_doc_after["mcpServers"])
             self.assertEqual(len(claude_doc_after["hooks"]["PreToolUse"]), 2)
+            self.assertIn("muninn", json.loads((fake_home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"])
+
+            # Codex config.toml & hooks.json both wired
             codex_after = (codex_dir / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.other]", codex_after)
             self.assertEqual(codex_after.count("[mcp_servers.muninn]"), 1)
+            codex_hooks_after = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            self.assertEqual(len(codex_hooks_after), 2)
 
-            # Uninstall and confirm clean rollback while preserving user configs & memory vault
+            # 3. Partial uninstall of --component huginn leaves Muninn intact
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    hm_install.main(
+                        [
+                            "--uninstall",
+                            "--component",
+                            "huginn",
+                            "--memory-root",
+                            str(fake_mem),
+                            "--bin-dir",
+                            str(fake_bin),
+                            "--skills-dir",
+                            str(fake_skills),
+                        ]
+                    ),
+                    0,
+                )
+            self.assertFalse((fake_skills / "huginn").exists())
+            self.assertTrue((fake_skills / "muninn-curator").exists())
+            self.assertIn("muninn", json.loads((agy_cfg / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"])
+
+            # 4. Full uninstall removes Muninn cleanly while preserving user configs & memory vault
             argv_un = [
                 "--uninstall",
+                "--component",
+                "both",
                 "--memory-root",
                 str(fake_mem),
                 "--bin-dir",
@@ -348,9 +431,9 @@ class Suite01PlatformInvariants(BaseMuninnTest):
             agy_mcp_un = json.loads((agy_cfg / "mcp_config.json").read_text(encoding="utf-8"))
             self.assertIn("github", agy_mcp_un["mcpServers"])
             self.assertNotIn("muninn", agy_mcp_un["mcpServers"])
-            agy_hooks_un = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
-            self.assertEqual(len(agy_hooks_un), 1)
-            self.assertIn("user-keep", agy_hooks_un[0]["hooks"][0]["command"])
+            agy_hooks_un = json.loads((agy_cfg / "hooks.json").read_text(encoding="utf-8"))
+            self.assertIn("orca-status", agy_hooks_un)
+            self.assertNotIn("muninn", agy_hooks_un)
 
             claude_un = json.loads((claude_dir / "settings.json").read_text(encoding="utf-8"))
             self.assertIn("context7", claude_un["mcpServers"])
@@ -360,8 +443,10 @@ class Suite01PlatformInvariants(BaseMuninnTest):
             codex_un = (codex_dir / "config.toml").read_text(encoding="utf-8")
             self.assertIn("[mcp_servers.other]", codex_un)
             self.assertNotIn("muninn", codex_un)
+            codex_hooks_un = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"]
+            self.assertEqual(len(codex_hooks_un), 1)
 
-            self.assertFalse((fake_skills / "huginn").exists())
+            self.assertFalse((fake_skills / "muninn-curator").exists())
             self.assertTrue((repo_root / "packages" / "huginn" / "SKILL.md").exists())
             self.assertTrue((fake_mem / "curator.md").exists())
             self.assertFalse((fake_hq / "install.json").exists())
@@ -374,6 +459,100 @@ class Suite01PlatformInvariants(BaseMuninnTest):
                 os.environ.pop("HUGINN_MUNINN_HOME", None)
             else:
                 os.environ["HUGINN_MUNINN_HOME"] = old_hq
+
+    def test_muninn_cli_ondemand_curate_autolog_commit_and_lang_isolated_verify(self) -> None:
+        import contextlib
+        import io
+        import muninn_cli
+
+        # 1. Register a brand-new git repo via `muninn register`
+        new_repo = self.tmp_root / "fresh-saas"
+        new_repo.mkdir()
+        subprocess.run(["git", "-C", str(new_repo), "init", "-b", "main"], capture_output=True)
+        subprocess.run(["git", "-C", str(new_repo), "config", "user.email", "dev@example.com"], capture_output=True)
+        subprocess.run(["git", "-C", str(new_repo), "config", "user.name", "dev"], capture_output=True)
+        (new_repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(new_repo), "add", "app.py"], capture_output=True)
+        subprocess.run(["git", "-C", str(new_repo), "commit", "-m", "feat: bootstrap fresh saas"], capture_output=True)
+
+        reg = muninn_cli.register_project(new_repo, memory_root=self.mem)
+        self.assertTrue(reg["ok"])
+        self.assertEqual(reg["dir"], "fresh-saas")
+
+        # 2. PostToolUse auto-journals successful git commit with 0 LLM tokens
+        muninn_post_tool.evaluate_post_tool_use(
+            "claude",
+            {
+                "session_id": "s-autolog",
+                "cwd": str(new_repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": 'git commit -m "feat: bootstrap fresh saas"'},
+            },
+            memory_root=self.mem,
+        )
+        j_txt = (self.mem / "projects" / "fresh-saas" / "journal.md").read_text(encoding="utf-8")
+        self.assertIn("Commit · feat: bootstrap fresh saas", j_txt)
+
+        # 3. On-demand `muninn curate --project fresh-saas --json` issues active lease & unlocks guard write boundary
+        cur_buf = io.StringIO()
+        with contextlib.redirect_stdout(cur_buf):
+            rc_c = muninn_cli.main(["curate", "--project", "fresh-saas", "--json"])
+        self.assertEqual(rc_c, 0)
+        claim = json.loads(cur_buf.getvalue())
+        self.assertTrue(claim["dispatch"])
+        self.assertEqual(claim["dir"], "fresh-saas")
+
+        # Guard allows writing MEMORY.md for `fresh-saas` under active on-demand lease, while still denying `demo`
+        g_leased = muninn_guard.evaluate_pre_tool_use(
+            "antigravity",
+            {
+                "conversationId": "s-cur",
+                "cwd": str(new_repo),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(self.mem / "projects" / "fresh-saas" / "MEMORY.md"), "Replacement": "ok"},
+                },
+            },
+            self.mem,
+        )
+        self.assertEqual(g_leased["decision"], "allow")
+        g_other = muninn_guard.evaluate_pre_tool_use(
+            "antigravity",
+            {
+                "conversationId": "s-cur",
+                "cwd": str(new_repo),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {"Path": str(self.mem / "projects" / "demo" / "MEMORY.md"), "Replacement": "no"},
+                },
+            },
+            self.mem,
+        )
+        self.assertEqual(g_other["decision"], "deny")
+
+        # 4. Language-isolated native verification: `py_compile` must NOT stamp an edited `.ts` file!
+        py_f = new_repo / "helper.py"
+        ts_f = new_repo / "webhook.ts"
+        py_f.write_text("a = 1\n", encoding="utf-8")
+        ts_f.write_text("export const w = 1;\n", encoding="utf-8")
+        for fp in (py_f, ts_f):
+            muninn_post_tool.evaluate_post_tool_use(
+                "antigravity",
+                {"conversationId": "s-iso", "cwd": str(new_repo), "toolCall": {"name": "write_file", "args": {"Path": str(fp)}}},
+                memory_root=self.mem,
+            )
+        muninn_post_tool.evaluate_post_tool_use(
+            "antigravity",
+            {
+                "conversationId": "s-iso",
+                "cwd": str(new_repo),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "python -m py_compile helper.py"}},
+            },
+            memory_root=self.mem,
+        )
+        st_iso = muninn_guard.load_session_state("s-iso", str(new_repo), self.mem)
+        self.assertIn(platform_compat.canon_path(py_f), st_iso["verified_hashes"])
+        self.assertNotIn(platform_compat.canon_path(ts_f), st_iso["verified_hashes"])
 
 
 # Suite 2: redact

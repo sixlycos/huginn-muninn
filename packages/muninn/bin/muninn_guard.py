@@ -37,6 +37,7 @@ from platform_compat import (
     get_policy_file,
     get_receipt_dir,
     is_abs_path,
+    is_huginn_installed,
 )
 
 READ_ONLY_TOOLS = {
@@ -429,11 +430,15 @@ def _check_git_commit_gates(
             unverified.append(Path(fp).name)
 
     if unverified:
+        verify_hint = (
+            "Run `cm check` (or real project tests) after your latest edits before committing."
+            if is_huginn_installed()
+            else "Run your project's test suite (`pytest` / `vitest` / `tsc` / `cargo test` / `go test`) after your latest edits before committing."
+        )
         return (
             "deny",
             "unverified_commit_gate",
-            f"Unverified code edits detected ({', '.join(unverified[:4])}). "
-            "Run `cm check` (or real project tests) after your latest edits before committing.",
+            f"Unverified code edits detected ({', '.join(unverified[:4])}). {verify_hint}",
         )
 
     # 2. Orca UI visual delivery gate
@@ -578,7 +583,10 @@ def evaluate_pre_tool_use(
         # Fail-Closed #2: redlines_core load failure
         return format_decision(harness, "deny", f"Fail-closed: Muninn guard core failed to load ({exc}).")
 
-    proj_rec = resolve_path(cwd, memory_root=root) if cwd else None
+    target_hint_path = extract_file_path(args) or cwd
+    proj_rec = (resolve_path(target_hint_path, memory_root=root) if target_hint_path else None) or (
+        resolve_path(cwd, memory_root=root) if cwd else None
+    )
     proj_name = str(proj_rec.get("dir")) if proj_rec else "_unknown"
     proj_priv = bool(proj_rec.get("private")) if proj_rec else False
     state = load_session_state(session_id, cwd, root)
@@ -621,8 +629,25 @@ def evaluate_pre_tool_use(
                     auto_approve=auto_approve,
                 )
 
-        # Protected vault / raw memory write check
+        # Protected vault / raw memory write check (permits curator mode OR active on-demand curation lease for that project)
         allow_mem = sandbox_mode == "curator"
+        if not allow_mem and norm_p:
+            mem_proj_base = canon_path(root / "projects")
+            if norm_p.startswith(mem_proj_base + "/"):
+                rel_parts = norm_p[len(mem_proj_base) + 1 :].split("/")
+                cand_pdir = rel_parts[0] if rel_parts else ""
+                if cand_pdir:
+                    try:
+                        cstate_p = root / ".config" / "curator-state.json"
+                        if cstate_p.exists():
+                            cs = json.loads(cstate_p.read_text(encoding="utf-8"))
+                            ac = ((cs.get("projects") or {}).get(cand_pdir) or {}).get("active_claim")
+                            if isinstance(ac, dict):
+                                lease_ts = max(float(ac.get("started_at") or 0), float(ac.get("claimed_at") or 0))
+                                if lease_ts > 0 and (time.time() - lease_ts) < 1800:
+                                    allow_mem = True
+                    except Exception:
+                        pass
         p_hit = check_path_redline(fpath, allow_memory_write=allow_mem)
         if p_hit:
             append_friction("deny", p_hit[0], tool_name, proj_name, proj_priv, root)

@@ -1,12 +1,12 @@
 {
-  "$comment": "Example Claude Code settings.json snippet for Muninn hooks & MCP. Rendered with real paths via scripts/install.py.",
   "hooks": {
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness claude",
+            "timeout": 10
           }
         ]
       }
@@ -16,29 +16,44 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness claude",
+            "timeout": 10
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": ".*",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness claude",
+            "timeout": 10
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": ".*",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude --failure",
+            "timeout": 10
           }
         ]
       }
@@ -48,7 +63,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness claude"
+            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness claude",
+            "timeout": 10
           }
         ]
       }

@@ -26,7 +26,7 @@ from typing import Any
 import cm_core
 import unslop_check
 
-TEST_FILE_RE = re.compile(r"(?i)(?:^test_.*\.py$|_test\.py$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|_test\.go$|run_tests\.py$)")
+TEST_FILE_RE = re.compile(r"(?i)(?:^test_.*\.py$|_test\.py$|_selftest\.py$|\.test\.[jt]sx?$|\.spec\.[jt]sx?$|_test\.go$|run_tests\.py$)")
 INTEGRATION_RE = re.compile(r"(?i)\.integration\.test\.[jt]sx?$")
 ZERO_TEST_RE = re.compile(r"(?i)(Ran 0 tests|\b0 passed\b|collected 0 items|no tests ran)")
 BANNER_LINE_RE = re.compile(r"(?i)^(===+ test session starts|platform |cachedir:|rootdir:|plugins:|collected |RUN\s+v\d|PASS\s+v\d)")
@@ -102,13 +102,14 @@ def _discover_tests(root: Path, changed: list[Path]) -> dict[str, list[Path]]:
             go_pkgs.append(f.parent)
         stems.add(f.stem)
 
-        # Step 3: sibling / tests / __tests__ matching stem
-        for base_dir in (f.parent, f.parent / "__tests__", root / "tests", root / "__tests__"):
+        # Step 3: sibling / tests / test / __tests__ matching stem + sibling monorepo suite runners
+        for base_dir in (f.parent, f.parent / "__tests__", f.parent / "tests", f.parent / "test", root / "tests", root / "test", root / "__tests__"):
             if not base_dir.is_dir():
                 continue
             for cand_name in (
                 f"test_{f.stem}.py",
                 f"{f.stem}_test.py",
+                f"{f.stem}_selftest.py",
                 f"{f.stem}.test.ts",
                 f"{f.stem}.test.tsx",
                 f"{f.stem}.spec.ts",
@@ -117,6 +118,12 @@ def _discover_tests(root: Path, changed: list[Path]) -> dict[str, list[Path]]:
                 cand = base_dir / cand_name
                 if cand.exists():
                     _add(cand)
+        if f.suffix.lower() == ".py":
+            for sib_runner in (f.parent / "run_tests.py", f.parent / "cm_selftest.py"):
+                if sib_runner.exists():
+                    _add(sib_runner)
+            for sft in f.parent.glob("*_selftest.py"):
+                _add(sft)
 
     # Step 4: .codegraph affected (if present)
     if (root / ".codegraph").exists() and shutil.which("codegraph") and changed:
@@ -258,43 +265,63 @@ def run_check(
 
         # Run Python tests
         if discovered["python"]:
-            py_runner = _find_python_pytest(root)
-            if len(discovered["python"]) == 1 and discovered["python"][0].name == "run_tests.py":
-                cmd = [cm_core.get_python_exe(), "-X", "utf8", str(discovered["python"][0]), "--quiet"]
-            elif py_runner[-1] == "unittest":
-                loader_code = (
-                    "import importlib.util, pathlib, sys, unittest\n"
-                    "suite = unittest.TestSuite()\n"
-                    "loader = unittest.TestLoader()\n"
-                    "for idx, fp in enumerate(sys.argv[1:]):\n"
-                    "    p = pathlib.Path(fp).resolve()\n"
-                    "    if str(p.parent) not in sys.path:\n"
-                    "        sys.path.insert(0, str(p.parent))\n"
-                    "    spec = importlib.util.spec_from_file_location(f'_cm_test_{idx}_{p.stem}', str(p))\n"
-                    "    mod = importlib.util.module_from_spec(spec)\n"
-                    "    sys.modules[spec.name] = mod\n"
-                    "    spec.loader.exec_module(mod)\n"
-                    "    suite.addTests(loader.loadTestsFromModule(mod))\n"
-                    "res = unittest.TextTestRunner(verbosity=1).run(suite)\n"
-                    "raise SystemExit(0 if res.wasSuccessful() else 1)\n"
+            standalone_runners = [
+                p for p in discovered["python"] if p.name == "run_tests.py" or p.name.endswith("_selftest.py")
+            ]
+            unit_modules = [p for p in discovered["python"] if p not in standalone_runners]
+
+            for sr in standalone_runners:
+                r = cm_core.run_cmd_group([cm_core.get_python_exe(), "-X", "utf8", str(sr), "--quiet"], cwd=root, timeout=120.0)
+                combined = (r["stdout"] or "") + "\n" + (r["stderr"] or "")
+                zero_fp = bool(ZERO_TEST_RE.search(combined))
+                ok = r["ok"] and not zero_fp
+                checks.append(
+                    {
+                        "kind": "python_tests",
+                        "ok": ok,
+                        "files": [sr.name],
+                        "ms": r["ms"],
+                        "zero_test_false_positive": zero_fp,
+                        "output": _strip_runner_banners(combined) if ok else cm_core.sanitize_output(combined, 2048),
+                    }
                 )
-                cmd = [cm_core.get_python_exe(), "-X", "utf8", "-c", loader_code, *[str(p) for p in discovered["python"]]]
-            else:
-                cmd = [*py_runner, *[str(p) for p in discovered["python"]]]
-            r = cm_core.run_cmd_group(cmd, cwd=root, timeout=120.0)
-            combined = (r["stdout"] or "") + "\n" + (r["stderr"] or "")
-            zero_fp = bool(ZERO_TEST_RE.search(combined))
-            ok = r["ok"] and not zero_fp
-            checks.append(
-                {
-                    "kind": "python_tests",
-                    "ok": ok,
-                    "files": [p.name for p in discovered["python"]],
-                    "ms": r["ms"],
-                    "zero_test_false_positive": zero_fp,
-                    "output": _strip_runner_banners(combined) if ok else cm_core.sanitize_output(combined, 2048),
-                }
-            )
+
+            if unit_modules:
+                py_runner = _find_python_pytest(root)
+                if py_runner[-1] == "unittest":
+                    loader_code = (
+                        "import importlib.util, pathlib, sys, unittest\n"
+                        "suite = unittest.TestSuite()\n"
+                        "loader = unittest.TestLoader()\n"
+                        "for idx, fp in enumerate(sys.argv[1:]):\n"
+                        "    p = pathlib.Path(fp).resolve()\n"
+                        "    if str(p.parent) not in sys.path:\n"
+                        "        sys.path.insert(0, str(p.parent))\n"
+                        "    spec = importlib.util.spec_from_file_location(f'_cm_test_{idx}_{p.stem}', str(p))\n"
+                        "    mod = importlib.util.module_from_spec(spec)\n"
+                        "    sys.modules[spec.name] = mod\n"
+                        "    spec.loader.exec_module(mod)\n"
+                        "    suite.addTests(loader.loadTestsFromModule(mod))\n"
+                        "res = unittest.TextTestRunner(verbosity=1).run(suite)\n"
+                        "raise SystemExit(0 if res.wasSuccessful() else 1)\n"
+                    )
+                    cmd = [cm_core.get_python_exe(), "-X", "utf8", "-c", loader_code, *[str(p) for p in unit_modules]]
+                else:
+                    cmd = [*py_runner, *[str(p) for p in unit_modules]]
+                r = cm_core.run_cmd_group(cmd, cwd=root, timeout=120.0)
+                combined = (r["stdout"] or "") + "\n" + (r["stderr"] or "")
+                zero_fp = bool(ZERO_TEST_RE.search(combined))
+                ok = r["ok"] and not zero_fp
+                checks.append(
+                    {
+                        "kind": "python_tests",
+                        "ok": ok,
+                        "files": [p.name for p in unit_modules],
+                        "ms": r["ms"],
+                        "zero_test_false_positive": zero_fp,
+                        "output": _strip_runner_banners(combined) if ok else cm_core.sanitize_output(combined, 2048),
+                    }
+                )
 
         # Run JS/TS tests
         if discovered["js"]:

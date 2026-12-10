@@ -104,8 +104,12 @@ def evaluate_pre_invocation(
             proj = resolve_path(cwd, memory_root=root) if cwd else None
             pdir = str(proj.get("dir")) if proj and not proj.get("private") else None
             matched = match_hints(prompt, pdir, root)
-            if matched:
-                messages.append("[Muninn 记忆线索] 可能相关的历史卡片：" + "、".join(matched) + "。")
+            already_hinted = set(state.get("hinted_cards") or [])
+            fresh = [m for m in matched if m not in already_hinted]
+            if fresh:
+                messages.append("[Muninn 记忆线索] 可能相关的历史卡片：" + "、".join(fresh) + "。")
+                already_hinted.update(fresh)
+                state["hinted_cards"] = sorted(already_hinted)[-30:]
             state["last_hinted_prompt"] = prompt[:200]
             dirty = True
 

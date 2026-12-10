@@ -306,8 +306,14 @@ def pick(
     return proj, j
 
 
-def claim_next(memory_root: Path | None = None, now: float | None = None, skip_git: bool = False) -> dict[str, Any]:
-    """Claim the next 'go' project, write brief file, record lease, return dispatch JSON."""
+def claim_next(
+    memory_root: Path | None = None,
+    now: float | None = None,
+    skip_git: bool = False,
+    target_project: str | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Claim the next 'go' project (or an explicit on-demand target_project), write brief, record lease."""
     root = memory_root or get_memory_root()
     cfg = load_muninn_config(root)
     cur_now = float(now if now is not None else time.time())
@@ -315,7 +321,30 @@ def claim_next(memory_root: Path | None = None, now: float | None = None, skip_g
 
     with FileLock(root / ".config" / "curator.lock", timeout=10.0):
         state = load_curator_state(root)
-        picked = pick(root, now=cur_now, skip_git=skip_git)
+        picked: tuple[dict[str, Any], dict[str, Any]] | None = None
+        if target_project:
+            projs = load_projects_registry(root)
+            match = next((p for p in projs if str(p.get("dir", "")) == target_project and not p.get("retired")), None)
+            if not match:
+                return {"dispatch": False, "reason": "unknown_project", "project": target_project}
+            j_target = judge(match, state, memory_root=root, cfg=cfg, now=cur_now, skip_git=skip_git)
+            if j_target["status"] != "go" and not force:
+                return {
+                    "dispatch": False,
+                    "reason": j_target["reason"],
+                    "status": j_target["status"],
+                    "project": target_project,
+                    "hint": f"Pass --force to curate '{target_project}' on-demand even when status is {j_target['status']}.",
+                }
+            picked = (match, j_target)
+        else:
+            picked = pick(root, now=cur_now, skip_git=skip_git)
+            if not picked and force:
+                projs = [p for p in load_projects_registry(root) if not p.get("retired") and not p.get("private") and p.get("dir") != "_global"]
+                if projs:
+                    j_first = judge(projs[0], state, memory_root=root, cfg=cfg, now=cur_now, skip_git=skip_git)
+                    picked = (projs[0], j_first)
+
         if not picked:
             return {"dispatch": False, "reason": "no_go_project"}
 

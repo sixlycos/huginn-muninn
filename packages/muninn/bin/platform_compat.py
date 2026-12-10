@@ -167,6 +167,9 @@ def get_huginn_root() -> Path:
     env = os.environ.get("HUGINN_ROOT", "").strip()
     if env:
         return Path(env)
+    manifest_hr = str(_read_install_manifest().get("huginn_root") or "").strip()
+    if manifest_hr and Path(manifest_hr).exists():
+        return Path(manifest_hr)
     # In-repo monorepo layout: packages/muninn/bin/platform_compat.py -> packages/huginn
     repo_cand = Path(__file__).resolve().parents[2] / "huginn"
     if (repo_cand / "scripts" / "cm_core.py").exists():
@@ -175,6 +178,19 @@ def get_huginn_root() -> Path:
     if hq_cand.exists():
         return hq_cand
     return Path.home() / ".agents" / "skills" / "huginn"
+
+
+def is_huginn_installed() -> bool:
+    """Return True if Huginn (`cm` CLI) is installed/enabled alongside Muninn."""
+    if os.environ.get("MUNINN_STANDALONE") == "1":
+        return False
+    manifest = _read_install_manifest()
+    if "huginn_enabled" in manifest:
+        return bool(manifest.get("huginn_enabled"))
+    if shutil.which("cm"):
+        return True
+    hr = get_huginn_root()
+    return (hr / "scripts" / "cm_cli.py").exists()
 
 
 def get_orca_data_dirs() -> list[Path]:

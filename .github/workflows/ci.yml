@@ -34,10 +34,12 @@ jobs:
       - name: Run Huginn 7-suite self-test
         run: python -X utf8 packages/huginn/scripts/cm_selftest.py
 
-      - name: Dry-run cross-platform installer, uninstaller & doctor
+      - name: Dry-run modular installer (both / huginn / muninn), uninstaller & doctor
         run: |
-          python -X utf8 scripts/install.py --dry-run
-          python -X utf8 scripts/install.py --uninstall --dry-run
+          python -X utf8 scripts/install.py --component both --apply --dry-run --json
+          python -X utf8 scripts/install.py --component huginn --apply --dry-run --json
+          python -X utf8 scripts/install.py --component muninn --apply --dry-run --json
+          python -X utf8 scripts/install.py --uninstall --component both --dry-run --json
           python -X utf8 scripts/install.py --doctor
 
       - name: Run reproducible benchmark smoke check
