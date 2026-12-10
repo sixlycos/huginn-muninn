@@ -40,6 +40,12 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/sixlycos/huginn-muninn"
+Repository = "https://github.com/sixlycos/huginn-muninn"
+Issues = "https://github.com/sixlycos/huginn-muninn/issues"
+Documentation = "https://github.com/sixlycos/huginn-muninn#readme"
+
 [tool.ruff]
 line-length = 120
 target-version = "py310"

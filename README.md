@@ -8,6 +8,7 @@
 
 Native on macOS, Windows 11, and Linux. Zero third-party Python dependencies.
 
+[![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(stdlib%20only)-3776AB?style=flat-square&logo=python&logoColor=white)](./pyproject.toml)
 [![Platforms](https://img.shields.io/badge/OS-macOS%20%7C%20Windows%2011%20%7C%20Linux-0F172A?style=flat-square)](./ARCHITECTURE.md#4-dual-os-compatibility-matrix-platform_compatpy)
 [![Guard Latency](https://img.shields.io/badge/Guard%20Latency-%3C15ms-D97706?style=flat-square)](./SECURITY.md)
@@ -78,7 +79,7 @@ Most AI coding setups put safety boundaries and engineering discipline into Mark
 ### 1. Clone and see all tests pass first
 
 ```bash
-git clone https://github.com/<your-handle>/huginn-muninn.git
+git clone https://github.com/sixlycos/huginn-muninn.git
 cd huginn-muninn
 python3 -X utf8 scripts/run_all_tests.py
 ```

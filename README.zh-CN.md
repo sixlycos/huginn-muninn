@@ -8,6 +8,7 @@
 
 原生同源支持 macOS、Windows 11 与 Linux，零第三方 Python 依赖。
 
+[![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B%20(%E4%BB%85%E6%A0%87%E5%87%86%E5%BA%93)-3776AB?style=flat-square&logo=python&logoColor=white)](./pyproject.toml)
 [![Platforms](https://img.shields.io/badge/OS-macOS%20%7C%20Windows%2011%20%7C%20Linux-0F172A?style=flat-square)](./ARCHITECTURE.md#4-dual-os-compatibility-matrix-platform_compatpy)
 [![Guard Latency](https://img.shields.io/badge/%E9%97%A8%E7%A6%81%E5%BB%B6%E8%BF%9F-%3C15ms-D97706?style=flat-square)](./SECURITY.md)
@@ -78,7 +79,7 @@
 ### 1. 克隆仓库，先跑全量自检亲眼见绿
 
 ```bash
-git clone https://github.com/<your-handle>/huginn-muninn.git
+git clone https://github.com/sixlycos/huginn-muninn.git
 cd huginn-muninn
 python3 -X utf8 scripts/run_all_tests.py
 ```
