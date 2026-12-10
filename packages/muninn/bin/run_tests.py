@@ -251,7 +251,10 @@ class Suite01PlatformInvariants(BaseMuninnTest):
         import importlib.util
 
         repo_root = Path(__file__).resolve().parents[3]
-        spec = importlib.util.spec_from_file_location("hm_install", str(repo_root / "scripts" / "install.py"))
+        install_script = repo_root / "scripts" / "install.py"
+        if not install_script.exists():
+            self.skipTest("scripts/install.py not present in standalone deployed memory/.config/bin layout")
+        spec = importlib.util.spec_from_file_location("hm_install", str(install_script))
         assert spec and spec.loader
         hm_install = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(hm_install)

@@ -480,7 +480,7 @@ def evaluate_post_tool_use(
 
         if threshold > 0 and fcounts[sig] == threshold:
             msg = (
-                f"[Muninn Friction Alert] Tool failure ({tool_name}) repeated {threshold} times in this session. "
+                f"[Muninn Friction Alert | Poteto Friction Alert] Tool failure ({tool_name}) repeated {threshold} times in this session. "
                 "Stop retrying blindly, verify your assumptions first, and record a lesson once resolved."
             )
             if harness in {"claude", "grok", "codex"}:

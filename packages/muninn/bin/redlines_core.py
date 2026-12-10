@@ -672,7 +672,7 @@ CATASTROPHIC_RULES: list[tuple[str, re.Pattern[str], str]] = [
         "git_stage_secret_file",
         re.compile(
             r"(?i)\b" + GIT_CMD_PREFIX + r"add\b[^\n]*(\s-[a-z]*f[a-z]*\s+[^\n]*\.env|"
-            r"\s[\"']?([^\s\"']*[/\\])?(\.env(\.[a-z0-9._-]+)?|credentials\.json|[^\s\"']+\.(pem|key))[\"']?(\s|$))"
+            r"\s[\"']?([^\s\"']*[/\\])?(\.env(\.[a-z0-9._-]+)?|credentials\.json|[A-Za-z0-9_.-]*-key\.md|[^\s\"']+\.(pem|key))[\"']?(\s|$))"
         ),
         "Blocked staging secret/env/key file into Git (.env*, credentials.json, *.pem, *.key).",
     ),

@@ -33,6 +33,7 @@ _TOKEN_PREFIX_RE = re.compile(
     r"sk_live_[A-Za-z0-9]{12,}|"
     r"sk_test_[A-Za-z0-9]{12,}|"
     r"rk_live_[A-Za-z0-9]{12,}|"
+    r"(?!pk_live_)[a-z]{2,16}_live_[A-Za-z0-9]{16,}|"
     r"whsec_[A-Za-z0-9]{16,}|"
     r"re_[A-Za-z0-9]{20,}|"
     r"sk-proj-[A-Za-z0-9_\-]{16,}|"
