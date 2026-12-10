@@ -404,6 +404,13 @@ class Suite3CmUi(BaseHuginnTest):
         self.assertEqual(code, 1)
         self.assertEqual(res["error_code"], "google_automation_blocked")
 
+    def test_7_nested_under_dev_server_lock_no_order_violation(self) -> None:
+        # `cm server --ui /` holds L2 `dev-server` lock and invokes `cm_ui.run_ui`, which must acquire L3 browser lock
+        with cm_core.ordered_lock("dev-server", timeout=5.0):
+            code, res = cm_ui.run_ui("http://127.0.0.1:1/", cwd=self.tmp, before=True)
+            self.assertEqual(code, 0)
+            self.assertTrue(res["ok"])
+
 
 # Suite 4: cm_check (4 tests)
 class Suite4CmCheck(BaseHuginnTest):

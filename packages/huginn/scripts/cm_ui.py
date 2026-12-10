@@ -380,7 +380,7 @@ def run_ui(
 
     stage = _staging_dir(root, route_label)
     phase = "before" if before else "after"
-    lock_tier = "webkit" if browser == "webkit" else "heavy-check"
+    lock_tier = "webkit" if browser == "webkit" else "ui-browser"
 
     all_console_errs: list[str] = []
     all_http_errs: list[dict[str, Any]] = list(http_errs_global)

@@ -102,7 +102,7 @@ else:
 
 _MEM_ROOT = get_memory_root()
 
-LOCK_ORDER = {"heavy-check": 1, "dev-server": 2, "webkit": 3}
+LOCK_ORDER = {"heavy-check": 1, "dev-server": 2, "ui-browser": 3, "webkit": 3}
 DEBUG_PORTS = {9222, 9223, 9229, 9230}
 MAX_TELEMETRY_LINES = 5000
 
