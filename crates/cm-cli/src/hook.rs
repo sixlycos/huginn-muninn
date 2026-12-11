@@ -26,9 +26,9 @@ use muninn_recorder::ledger::{
     repo_relative_path,
 };
 use muninn_recorder::signals::{
-    build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
-    evaluate_pre_edit_guard, parse_agy_command_result, parse_claude_exit_code,
-    record_shell_failure, PreEditGuardOutcome,
+    build_session_blackbox, check_sibling_worktree_reminder, clear_shell_failure_on_success,
+    detect_post_edit_overwrites, evaluate_pre_edit_guard, parse_agy_command_result,
+    parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -334,13 +334,26 @@ pub fn handle_hook_command_full(
                                     &ev.tool_name,
                                     &external_by_rel,
                                 );
+                                let mut notices = Vec::new();
                                 if let Some(hint) = revert_hint {
+                                    notices.push(hint);
+                                }
+                                if let Some(sib_note) = check_sibling_worktree_reminder(
+                                    &repo,
+                                    &session_key,
+                                    &repo_targets,
+                                    Utc::now().timestamp(),
+                                ) {
+                                    notices.push(sib_note);
+                                }
+                                if !notices.is_empty() {
+                                    let joined_note = notices.join("\n");
                                     if !caps.can_inject_after_edit && caps.can_inject_session {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
-                                        let _ = atomic_write(&fb_path, hint.as_bytes());
+                                        let _ = atomic_write(&fb_path, joined_note.as_bytes());
                                     } else if caps.can_inject_after_edit && pre_edit_note.is_none()
                                     {
-                                        pre_edit_note = Some(hint);
+                                        pre_edit_note = Some(joined_note);
                                     }
                                 }
                             }
@@ -2270,6 +2283,99 @@ mod tests {
                 .entries
                 .is_empty(),
             "AGY PostToolUse(run_command) with code 0 must clear recorded shell failure"
+        );
+    }
+
+    #[test]
+    fn phase4_2b_pre_tool_use_reminds_without_denying_on_sibling_worktree_edit() {
+        let base = TempDir::new().unwrap();
+        let wt_main = base.path().join("repo-main");
+        let wt_b = base.path().join("wt-parallel");
+        fs::create_dir_all(&wt_main).unwrap();
+        init_git_repo(&wt_main);
+        fs::create_dir_all(wt_main.join("src")).unwrap();
+        fs::write(wt_main.join("src/api.ts"), "export const v = 1;\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "add api"])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        let wt_out = Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat/parallel",
+                &wt_b.to_string_lossy(),
+            ])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        assert!(wt_out.status.success());
+
+        let cm_home = TempDir::new().unwrap();
+        let b_api = wt_b.join("src/api.ts");
+        let b_pre = json!({
+            "session_id": "s-b",
+            "cwd": wt_b.to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-b-pre",
+            "tool_input": { "file_path": b_api.to_string_lossy() }
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            b_pre.to_string().as_bytes(),
+            &wt_b,
+            cm_home.path(),
+        );
+        fs::write(&b_api, "export const v = 99;\n").unwrap();
+        let b_post = json!({
+            "session_id": "s-b",
+            "cwd": wt_b.to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-b-post",
+            "tool_input": { "file_path": b_api.to_string_lossy() }
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            b_post.to_string().as_bytes(),
+            &wt_b,
+            cm_home.path(),
+        );
+
+        // Agent in `wt_main` attempts to edit `src/api.ts` -> ALLOWED with sibling merge-conflict reminder!
+        let m_api = wt_main.join("src/api.ts");
+        let m_pre = json!({
+            "session_id": "s-main",
+            "cwd": wt_main.to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-m-pre-1",
+            "tool_input": { "file_path": m_api.to_string_lossy() }
+        });
+        let resp = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            m_pre.to_string().as_bytes(),
+            &wt_main,
+            cm_home.path(),
+        );
+        assert_eq!(resp["hookSpecificOutput"]["permissionDecision"], "allow");
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ctx.contains("Another agent (worktree wt-parallel, branch feat/parallel) has uncommitted edits to this file; expect a merge conflict."),
+            "expected sibling worktree reminder in PreToolUse allow context, got: {ctx}"
         );
     }
 }

@@ -9,7 +9,10 @@ use chrono::Utc;
 use regex::Regex;
 
 use crate::drift::{classify_drift, format_hunk_range, hunk_survives_in_source, Drift, Hunk};
-use crate::git_store::{read_head_and_branch, read_head_file_blob, GitRepoPaths};
+use crate::git_store::{
+    compute_blob_oid, discover_sibling_worktrees, read_head_and_branch, read_head_file_blob,
+    read_loose_head_blob_oid, GitRepoPaths,
+};
 use crate::ledger::{
     repo_relative_path, DeliveredLedger, FailureRecord, FailuresLedger, RevertRecord,
     RevertsLedger, WritesLedger,
@@ -459,6 +462,163 @@ pub fn clear_shell_failure_on_success(repo: &GitRepoPaths, raw_command: &str) {
     if ledger.entries.len() != before {
         let _ = ledger.save(repo);
     }
+}
+
+// ============================================================================
+// 4.2b Sibling worktree parallel-edit detection (pure Rust, 0 git spawns, <5 ms)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SiblingWorktreeEdit {
+    pub worktree_name: String,
+    pub branch: String,
+    pub path: String,
+    pub harness: String,
+    pub at: i64,
+}
+
+fn is_sibling_write_still_uncommitted(
+    sibling_repo: &GitRepoPaths,
+    rel_path: &str,
+    entry: &crate::ledger::WriteEntry,
+) -> bool {
+    let full = sibling_repo.repo_top.join(rel_path);
+    let disk_opt = fs::read(&full).ok();
+
+    if let Some(head_blob_oid) = read_loose_head_blob_oid(sibling_repo, rel_path) {
+        if head_blob_oid == entry.agent_blob_oid {
+            return false;
+        }
+        if let Some(disk) = disk_opt.as_ref() {
+            let disk_oid = compute_blob_oid(disk);
+            if disk_oid == head_blob_oid {
+                return false;
+            }
+            let lf_oid = compute_blob_oid(&normalize_lf(disk));
+            if lf_oid == head_blob_oid {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // If loose object lookup couldn't inspect HEAD (e.g. packed objects or new untracked file),
+    // check whether the file still exists in the sibling worktree and HEAD didn't replace it.
+    let Some(disk) = disk_opt else {
+        return false;
+    };
+    let (cur_head, _) = read_head_and_branch(sibling_repo);
+    if let Some(ch) = cur_head.as_deref() {
+        if !entry.head_oid.is_empty() && ch != entry.head_oid {
+            // HEAD moved and objects are packed: treat as committed only if disk matches agent blob
+            // isn't possible to confirm without git; conservatively assume committed if HEAD moved
+            // and loose lookup couldn't prove dirty, unless disk still matches recorded agent blob.
+            let disk_oid = compute_blob_oid(&disk);
+            if disk_oid != entry.agent_blob_oid {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Read-only list of all uncommitted AI writes (<24 h) in sibling worktrees sharing `common_git_dir`.
+/// Used both by `cm status --json` (4.2a) and PreToolUse reminders (4.2b). Spawns 0 git processes.
+pub fn list_sibling_worktree_edits(repo: &GitRepoPaths, now_ts: i64) -> Vec<SiblingWorktreeEdit> {
+    let siblings = discover_sibling_worktrees(repo);
+    let mut results = Vec::new();
+    for sib in siblings {
+        let writes = WritesLedger::load(&sib.repo);
+        if writes.entries.is_empty() {
+            continue;
+        }
+        let (_, cur_branch) = read_head_and_branch(&sib.repo);
+        for (rel, entry) in &writes.entries {
+            if now_ts - entry.at > FAILURE_TTL_SECS {
+                continue;
+            }
+            if !is_sibling_write_still_uncommitted(&sib.repo, rel, entry) {
+                continue;
+            }
+            let branch = if !cur_branch.is_empty() {
+                cur_branch.clone()
+            } else if !entry.branch.is_empty() {
+                entry.branch.clone()
+            } else {
+                "HEAD".to_string()
+            };
+            results.push(SiblingWorktreeEdit {
+                worktree_name: sib.name.clone(),
+                branch,
+                path: rel.clone(),
+                harness: entry.harness.clone(),
+                at: entry.at,
+            });
+        }
+    }
+    results.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    results
+}
+
+/// PreToolUse sibling-worktree parallel-edit reminder (4.2b).
+/// - Pure JSON + loose git object read (0 git spawns, < 5 ms).
+/// - Never denies; reminds once per `(session_id, rel_path)`; ignores records > 24 h or committed.
+pub fn check_sibling_worktree_reminder(
+    repo: &GitRepoPaths,
+    session_id: &str,
+    target_paths: &[PathBuf],
+    now_ts: i64,
+) -> Option<String> {
+    if target_paths.is_empty() {
+        return None;
+    }
+    let siblings = discover_sibling_worktrees(repo);
+    if siblings.is_empty() {
+        return None;
+    }
+
+    let target_rels: Vec<String> = target_paths
+        .iter()
+        .map(|p| repo_relative_path(repo, p))
+        .collect();
+    let mut delivered = DeliveredLedger::load(repo);
+
+    for sib in siblings {
+        let writes = WritesLedger::load(&sib.repo);
+        if writes.entries.is_empty() {
+            continue;
+        }
+        let (_, cur_branch) = read_head_and_branch(&sib.repo);
+        for rel in &target_rels {
+            let Some(entry) = writes.entries.get(rel) else {
+                continue;
+            };
+            if now_ts - entry.at > FAILURE_TTL_SECS {
+                continue;
+            }
+            if !is_sibling_write_still_uncommitted(&sib.repo, rel, entry) {
+                continue;
+            }
+            let rem_key = format!("{session_id}|{rel}");
+            if delivered.sibling_reminded.contains_key(&rem_key) {
+                continue;
+            }
+            delivered.sibling_reminded.insert(rem_key, now_ts);
+            let _ = delivered.save(repo);
+            let branch = if !cur_branch.is_empty() {
+                cur_branch
+            } else if !entry.branch.is_empty() {
+                entry.branch.clone()
+            } else {
+                "HEAD".to_string()
+            };
+            return Some(format!(
+                "Another agent (worktree {}, branch {branch}) has uncommitted edits to this file; expect a merge conflict.",
+                sib.name
+            ));
+        }
+    }
+    None
 }
 
 // ============================================================================

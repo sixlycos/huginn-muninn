@@ -236,6 +236,160 @@ pub fn read_blob(repo: &GitRepoPaths, oid: &str) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
+/// Pure-Rust reader for loose Git objects (`commit` / `tree` / `blob`). Spawns 0 subprocesses.
+fn read_loose_object_raw(common_git_dir: &Path, oid: &str) -> Option<(String, Vec<u8>)> {
+    if !is_hex_oid(oid) {
+        return None;
+    }
+    let (prefix, rest) = oid.split_at(2);
+    let obj_path = common_git_dir.join("objects").join(prefix).join(rest);
+    if !obj_path.is_file() {
+        return None;
+    }
+    let compressed = fs::read(&obj_path).ok()?;
+    let mut decoder = ZlibDecoder::new(&compressed[..]);
+    let mut raw = Vec::new();
+    decoder.read_to_end(&mut raw).ok()?;
+    let nul_pos = raw.iter().position(|&b| b == 0)?;
+    let header = std::str::from_utf8(&raw[..nul_pos]).ok()?.to_string();
+    Some((header, raw[nul_pos + 1..].to_vec()))
+}
+
+fn find_entry_oid_in_tree(tree_body: &[u8], target_name: &str) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < tree_body.len() {
+        let space = tree_body[idx..].iter().position(|&b| b == b' ')?;
+        let name_start = idx + space + 1;
+        let nul_rel = tree_body[name_start..].iter().position(|&b| b == 0)?;
+        let name_end = name_start + nul_rel;
+        let oid_start = name_end + 1;
+        let oid_end = oid_start + 20;
+        if oid_end > tree_body.len() {
+            return None;
+        }
+        if let Ok(name) = std::str::from_utf8(&tree_body[name_start..name_end]) {
+            if name == target_name {
+                let mut hex = String::with_capacity(40);
+                for &b in &tree_body[oid_start..oid_end] {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                return Some(hex);
+            }
+        }
+        idx = oid_end;
+    }
+    None
+}
+
+/// Pure-Rust lookup of `HEAD:<rel_path>` blob OID from loose Git commit & tree objects (0 git spawns).
+/// Returns `None` if HEAD is missing, the file is not in HEAD, or objects are packed.
+pub fn read_loose_head_blob_oid(repo: &GitRepoPaths, rel_path: &str) -> Option<String> {
+    let (head_oid_opt, _) = read_head_and_branch(repo);
+    let commit_oid = head_oid_opt?;
+    let (hdr, body) = read_loose_object_raw(&repo.common_git_dir, &commit_oid)?;
+    if !hdr.starts_with("commit ") {
+        return None;
+    }
+    let commit_text = std::str::from_utf8(&body).ok()?;
+    let mut cur_tree_oid = commit_text
+        .lines()
+        .find_map(|l| l.strip_prefix("tree "))
+        .map(str::trim)?
+        .to_string();
+
+    let norm = rel_path.replace('\\', "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return None;
+    }
+    for (i, part) in parts.iter().enumerate() {
+        let (thdr, tbody) = read_loose_object_raw(&repo.common_git_dir, &cur_tree_oid)?;
+        if !thdr.starts_with("tree ") {
+            return None;
+        }
+        let next_oid = find_entry_oid_in_tree(&tbody, part)?;
+        if i + 1 == parts.len() {
+            return Some(next_oid);
+        }
+        cur_tree_oid = next_oid;
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiblingWorktreeInfo {
+    pub name: String,
+    pub repo: GitRepoPaths,
+}
+
+/// Enumerate all sibling worktrees sharing `repo.common_git_dir` (pure filesystem scan, 0 git spawns).
+/// Excludes `repo` itself. Includes both linked worktrees (`<common>/worktrees/<name>`) and the main
+/// worktree (`<common>`) when `repo` is itself a linked worktree.
+pub fn discover_sibling_worktrees(repo: &GitRepoPaths) -> Vec<SiblingWorktreeInfo> {
+    let self_git_dir = fs::canonicalize(&repo.git_dir).unwrap_or_else(|_| repo.git_dir.clone());
+    let common_canon =
+        fs::canonicalize(&repo.common_git_dir).unwrap_or_else(|_| repo.common_git_dir.clone());
+
+    let mut out = Vec::new();
+
+    // 1. Main worktree (when current repo is a linked worktree)
+    if self_git_dir != common_canon {
+        if let Some(main_top) = common_canon.parent() {
+            let name = main_top
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "main".to_string());
+            out.push(SiblingWorktreeInfo {
+                name,
+                repo: GitRepoPaths {
+                    repo_top: main_top.to_path_buf(),
+                    git_dir: common_canon.clone(),
+                    common_git_dir: common_canon.clone(),
+                },
+            });
+        }
+    }
+
+    // 2. Linked worktrees under `<common_git_dir>/worktrees/*`
+    let wt_root = common_canon.join("worktrees");
+    if let Ok(rd) = fs::read_dir(&wt_root) {
+        for entry in rd.flatten() {
+            let wt_git_dir = entry.path();
+            if !wt_git_dir.is_dir() {
+                continue;
+            }
+            let wt_canon = fs::canonicalize(&wt_git_dir).unwrap_or_else(|_| wt_git_dir.clone());
+            if wt_canon == self_git_dir {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_string();
+            let wt_top = fs::read_to_string(wt_canon.join("gitdir"))
+                .ok()
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    PathBuf::from(trimmed).parent().map(Path::to_path_buf)
+                })
+                .unwrap_or_else(|| wt_canon.clone());
+            out.push(SiblingWorktreeInfo {
+                name,
+                repo: GitRepoPaths {
+                    repo_top: wt_top,
+                    git_dir: wt_canon,
+                    common_git_dir: common_canon.clone(),
+                },
+            });
+        }
+    }
+
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
 /// Read `HEAD:<rel_path>` bytes from Git (used only when HEAD changed during drift attribution).
 pub fn read_head_file_blob(repo: &GitRepoPaths, rel_path: &str) -> Option<Vec<u8>> {
     let norm = rel_path.replace('\\', "/");

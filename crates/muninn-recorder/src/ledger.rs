@@ -700,6 +700,9 @@ pub struct DeliveredLedger {
     /// Tracks `(session_id, rel_path, anchor)` revert notices already injected (3.3).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub revert_reminded: BTreeMap<String, i64>,
+    /// Tracks `(session_id, rel_path)` sibling-worktree parallel-edit reminders already emitted (4.2b).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sibling_reminded: BTreeMap<String, i64>,
 }
 
 impl DeliveredLedger {
@@ -733,6 +736,10 @@ impl DeliveredLedger {
             let n5 = evict_oldest_from_map(&mut ledger.revert_reminded, count, |&ts| ts);
             if n5 > 0 {
                 return n5;
+            }
+            let n6 = evict_oldest_from_map(&mut ledger.sibling_reminded, count, |&ts| ts);
+            if n6 > 0 {
+                return n6;
             }
             if !ledger.session_touched.is_empty() {
                 if let Some(first_k) = ledger.session_touched.keys().next().cloned() {

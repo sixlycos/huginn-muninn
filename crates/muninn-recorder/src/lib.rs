@@ -26,9 +26,10 @@ mod tests {
         RevertsLedger, WriteEntry, WritesLedger, KEEP_ALIVE_WRITE_INTERVAL, MAX_LEDGER_BYTES,
     };
     use crate::signals::{
-        build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
-        evaluate_pre_edit_guard, normalize_shell_command, parse_claude_exit_code,
-        record_shell_failure, scrub_secrets, PreEditGuardOutcome,
+        build_session_blackbox, check_sibling_worktree_reminder, clear_shell_failure_on_success,
+        detect_post_edit_overwrites, evaluate_pre_edit_guard, list_sibling_worktree_edits,
+        normalize_shell_command, parse_claude_exit_code, record_shell_failure, scrub_secrets,
+        PreEditGuardOutcome,
     };
 
     fn init_repo(dir: &std::path::Path) {
@@ -1005,5 +1006,126 @@ mod tests {
             cochange_reminder_for_edit(&repo, "sess-2", "src/auth.ts"),
             None
         );
+    }
+
+    #[test]
+    fn phase4_2b_sibling_worktree_parallel_edit_reminder_and_suppression() {
+        let base = TempDir::new().unwrap();
+        let wt_main = base.path().join("repo-main");
+        let wt_b = base.path().join("wt-feat-b");
+        fs::create_dir_all(&wt_main).unwrap();
+        init_repo(&wt_main);
+        fs::create_dir_all(wt_main.join("src")).unwrap();
+        fs::write(wt_main.join("src/shared.ts"), "export const a = 1;\n").unwrap();
+        fs::write(wt_main.join("src/other.ts"), "export const b = 2;\n").unwrap();
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "add src files"])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+
+        // Create a linked worktree `wt-feat-b` on branch `feat/b`
+        let add_out = Command::new("git")
+            .args(["worktree", "add", "-b", "feat/b", &wt_b.to_string_lossy()])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        assert!(
+            add_out.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr)
+        );
+
+        let repo_main = discover_git_repo(&wt_main).unwrap();
+        let repo_b = discover_git_repo(&wt_b).unwrap();
+
+        // 1. Agent in `wt-feat-b` edits `src/shared.ts` (uncommitted)
+        let b_shared = wt_b.join("src/shared.ts");
+        record_before_edit(&repo_b, std::slice::from_ref(&b_shared), "pre", "Edit").unwrap();
+        fs::write(&b_shared, "export const a = 42;\n").unwrap();
+        record_after_edit(&repo_b, std::slice::from_ref(&b_shared), "codex", "sess-b").unwrap();
+
+        let now = Utc::now().timestamp();
+
+        // 2. Agent in `repo-main` edits DIFFERENT file `src/other.ts` -> NO reminder!
+        let main_other = wt_main.join("src/other.ts");
+        assert_eq!(
+            check_sibling_worktree_reminder(&repo_main, "sess-m1", &[main_other], now),
+            None,
+            "editing a different file must not emit sibling worktree reminder"
+        );
+
+        // 3. Agent in `repo-main` edits SAME file `src/shared.ts` -> reminds ONCE with worktree & branch!
+        let main_shared = wt_main.join("src/shared.ts");
+        let t0 = std::time::Instant::now();
+        let rem = check_sibling_worktree_reminder(
+            &repo_main,
+            "sess-m1",
+            std::slice::from_ref(&main_shared),
+            now,
+        )
+        .expect("must remind when sibling worktree has uncommitted edit to same file");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            rem.contains("worktree wt-feat-b") && rem.contains("branch feat/b"),
+            "unexpected reminder format: {rem}"
+        );
+        assert!(
+            rem.contains("expect a merge conflict"),
+            "reminder must warn of merge conflict: {rem}"
+        );
+        assert!(
+            elapsed_ms < 50.0,
+            "pure-Rust sibling check must be fast (got {elapsed_ms:.2} ms)"
+        );
+
+        // 4. Same session & same file 2nd time -> suppressed (reminded once per session/file)
+        assert_eq!(
+            check_sibling_worktree_reminder(
+                &repo_main,
+                "sess-m1",
+                std::slice::from_ref(&main_shared),
+                now + 1
+            ),
+            None
+        );
+
+        // 5. Stale (> 24h) sibling record -> ignored for a fresh session!
+        assert_eq!(
+            check_sibling_worktree_reminder(
+                &repo_main,
+                "sess-m-stale",
+                std::slice::from_ref(&main_shared),
+                now + 24 * 3600 + 10
+            ),
+            None,
+            "sibling worktree edits older than 24h must be ignored"
+        );
+
+        // Verify list_sibling_worktree_edits sees it now
+        assert_eq!(list_sibling_worktree_edits(&repo_main, now).len(), 1);
+
+        // 6. Sibling commits its edit -> NO reminder for fresh session!
+        Command::new("git")
+            .args(["add", "src/shared.ts"])
+            .current_dir(&wt_b)
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "commit sibling edit"])
+            .current_dir(&wt_b)
+            .output()
+            .unwrap();
+        assert_eq!(
+            check_sibling_worktree_reminder(&repo_main, "sess-m2", &[main_shared], now + 5),
+            None,
+            "committed sibling worktree edits must not trigger reminder"
+        );
+        assert!(list_sibling_worktree_edits(&repo_main, now + 5).is_empty());
     }
 }
