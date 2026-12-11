@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cm_polyglot::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
+use muninn_polyglot::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 

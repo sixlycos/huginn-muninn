@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/cm-protocol",
-    "crates/cm-polyglot",
-    "crates/cm-rules",
-    "crates/cm-timeline",
-    "crates/cm-cli",
+    "crates/muninn-protocol",
+    "crates/muninn-polyglot",
+    "crates/muninn-rules",
+    "crates/muninn-timeline",
+    "crates/muninn-cli",
     "crates/muninn-recorder",
 ]
 

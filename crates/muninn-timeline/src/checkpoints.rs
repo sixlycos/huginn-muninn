@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
-use cm_protocol::CheckpointEntry;
+use muninn_protocol::CheckpointEntry;
 use serde::{Deserialize, Serialize};
 
 const MAX_CHECKPOINTS: usize = 50;

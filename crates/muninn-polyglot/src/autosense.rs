@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-use cm_protocol::{canon_path, PolyglotScanReport, SubProjectZone};
+use muninn_protocol::{canon_path, PolyglotScanReport, SubProjectZone};
 use serde_json::Value;
 
 use crate::languages::{detect_extended_language, BuiltinLang};

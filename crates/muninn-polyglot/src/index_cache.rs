@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use anyhow::{Context, Result};
-use cm_protocol::{CallerBreak, PolyglotScanReport};
+use muninn_protocol::{CallerBreak, PolyglotScanReport};
 use serde::{Deserialize, Serialize};
 
 use crate::autosense::scan_workspace_topology;

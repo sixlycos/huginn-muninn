@@ -131,86 +131,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cm-cli"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "cm-polyglot",
- "cm-protocol",
- "cm-rules",
- "cm-timeline",
- "muninn-recorder",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "cm-polyglot"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "cm-protocol",
- "crc32fast",
- "postcard",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
- "tree-sitter",
- "tree-sitter-go",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "cm-protocol"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "cm-rules"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "cm-polyglot",
- "cm-protocol",
- "globset",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "toml",
-]
-
-[[package]]
-name = "cm-timeline"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "blake3",
- "chrono",
- "cm-protocol",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -525,21 +445,101 @@ dependencies = [
 ]
 
 [[package]]
+name = "muninn-cli"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "muninn-polyglot",
+ "muninn-protocol",
+ "muninn-recorder",
+ "muninn-rules",
+ "muninn-timeline",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "muninn-polyglot"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "crc32fast",
+ "muninn-protocol",
+ "postcard",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "muninn-protocol"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "muninn-recorder"
 version = "3.1.1"
 dependencies = [
  "anyhow",
  "blake3",
  "chrono",
- "cm-polyglot",
- "cm-protocol",
  "flate2",
+ "muninn-polyglot",
+ "muninn-protocol",
  "regex",
  "serde",
  "serde_json",
  "sha1",
  "tempfile",
  "tree-sitter",
+]
+
+[[package]]
+name = "muninn-rules"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "globset",
+ "muninn-polyglot",
+ "muninn-protocol",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "muninn-timeline"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "muninn-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

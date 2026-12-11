@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use cm_polyglot::autosense::scan_workspace_topology;
-use cm_protocol::resolve_user_home;
+use muninn_polyglot::autosense::scan_workspace_topology;
+use muninn_protocol::resolve_user_home;
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]

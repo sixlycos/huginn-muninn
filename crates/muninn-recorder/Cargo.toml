@@ -9,8 +9,8 @@ description = "Per-worktree Muninn ledger, pure-Rust Git blob object storage, de
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
-cm-polyglot = { path = "../cm-polyglot" }
-cm-protocol = { path = "../cm-protocol" }
+muninn-polyglot = { path = "../muninn-polyglot" }
+muninn-protocol = { path = "../muninn-protocol" }
 flate2.workspace = true
 regex.workspace = true
 serde.workspace = true

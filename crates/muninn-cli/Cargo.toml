@@ -1,5 +1,5 @@
 [package]
-name = "cm-cli"
+name = "muninn-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,10 +13,10 @@ path = "src/main.rs"
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
-cm-polyglot = { path = "../cm-polyglot" }
-cm-protocol = { path = "../cm-protocol" }
-cm-rules = { path = "../cm-rules" }
-cm-timeline = { path = "../cm-timeline" }
+muninn-polyglot = { path = "../muninn-polyglot" }
+muninn-protocol = { path = "../muninn-protocol" }
+muninn-rules = { path = "../muninn-rules" }
+muninn-timeline = { path = "../muninn-timeline" }
 muninn-recorder = { path = "../muninn-recorder" }
 serde.workspace = true
 serde_json.workspace = true

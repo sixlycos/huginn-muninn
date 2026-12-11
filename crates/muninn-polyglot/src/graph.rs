@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use cm_protocol::{CallerBreak, PolyglotScanReport};
+use muninn_protocol::{CallerBreak, PolyglotScanReport};
 use regex::Regex;
 use tree_sitter::{Node, Parser};
 

@@ -8,7 +8,7 @@ pub mod matcher;
 mod tests {
     use std::path::Path;
 
-    use cm_protocol::{normalize, GateAction, HarnessKind};
+    use muninn_protocol::{normalize, GateAction, HarnessKind};
     use serde_json::json;
     use tempfile::TempDir;
 

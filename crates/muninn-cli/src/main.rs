@@ -12,16 +12,18 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 use anyhow::{bail, Context, Result};
-use cm_polyglot::autosense::scan_workspace_topology;
-use cm_polyglot::graph::PolyglotGraph;
-use cm_polyglot::index_cache::build_or_refresh_full_index;
-use cm_polyglot::languages::BuiltinLang;
-use cm_protocol::{resolve_cm_home, resolve_user_home, CallerBreak, DiagSeverity, DiagnosticItem};
-use cm_rules::config::load_effective_rules;
-use cm_rules::matcher::check_file;
-use cm_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
+use muninn_polyglot::autosense::scan_workspace_topology;
+use muninn_polyglot::graph::PolyglotGraph;
+use muninn_polyglot::index_cache::build_or_refresh_full_index;
+use muninn_polyglot::languages::BuiltinLang;
+use muninn_protocol::{
+    resolve_cm_home, resolve_user_home, CallerBreak, DiagSeverity, DiagnosticItem,
+};
 use muninn_recorder::git_store::discover_git_repo;
 use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
+use muninn_rules::config::load_effective_rules;
+use muninn_rules::matcher::check_file;
+use muninn_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
 use serde_json::json;
 
 use crate::handoff::{clear_pin_note, current_git_branch, read_active_pin_note, write_pin_note};

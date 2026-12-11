@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
-use cm_protocol::{
+use muninn_protocol::{
     canon_path, extract_primary_file_path, is_file_mutation_tool, GateVerdict, NormalizedEvent,
 };
 use regex::Regex;

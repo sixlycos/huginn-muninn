@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use cm_protocol::PolyglotScanReport;
+use muninn_protocol::PolyglotScanReport;
 use serde_json::Value;
 
 use crate::autosense::find_zone_for_rel_path;

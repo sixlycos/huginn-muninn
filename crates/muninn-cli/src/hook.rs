@@ -5,19 +5,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use cm_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
-use cm_polyglot::index_cache::check_callers_using_index;
-use cm_polyglot::languages::BuiltinLang;
-use cm_protocol::{
+use muninn_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
+use muninn_polyglot::index_cache::check_callers_using_index;
+use muninn_polyglot::languages::BuiltinLang;
+use muninn_protocol::{
     canon_path, extract_primary_file_path, extract_shell_command, format_post_tool_context,
     format_post_tool_failure_context, format_pre_invocation_context,
     format_pre_tool_allow_with_context, format_stop_allow, is_file_mutation_tool, is_read_tool,
     is_shell_tool, normalize, GateAction, GateVerdict, HarnessKind, HookLifecycle, HookResponse,
     NormalizedEvent,
 };
-use cm_rules::config::load_effective_rules;
-use cm_rules::local_safety::evaluate_local_safety;
-use cm_rules::matcher::check_file;
 use muninn_recorder::cochange::cochange_reminder_for_edit;
 use muninn_recorder::drift::Hunk;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
@@ -30,6 +27,9 @@ use muninn_recorder::signals::{
     detect_post_edit_overwrites, evaluate_pre_edit_guard, parse_agy_command_result,
     parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
 };
+use muninn_rules::config::load_effective_rules;
+use muninn_rules::local_safety::evaluate_local_safety;
+use muninn_rules::matcher::check_file;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -2101,7 +2101,8 @@ mod tests {
             .unwrap();
         }
         let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
-        cm_polyglot::index_cache::build_or_refresh_full_index(ws.path(), &repo.git_dir).unwrap();
+        muninn_polyglot::index_cache::build_or_refresh_full_index(ws.path(), &repo.git_dir)
+            .unwrap();
 
         let pre = json!({
             "session_id": "s-idx",

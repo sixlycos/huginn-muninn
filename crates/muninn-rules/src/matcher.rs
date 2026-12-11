@@ -2,9 +2,9 @@
 
 use std::path::Path;
 
-use cm_polyglot::languages::{parse_and_mask, ParsedSource};
-use cm_protocol::{DiagSeverity, DiagnosticItem};
 use globset::Glob;
+use muninn_polyglot::languages::{parse_and_mask, ParsedSource};
+use muninn_protocol::{DiagSeverity, DiagnosticItem};
 use regex::Regex;
 
 use crate::config::RuleSpec;
