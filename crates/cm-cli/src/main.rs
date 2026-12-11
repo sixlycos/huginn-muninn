@@ -18,7 +18,6 @@ use cm_polyglot::graph::PolyglotGraph;
 use cm_polyglot::index_cache::build_or_refresh_full_index;
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{resolve_cm_home, resolve_user_home, CallerBreak, DiagSeverity, DiagnosticItem};
-use cm_rules::candidates::{approve_candidate, dismiss_candidate, list_pending_candidates};
 use cm_rules::config::load_effective_rules;
 use cm_rules::matcher::check_file;
 use cm_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
@@ -55,7 +54,7 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
 
 RULES, LANGUAGES & BRANCH PIN:
-  cm rules <list|candidates|approve|dismiss|stats>
+  cm rules <list|stats>
   cm lang <list|detected>
   cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox
   cm audit-privacy [--staged]  Scan repo for personal paths, hostnames & live secrets",
@@ -651,50 +650,6 @@ fn run() -> Result<i32> {
                         );
                     }
                 }
-                "candidates" => {
-                    let min_occ = if rest.iter().any(|a| a == "--all") {
-                        1
-                    } else {
-                        2
-                    };
-                    let cands = list_pending_candidates(&cm_home, min_occ);
-                    if cands.is_empty() {
-                        println!("No pending rule candidates (patterns appear after 2x manual fixes; pass `--all` to view 1x).");
-                    } else {
-                        println!("Pending candidates ({}) — nothing is active until you run `cm rules approve <id>`:", cands.len());
-                        for c in cands {
-                            println!(
-                                "  • {} [{} · {}x] pattern `{}` -> hint: {}",
-                                c.id,
-                                c.language,
-                                c.occurrences,
-                                c.suggested_pattern,
-                                c.replacement_hint
-                            );
-                        }
-                    }
-                }
-                "approve" => {
-                    let id = rest
-                        .get(1)
-                        .context("Usage: cm rules approve <cand-id> [--project]")?;
-                    let to_proj = rest.iter().any(|a| a == "--project");
-                    let r = approve_candidate(&cm_home, Some(&ws_root), id, to_proj)?;
-                    println!(
-                        "Approved `{id}` as active rule `{}` in {}.",
-                        r.id,
-                        if to_proj {
-                            ".cm/rules.toml"
-                        } else {
-                            "~/.cm/rules.toml"
-                        }
-                    );
-                }
-                "dismiss" => {
-                    let id = rest.get(1).context("Usage: cm rules dismiss <cand-id>")?;
-                    dismiss_candidate(&cm_home, id)?;
-                    println!("Dismissed candidate `{id}`.");
-                }
                 "sync" => {
                     if !rest.iter().any(|a| a == "--quiet") {
                         let rules = load_effective_rules(&cm_home, Some(&ws_root));
@@ -703,11 +658,9 @@ fn run() -> Result<i32> {
                 }
                 "stats" => {
                     let rules = load_effective_rules(&cm_home, Some(&ws_root));
-                    let cands = list_pending_candidates(&cm_home, 1);
                     println!(
-                        "cm Rules: {} active | {} pending candidate(s) | global: {} | project: {}",
+                        "cm Rules: {} active | global: {} | project: {}",
                         rules.len(),
-                        cands.len(),
                         cm_home.join("rules.toml").display(),
                         ws_root.join(".cm/rules.toml").display()
                     );
