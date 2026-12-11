@@ -84,6 +84,144 @@ impl HookLifecycle {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NormalizedEvent {
+    pub harness: HarnessKind,
+    pub event: HookLifecycle,
+    pub session_id: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub tool_name: String,
+    pub tool_args: Value,
+    pub tool_use_id: Option<String>,
+    pub error: Option<String>,
+}
+
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Single canonical entry point to parse any harness hook payload into `NormalizedEvent`.
+/// Field mappings follow `docs/HOOK_FACTS.md` (F3/F4/F5):
+/// - Claude / Codex: `tool_name`, `tool_input`, `tool_use_id`, `session_id`, `cwd`, `error`
+/// - Antigravity: `toolCall.{name,args,id}`, `conversationId`, `cwd` (or `workspacePaths[0]`), `error`
+pub fn normalize(harness: HarnessKind, explicit_event: &str, payload: &Value) -> NormalizedEvent {
+    let event = HookLifecycle::from_payload_or_arg(explicit_event, payload);
+
+    let tool_call = payload.get("toolCall").and_then(Value::as_object);
+    let is_agy_shape = harness == HarnessKind::Antigravity || tool_call.is_some();
+
+    let (tool_name, tool_args, tool_use_id) = if is_agy_shape {
+        let name = tool_call
+            .and_then(|tc| non_empty_str(tc.get("name")))
+            .or_else(|| non_empty_str(payload.get("tool_name")))
+            .or_else(|| non_empty_str(payload.get("toolName")))
+            .unwrap_or_default();
+        let args = tool_call
+            .and_then(|tc| tc.get("args"))
+            .or_else(|| payload.get("tool_input"))
+            .or_else(|| payload.get("toolInput"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let id = tool_call
+            .and_then(|tc| non_empty_str(tc.get("id")))
+            .or_else(|| non_empty_str(payload.get("tool_use_id")))
+            .or_else(|| non_empty_str(payload.get("toolUseId")));
+        (name, args, id)
+    } else {
+        let name = non_empty_str(payload.get("tool_name"))
+            .or_else(|| non_empty_str(payload.get("toolName")))
+            .unwrap_or_default();
+        let args = payload
+            .get("tool_input")
+            .or_else(|| payload.get("toolInput"))
+            .cloned()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        let id = non_empty_str(payload.get("tool_use_id"))
+            .or_else(|| non_empty_str(payload.get("toolUseId")));
+        (name, args, id)
+    };
+
+    let session_id = if is_agy_shape {
+        non_empty_str(payload.get("conversationId"))
+            .or_else(|| non_empty_str(payload.get("session_id")))
+            .or_else(|| non_empty_str(payload.get("conversation_id")))
+    } else {
+        non_empty_str(payload.get("session_id"))
+            .or_else(|| non_empty_str(payload.get("conversation_id")))
+            .or_else(|| non_empty_str(payload.get("conversationId")))
+    };
+
+    let cwd = non_empty_str(payload.get("cwd"))
+        .or_else(|| non_empty_str(payload.get("workspacePath")))
+        .or_else(|| {
+            payload
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .and_then(|arr| non_empty_str(arr.first()))
+        })
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(Value::as_array)
+                .and_then(|arr| non_empty_str(arr.first()))
+        })
+        .map(PathBuf::from);
+
+    let error = non_empty_str(payload.get("error"));
+
+    NormalizedEvent {
+        harness,
+        event,
+        session_id,
+        cwd,
+        tool_name,
+        tool_args,
+        tool_use_id,
+        error,
+    }
+}
+
+pub fn is_file_mutation_tool(tool_name: &str) -> bool {
+    let low = tool_name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "write_file"
+            | "edit_file"
+            | "multi_edit"
+            | "write"
+            | "edit"
+            | "multiedit"
+            | "replace_in_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "search_replace"
+            | "create_file"
+            | "write_to_file"
+            | "apply_patch"
+    )
+}
+
+pub fn extract_primary_file_path(tool_args: &Value) -> Option<String> {
+    for k in [
+        "Path",
+        "file_path",
+        "path",
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "absolute_path",
+        "filename",
+    ] {
+        if let Some(s) = non_empty_str(tool_args.get(k)) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateAction {
@@ -148,19 +286,33 @@ impl GateVerdict {
     }
 }
 
-pub fn format_pre_invocation_context(harness: HarnessKind, context: Option<&str>) -> Value {
+pub fn format_pre_invocation_context(
+    harness: HarnessKind,
+    event: HookLifecycle,
+    context: Option<&str>,
+) -> Value {
     let text = context.unwrap_or("").trim();
     if text.is_empty() {
-        return match harness {
-            HarnessKind::Antigravity => json!({ "terminationBehavior": "" }),
+        return match (harness, event) {
+            (HarnessKind::Antigravity, HookLifecycle::SessionStart) => json!({}),
+            (HarnessKind::Antigravity, _) => json!({ "terminationBehavior": "" }),
             _ => json!({}),
         };
     }
     let capped: String = text.chars().take(1200).collect();
-    match harness {
-        HarnessKind::Antigravity => json!({
+    match (harness, event) {
+        (HarnessKind::Antigravity, HookLifecycle::SessionStart) => json!({
+            "injectSteps": [{ "systemMessage": { "systemMessage": capped } }]
+        }),
+        (HarnessKind::Antigravity, _) => json!({
             "injectSteps": [{ "systemMessage": { "systemMessage": capped } }],
             "terminationBehavior": ""
+        }),
+        (_, HookLifecycle::SessionStart) => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": capped
+            }
         }),
         _ => json!({
             "hookSpecificOutput": {
@@ -317,4 +469,61 @@ pub struct DeliveryReport {
     pub checks_passed: bool,
     pub check_summary: String,
     pub visual_html: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use serde_json::json;
+
+    use super::{normalize, HarnessKind, HookLifecycle};
+
+    #[test]
+    fn normalize_maps_claude_codex_and_agy_payload_shapes() {
+        let claude = json!({
+            "session_id": "sess-c1",
+            "cwd": "/repo/app",
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_01",
+            "tool_input": { "command": "npm test" },
+            "error": "Exit code 1\nFAIL"
+        });
+        let ev_c = normalize(HarnessKind::Claude, "", &claude);
+        assert_eq!(ev_c.event, HookLifecycle::PostToolUseFailure);
+        assert_eq!(ev_c.session_id.as_deref(), Some("sess-c1"));
+        assert_eq!(ev_c.cwd, Some(PathBuf::from("/repo/app")));
+        assert_eq!(ev_c.tool_name, "Bash");
+        assert_eq!(ev_c.tool_use_id.as_deref(), Some("toolu_01"));
+        assert_eq!(ev_c.tool_args["command"], "npm test");
+        assert_eq!(ev_c.error.as_deref(), Some("Exit code 1\nFAIL"));
+
+        // AGY real capture shape: camelCase `conversationId`, `workspacePaths[0]`, `toolCall`, empty `error: ""`
+        let agy = json!({
+            "conversationId": "77bba687-8d83-4e34-a13f-772fa53e797b",
+            "workspacePaths": ["/repo/agy-ws"],
+            "hookEventName": "PostToolUse",
+            "error": "",
+            "toolCall": {
+                "id": "call_5499704324208856926",
+                "name": "edit_file",
+                "args": { "Path": "/repo/agy-ws/demo.ts", "Target": "foo", "Replacement": "bar" }
+            }
+        });
+        let ev_a = normalize(HarnessKind::Antigravity, "", &agy);
+        assert_eq!(ev_a.event, HookLifecycle::PostToolUse);
+        assert_eq!(
+            ev_a.session_id.as_deref(),
+            Some("77bba687-8d83-4e34-a13f-772fa53e797b")
+        );
+        assert_eq!(ev_a.cwd, Some(PathBuf::from("/repo/agy-ws")));
+        assert_eq!(ev_a.tool_name, "edit_file");
+        assert_eq!(
+            ev_a.tool_use_id.as_deref(),
+            Some("call_5499704324208856926")
+        );
+        assert_eq!(ev_a.tool_args["Path"], "/repo/agy-ws/demo.ts");
+        assert_eq!(ev_a.error, None);
+    }
 }

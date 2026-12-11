@@ -16,7 +16,13 @@ use serde_json::{json, Value};
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
     let out = Command::new("git")
-        .args(["-C", &cwd.to_string_lossy(), "rev-parse", "--abbrev-ref", "HEAD"])
+        .args([
+            "-C",
+            &cwd.to_string_lossy(),
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -265,14 +271,46 @@ pub fn build_panel_snapshot_json(cm_home: &Path, ws_path: &str) -> Value {
         "repeat_lessons": [],
         "raven_kernel": {
             "version": env!("CARGO_PKG_VERSION"),
-            "daemon_online": true,
             "active_spinal_rules": rules.len(),
-            "retired_prompt_cards": rules.len(),
-            "saved_prompt_tokens": rules.len() * 220,
-            "total_spinal_hits": 0,
             "captured_human_overrides": candidates.len(),
             "active_sandboxes": sandboxes.len(),
             "recent_capsules": recent_capsules
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::build_panel_snapshot_json;
+
+    #[test]
+    fn panel_snapshot_omits_fabricated_metrics() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        let snap = build_panel_snapshot_json(cm_home.path(), &ws.path().to_string_lossy());
+        let kernel = snap["raven_kernel"]
+            .as_object()
+            .expect("raven_kernel must be an object");
+
+        for forbidden in [
+            "daemon_online",
+            "saved_prompt_tokens",
+            "retired_prompt_cards",
+            "total_spinal_hits",
+        ] {
+            assert!(
+                !kernel.contains_key(forbidden),
+                "Fabricated metric `{forbidden}` must not exist in panel snapshot: {snap}"
+            );
+        }
+
+        // Real computed fields remain present
+        assert!(kernel.contains_key("version"));
+        assert!(kernel.contains_key("active_spinal_rules"));
+        assert!(kernel.contains_key("captured_human_overrides"));
+        assert!(kernel.contains_key("active_sandboxes"));
+        assert!(kernel.contains_key("recent_capsules"));
+    }
 }

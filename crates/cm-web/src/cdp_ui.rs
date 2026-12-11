@@ -102,7 +102,12 @@ pub fn discover_local_chromium() -> Option<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
-        for bin in ["google-chrome", "chromium-browser", "chromium", "microsoft-edge"] {
+        for bin in [
+            "google-chrome",
+            "chromium-browser",
+            "chromium",
+            "microsoft-edge",
+        ] {
             if let Ok(out) = Command::new("which").arg(bin).output() {
                 if out.status.success() {
                     let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -165,7 +170,9 @@ pub fn capture_ui_dual_viewport(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = cmd.spawn().context("failed spawning headless Chrome/Edge")?;
+    let child = cmd
+        .spawn()
+        .context("failed spawning headless Chrome/Edge")?;
     let pid = child.id();
 
     let res = drive_cdp_session(
@@ -227,7 +234,7 @@ fn drive_cdp_session(
         rpc_id += 1;
         let my_id = rpc_id;
         let req = json!({ "id": my_id, "method": method, "params": params });
-        sock.send(Message::Text(req.to_string().into()))?;
+        sock.send(Message::Text(req.to_string()))?;
         let t0 = Instant::now();
         while t0.elapsed() < Duration::from_secs(15) {
             let msg = sock.read()?;
@@ -283,10 +290,34 @@ fn drive_cdp_session(
 
     let mut dummy_c = Vec::new();
     let mut dummy_h = Vec::new();
-    send_cdp(&mut sock, "Page.enable", json!({}), &mut dummy_c, &mut dummy_h)?;
-    send_cdp(&mut sock, "Runtime.enable", json!({}), &mut dummy_c, &mut dummy_h)?;
-    send_cdp(&mut sock, "Log.enable", json!({}), &mut dummy_c, &mut dummy_h)?;
-    send_cdp(&mut sock, "Network.enable", json!({}), &mut dummy_c, &mut dummy_h)?;
+    send_cdp(
+        &mut sock,
+        "Page.enable",
+        json!({}),
+        &mut dummy_c,
+        &mut dummy_h,
+    )?;
+    send_cdp(
+        &mut sock,
+        "Runtime.enable",
+        json!({}),
+        &mut dummy_c,
+        &mut dummy_h,
+    )?;
+    send_cdp(
+        &mut sock,
+        "Log.enable",
+        json!({}),
+        &mut dummy_c,
+        &mut dummy_h,
+    )?;
+    send_cdp(
+        &mut sock,
+        "Network.enable",
+        json!({}),
+        &mut dummy_c,
+        &mut dummy_h,
+    )?;
 
     let repo_hash = &blake3::hash(repo_root.to_string_lossy().as_bytes()).to_hex()[..10];
     let stage_dir = env::temp_dir().join(format!("cm-ui-stage-{repo_hash}"));

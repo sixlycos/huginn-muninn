@@ -2,11 +2,11 @@
 
 <img src="./assets/logo.png" alt="Huginn & Muninn Logo" width="96" height="96" />
 
-# Huginn & Muninn (`cm` v3.1)
+# Huginn & Muninn (`cm` v3.1.1)
 
-**One pure-Rust binary that catches broken cross-file calls, enforces plain TOML rules, undoes AI mistakes in `<5 ms`, and runs native Chrome/Edge UI checks — in any AI coding environment.**
+**One pure-Rust binary that catches broken cross-file calls, enforces plain TOML rules, provides lossless shadow-Git undo/redo, and runs native Chrome/Edge UI checks — in any AI coding environment.**
 
-**100% Pure Rust (`cm`)** · **`0` Python · `0` Playwright · `0` Resident MCP · `0` Ghost Daemons** · **`#![forbid(unsafe_code)]`** · **`0%` Same-Name False Positives**
+**100% Pure Rust (`cm`)** · **`0` Python · `0` Playwright · `0` Resident MCP · `0` Ghost Daemons** · **`#![forbid(unsafe_code)]`** · **Import-Proven Caller Checks**
 
 [![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Pure Rust](https://img.shields.io/badge/Core-100%25%20Pure%20Rust-0F172A?style=flat-square&logo=rust)](./Cargo.toml)
@@ -44,9 +44,10 @@ Whether you work in **Cursor**, **Windsurf**, **VS Code**, **Zed**, **Neovim**, 
 - Ships **10 built-in Tree-sitter AST parsers** (`TypeScript`, `TSX`, `JavaScript`, `Vue/Svelte/Astro <script>` with exact original line numbers, `Python`, `Rust`, `Go`, `Java`, `C`, `C++`, `C#`) plus auto-detection for **30+ extended languages**.
 - **Zero same-name false positives**: cross-file argument mismatch warnings fire *only* when an explicit `import`, `use`, or `#include` (including `tsconfig.json` `@/*` path aliases and Python relative imports) resolves to the edited file. Two unrelated files both defining `validate()` will never trigger a false alarm.
 
-### 2. `<5 ms` Zero-Copy Undo & Byte-for-Byte Lossless Redo (`cm undo` / `cm redo`)
+### 2. Shadow-Git Undo & Byte-for-Byte Lossless Redo (`cm undo` / `cm redo`)
 - Snapshots your working tree through an isolated Git shadow index (`.git/cm/temp.index`) and `refs/cm/checkpoints/<seq>` without copying folders or touching `git log`.
-- Before rolling back, `cm undo` automatically pushes your current uncommitted handwritten edits onto the `redo` stack. Run `cm redo` to restore 100% of your bytes, including exact LF/CRLF line endings.
+- Before rolling back, `cm undo` automatically pushes your current uncommitted edits onto the `redo` stack. Run `cm redo` to restore 100% of your bytes, including exact LF/CRLF line endings.
+- **Measured Windows 11 wall-clock latency (`cm` v3.1.1 release, incl. process startup)**: in a 50-file repo, `PreToolUse` auto-checkpoint median **261 ms** (252–283 ms), `PostToolUse` check median **149 ms** (138–163 ms), `cm undo` median **340 ms** (318–456 ms), `cm redo` median **197 ms** (178–208 ms); in a 500-file repo, `PreToolUse` auto-checkpoint median **487 ms**, `cm undo` median **633 ms**. Because auto-checkpoints currently shell out to Git for a whole-tree shadow index, pre-edit hooks sit in the hundreds-of-milliseconds range on Windows (planned to move to pure-Rust per-file Git blobs in v4).
 
 ### 3. Plain TOML Rules + Explicit Candidate Approval
 - Put personal rules in `~/.cm/rules.toml` (leaves zero files in third-party repos) and shared team rules in `.cm/rules.toml`. Write readable `$VAR` / `$$$` code templates; AST comment masking guarantees code comments never trigger false warnings.
@@ -54,7 +55,7 @@ Whether you work in **Cursor**, **Windsurf**, **VS Code**, **Zed**, **Neovim**, 
 
 ```toml
 # .cm/rules.toml — readable, comment-safe, zero regex soup
-[[rule]]
+[[rules]]
 id = "no-raw-sql-format"
 languages = ["python"]
 pattern = "cursor.execute(f$$$)"
@@ -71,22 +72,22 @@ message = "Use parameterized SQL queries instead of f-strings."
 
 - **Never touches `git push`, `ssh`, or remote deploys**: Pushing code and deploying are strictly yours. `cm` never wraps, blocks, or prompts on remote commands.
 - **Never modifies configs behind your back**: Running `cm init` with no flags is **100% read-only** (`0` files written). Every editor or hook integration requires an explicit flag (`--claude`, `--codex`, `--antigravity`, `--zed-lsp`, `--vscode-lsp`, `--git-hook`) and automatically saves a `.cm.bak` backup first. Run `cm uninstall` anytime to restore cleanly.
-- **100% offline at runtime & `0` ghost daemons**: `cm hook` finishes in `<5 ms` and exits. `cm lsp` stays bound to your editor's STDIO pipe and exits the instant your editor closes.
+- **100% offline at runtime & `0` ghost daemons**: `cm hook` runs synchronously on demand and exits immediately. `cm lsp` stays bound to your editor's STDIO pipe and exits the instant your editor closes.
 
 ---
 
 ## Works With Every AI Coding Environment
 
-`cm` is editor- and agent-agnostic. Use LSP diagnostics in your IDE, `<5 ms` hooks in CLI agents, or direct commands in any terminal:
+`cm` is editor- and agent-agnostic. Use LSP diagnostics in your IDE, synchronous hooks in CLI agents, or direct commands in any terminal:
 
 | Environment | Integration | Setup |
 |---|---|---|
 | **Cursor / Windsurf / VS Code** | `cm lsp` (STDIO Language Server) | 45-line bridge [`adapters/vscode-cm-lsp`](./adapters/vscode-cm-lsp) + `cm init --vscode-lsp` |
 | **Zed** | `cm lsp` (Native STDIO LSP) | `cm init --zed-lsp` |
 | **Neovim (`0.10+`)** | `cm lsp` (`vim.lsp.start`) | 8-line snippet in [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) |
-| **Claude Code** | `<5 ms` Pre/Post Edit Hook | `cm init --claude` (`cm uninstall --claude` to revert) |
-| **OpenAI Codex** | `<5 ms` Pre/Post Edit Hook | `cm init --codex` (`cm uninstall --codex` to revert) |
-| **Google Antigravity** | `<5 ms` Pre/Post Edit Hook | `cm init --antigravity` (`cm uninstall --antigravity` to revert) |
+| **Claude Code** | Pre/Post Edit Hook | `cm init --claude` (`cm uninstall --claude` to revert) |
+| **OpenAI Codex** | Pre/Post Edit Hook | `cm init --codex` (`cm uninstall --codex` to revert) |
+| **Google Antigravity** | Pre/Post Edit Hook | `cm init --antigravity` (`cm uninstall --antigravity` to revert) |
 | **Aider / OpenCode / Terminal** | CLI + Git Timeline + Branch Handoff | `cm brief`, `cm check --fast`, `cm undo` / `cm redo`, `cm handoff` |
 
 Copy-paste configs and 1-command uninstall steps: **[`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md)**.
@@ -115,7 +116,7 @@ A typical daily terminal loop:
 ```bash
 cm brief                     # Sub-project map, exports, proven callers & branch handoff
 cm check --fast              # TOML rules + 0%-FP cross-file caller signature checks
-cm undo                      # <5 ms revert (saves uncommitted handwritten edits onto redo stack)
+cm undo                      # Shadow-Git revert (saves uncommitted edits onto redo stack)
 cm redo                      # 100% byte-for-byte restore of your edits
 cm ui /pricing --after       # Mobile + desktop CDP screenshots & <512 KB HTML diff
 ```
@@ -132,7 +133,7 @@ cm ui /pricing --after       # Mobile + desktop CDP screenshots & <512 KB HTML d
 | `cm lsp` | Start host-bound STDIO Language Server for real-time editor diagnostics |
 | `cm brief [paths...]` | Sub-project map, exported functions, **import-proven** callers, and active branch handoff |
 | `cm check [files...] [--fast]` | Run TOML rules, 0%-FP cross-file caller checks, and touched sub-project checks |
-| `cm undo [steps\|cp-id]` / `cm redo` | `<5 ms` zero-copy revert & lossless handwritten-code restore (`git log` untouched) |
+| `cm undo [steps\|cp-id]` / `cm redo` | Shadow-Git revert & lossless edit restore (`git log` untouched) |
 | `cm checkpoint [label]` / `cm timeline` | Record explicit shadow checkpoints and inspect undo/redo history |
 | `cm sandbox <start\|list\|diff\|apply\|abort>` | Isolated Git worktree sandbox sharing `node_modules` / `.venv` / `target` |
 | `cm server [/route] [--seo] [--ui]` | Reuse or launch local dev server (`404`/`500` `<1 s` fast-fail + process-tree cleanup) |
@@ -153,7 +154,7 @@ All 7 workspace crates enable `#![forbid(unsafe_code)]`:
 - `cm-protocol` — Shared types, cross-ADE hook wire formats, and canonical paths
 - `cm-polyglot` — Monorepo auto-sensing, 10 built-in Tree-sitter ASTs, 30+ extended languages, and import-proven caller graph
 - `cm-rules` — Two-layer TOML rules (`~/.cm/rules.toml` + `.cm/rules.toml`), AST comment masking, and `~/.cm/candidates.toml`
-- `cm-timeline` — Shadow Git index `<5 ms` undo/redo timeline and `cm sandbox` worktrees
+- `cm-timeline` — Shadow Git index undo/redo timeline and `cm sandbox` worktrees
 - `cm-lsp` — Host-bound STDIO Language Server
 - `cm-web` — Fast-fail local dev server manager and raw Chrome/Edge CDP visual diff engine
 - `cm-cli` — Single-binary CLI, cross-ADE branch handoff, and `cm audit-privacy`

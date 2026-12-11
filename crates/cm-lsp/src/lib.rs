@@ -71,7 +71,10 @@ fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<Option<Value>> {
             }
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:").or_else(|| trimmed.strip_prefix("content-length:")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
             if let Ok(len) = rest.trim().parse::<usize>() {
                 content_length = Some(len);
             }
@@ -120,7 +123,11 @@ fn to_lsp_diagnostic(d: &DiagnosticItem) -> Value {
 
 /// Run the host-bound STDIO Language Server (`cm lsp`).
 /// Exits immediately when stdin hits EOF or receives `exit` notification — zero ghost daemons!
-pub fn serve_lsp<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, cm_home_override: Option<&Path>) -> Result<()> {
+pub fn serve_lsp<R: BufRead, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    cm_home_override: Option<&Path>,
+) -> Result<()> {
     let cm_home = cm_home_override
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_cm_home);
@@ -170,7 +177,7 @@ pub fn serve_lsp<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, cm_home_o
                                 },
                                 "serverInfo": {
                                     "name": "cm-lsp",
-                                    "version": "3.1.0"
+                                    "version": env!("CARGO_PKG_VERSION")
                                 }
                             }
                         }),
@@ -197,11 +204,7 @@ pub fn serve_lsp<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, cm_home_o
                 if shutdown_requested {
                     continue;
                 }
-                let doc_uri = if method == "textDocument/didOpen" {
-                    params.pointer("/textDocument/uri").and_then(Value::as_str)
-                } else {
-                    params.pointer("/textDocument/uri").and_then(Value::as_str)
-                };
+                let doc_uri = params.pointer("/textDocument/uri").and_then(Value::as_str);
                 let Some(uri_str) = doc_uri else {
                     continue;
                 };
@@ -254,7 +257,7 @@ pub fn serve_lsp<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, cm_home_o
                     .collect();
 
                 if let (Some(root), Some(g)) = (&ws_root, graph.as_mut()) {
-                    let breaks = g.update_file_and_check_callers(root, &rel_path, &text);
+                    let breaks = g.update_file_and_check_callers(root, &rel_path, &text, None);
 
                     // Clear any previously flagged caller files that are now fixed!
                     let old_callers = prev_broken_callers.remove(&rel_path).unwrap_or_default();
@@ -381,7 +384,11 @@ mod tests {
         let cm_home = TempDir::new().unwrap();
         let root = ws.path();
 
-        std::fs::write(root.join("lib.ts"), "export function calc(a: number) { return a; }\n").unwrap();
+        std::fs::write(
+            root.join("lib.ts"),
+            "export function calc(a: number) { return a; }\n",
+        )
+        .unwrap();
         std::fs::write(
             root.join("app.ts"),
             "import { calc } from './lib';\nexport const x = calc(1);\n",

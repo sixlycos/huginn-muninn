@@ -59,7 +59,7 @@ SETUP & UNIVERSAL EDITOR INTEGRATION:
 DAILY DEVELOPMENT & INSTANT UNDO:
   cm brief [paths...]          Polyglot sub-project map, exports, proven callers & branch handoff
   cm check [files...] [--fast] Run rule checks, 0%-false-positive caller checks & sub-project checks
-  cm undo [steps|cp-id]        Revert working tree in <5ms (auto-saves live edits onto redo stack)
+  cm undo [steps|cp-id]        Revert working tree via shadow Git index (auto-saves live edits onto redo stack)
   cm redo                      Restore working tree state saved before `cm undo`
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
@@ -83,7 +83,13 @@ RULES, LANGUAGES & CROSS-ADE HANDOFF:
 
 fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
     let Ok(out) = Command::new("git")
-        .args(["-C", &repo_root.to_string_lossy(), "status", "--porcelain", "-uall"])
+        .args([
+            "-C",
+            &repo_root.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "-uall",
+        ])
         .output()
     else {
         return Vec::new();
@@ -161,7 +167,7 @@ fn execute_checks(
         };
         diagnostics.extend(check_file(&full, rel, &src, &rules));
         if BuiltinLang::from_path(&full).is_some() {
-            caller_breaks.extend(graph.update_file_and_check_callers(ws_root, rel, &src));
+            caller_breaks.extend(graph.update_file_and_check_callers(ws_root, rel, &src, None));
         }
     }
 
@@ -219,7 +225,9 @@ fn execute_checks(
         }
     }
 
-    let has_err_diag = diagnostics.iter().any(|d| d.severity == DiagSeverity::Error);
+    let has_err_diag = diagnostics
+        .iter()
+        .any(|d| d.severity == DiagSeverity::Error);
     let ok = !has_err_diag && caller_breaks.is_empty() && zones_ok;
 
     CheckExecutionResult {
@@ -325,7 +333,12 @@ fn run() -> Result<i32> {
                 rest.join(" ")
             };
             match create_checkpoint(&ws_root, "cli", &label)? {
-                Some(cp) => println!("Recorded {} ({}) [tree {}]", cp.id, cp.label, &cp.tree_oid[..8]),
+                Some(cp) => println!(
+                    "Recorded {} ({}) [tree {}]",
+                    cp.id,
+                    cp.label,
+                    &cp.tree_oid[..8]
+                ),
                 None => bail!("Not inside a Git repository."),
             }
             Ok(0)
@@ -406,7 +419,9 @@ fn run() -> Result<i32> {
                     abort_sandbox(id, &cm_home)?;
                     println!("Aborted and removed sandbox `{id}`.");
                 }
-                other => bail!("Unknown sandbox subcommand `{other}` (expected start|list|diff|apply|abort)"),
+                other => bail!(
+                    "Unknown sandbox subcommand `{other}` (expected start|list|diff|apply|abort)"
+                ),
             }
             Ok(0)
         }
@@ -470,7 +485,10 @@ fn run() -> Result<i32> {
                 return Ok(0);
             }
 
-            println!("cm Brief · {} (branch `{branch}`)", graph.report.workspace_root);
+            println!(
+                "cm Brief · {} (branch `{branch}`)",
+                graph.report.workspace_root
+            );
             println!(
                 "  Languages: {}{}",
                 if graph.report.builtin_languages_found.is_empty() {
@@ -481,7 +499,10 @@ fn run() -> Result<i32> {
                 if graph.report.extended_languages_found.is_empty() {
                     String::new()
                 } else {
-                    format!(" (+ extended: {})", graph.report.extended_languages_found.join(", "))
+                    format!(
+                        " (+ extended: {})",
+                        graph.report.extended_languages_found.join(", ")
+                    )
                 }
             );
             for z in &graph.report.zones {
@@ -494,7 +515,11 @@ fn run() -> Result<i32> {
                 );
             }
             if !dirty.is_empty() {
-                println!("  Dirty files ({}): {}", dirty.len(), dirty.iter().take(8).cloned().collect::<Vec<_>>().join(", "));
+                println!(
+                    "  Dirty files ({}): {}",
+                    dirty.len(),
+                    dirty.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+                );
             }
             if let Some(note) = handoff {
                 println!("  Branch Handoff:\n    {}", note.replace('\n', "\n    "));
@@ -583,7 +608,10 @@ fn run() -> Result<i32> {
                 );
             } else {
                 let p = write_handoff_note(&ws_root, &rest.join(" "))?;
-                println!("Saved branch handoff note to {} (untracked by Git).", p.display());
+                println!(
+                    "Saved branch handoff note to {} (untracked by Git).",
+                    p.display()
+                );
             }
             Ok(0)
         }
@@ -638,11 +666,18 @@ fn run() -> Result<i32> {
                         } else {
                             r.languages.join(",")
                         };
-                        println!("  • {:<28} [{} · {}] {}", r.id, r.severity, langs, r.message);
+                        println!(
+                            "  • {:<28} [{} · {}] {}",
+                            r.id, r.severity, langs, r.message
+                        );
                     }
                 }
                 "candidates" => {
-                    let min_occ = if rest.iter().any(|a| a == "--all") { 1 } else { 2 };
+                    let min_occ = if rest.iter().any(|a| a == "--all") {
+                        1
+                    } else {
+                        2
+                    };
                     let cands = list_pending_candidates(&cm_home, min_occ);
                     if cands.is_empty() {
                         println!("No pending rule candidates (patterns appear after 2x manual fixes; pass `--all` to view 1x).");
@@ -651,19 +686,29 @@ fn run() -> Result<i32> {
                         for c in cands {
                             println!(
                                 "  • {} [{} · {}x] pattern `{}` -> hint: {}",
-                                c.id, c.language, c.occurrences, c.suggested_pattern, c.replacement_hint
+                                c.id,
+                                c.language,
+                                c.occurrences,
+                                c.suggested_pattern,
+                                c.replacement_hint
                             );
                         }
                     }
                 }
                 "approve" => {
-                    let id = rest.get(1).context("Usage: cm rules approve <cand-id> [--project]")?;
+                    let id = rest
+                        .get(1)
+                        .context("Usage: cm rules approve <cand-id> [--project]")?;
                     let to_proj = rest.iter().any(|a| a == "--project");
                     let r = approve_candidate(&cm_home, Some(&ws_root), id, to_proj)?;
                     println!(
                         "Approved `{id}` as active rule `{}` in {}.",
                         r.id,
-                        if to_proj { ".cm/rules.toml" } else { "~/.cm/rules.toml" }
+                        if to_proj {
+                            ".cm/rules.toml"
+                        } else {
+                            "~/.cm/rules.toml"
+                        }
                     );
                 }
                 "dismiss" => {
@@ -698,7 +743,10 @@ fn run() -> Result<i32> {
             match act {
                 "detected" => {
                     let scan = scan_workspace_topology(&ws_root);
-                    println!("Built-in AST languages in repo: {}", scan.builtin_languages_found.join(", "));
+                    println!(
+                        "Built-in AST languages in repo: {}",
+                        scan.builtin_languages_found.join(", ")
+                    );
                     println!(
                         "Extended languages detected: {}",
                         if scan.extended_languages_found.is_empty() {
@@ -719,7 +767,9 @@ fn run() -> Result<i32> {
                     );
                 }
                 _ => {
-                    println!("Built-in static Tree-sitter languages (100% zero-config, zero-download):");
+                    println!(
+                        "Built-in static Tree-sitter languages (100% zero-config, zero-download):"
+                    );
                     println!("  typescript, tsx, javascript, vue/svelte/astro (<script>), python, rust, go, java, c, cpp, csharp");
                     println!("\nAuto-sensed extended languages (30+):");
                     println!("  kotlin, swift, dart, ruby, php, zig, solidity, lua, elixir, scala, haskell, ocaml, gleam, nim, clojure, erlang, r, julia, sql, graphql, protobuf, toml, yaml, dockerfile, terraform, nix, powershell, shell, css, scss, html");
@@ -834,12 +884,16 @@ fn run() -> Result<i32> {
             let mut spawned = if reused {
                 None
             } else {
-                let dev_cmd = custom_cmd.or_else(|| {
-                    scan_workspace_topology(&ws_root)
-                        .zones
-                        .into_iter()
-                        .find_map(|z| z.dev_cmd)
-                }).context("Port is closed and no `--cmd` or auto-sensed dev script was found.")?;
+                let dev_cmd = custom_cmd
+                    .or_else(|| {
+                        scan_workspace_topology(&ws_root)
+                            .zones
+                            .into_iter()
+                            .find_map(|z| z.dev_cmd)
+                    })
+                    .context(
+                        "Port is closed and no `--cmd` or auto-sensed dev script was found.",
+                    )?;
                 Some(spawn_dev_command(&ws_root, &dev_cmd)?)
             };
 
@@ -893,7 +947,13 @@ fn run() -> Result<i32> {
 
             let chk = execute_checks(&ws_root, &cm_home, &[], fast);
             let head_before = Command::new("git")
-                .args(["-C", &ws_root.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+                .args([
+                    "-C",
+                    &ws_root.to_string_lossy(),
+                    "rev-parse",
+                    "--short",
+                    "HEAD",
+                ])
                 .output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -910,16 +970,28 @@ fn run() -> Result<i32> {
                         }
                         let add_out = add_cmd.output()?;
                         if !add_out.status.success() {
-                            bail!("git add failed: {}", String::from_utf8_lossy(&add_out.stderr));
+                            bail!(
+                                "git add failed: {}",
+                                String::from_utf8_lossy(&add_out.stderr)
+                            );
                         }
                         let c_out = Command::new("git")
                             .args(["-C", &ws_root.to_string_lossy(), "commit", "-m", msg])
                             .output()?;
                         if !c_out.status.success() {
-                            bail!("git commit failed: {}", String::from_utf8_lossy(&c_out.stderr));
+                            bail!(
+                                "git commit failed: {}",
+                                String::from_utf8_lossy(&c_out.stderr)
+                            );
                         }
                         commit_after = Command::new("git")
-                            .args(["-C", &ws_root.to_string_lossy(), "rev-parse", "--short", "HEAD"])
+                            .args([
+                                "-C",
+                                &ws_root.to_string_lossy(),
+                                "rev-parse",
+                                "--short",
+                                "HEAD",
+                            ])
                             .output()
                             .ok()
                             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
@@ -1013,12 +1085,18 @@ fn run() -> Result<i32> {
         }
 
         "doctor" => {
-            let git_ok = Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+            let git_ok = Command::new("git")
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success());
             let browser = discover_local_chromium();
             let rules = load_effective_rules(&cm_home, Some(&ws_root));
             println!("cm doctor v{}:", env!("CARGO_PKG_VERSION"));
             println!("  • Binary        : single pure-Rust executable (0 Python, 0 Playwright, 0 resident daemon)");
-            println!("  • Git CLI       : {}", if git_ok { "OK" } else { "MISSING" });
+            println!(
+                "  • Git CLI       : {}",
+                if git_ok { "OK" } else { "MISSING" }
+            );
             println!(
                 "  • CDP Browser   : {}",
                 browser

@@ -76,7 +76,13 @@ fn capture_working_tree_commit(
 
     // Collect human-readable summary of dirty & untracked files
     let status_out = Command::new("git")
-        .args(["-C", &repo_top.to_string_lossy(), "status", "--porcelain", "-uall"])
+        .args([
+            "-C",
+            &repo_top.to_string_lossy(),
+            "status",
+            "--porcelain",
+            "-uall",
+        ])
         .output()?;
     let mut changed = Vec::new();
     let mut untracked = Vec::new();
@@ -145,7 +151,9 @@ fn capture_working_tree_commit(
         .env("GIT_COMMITTER_EMAIL", "cm@localhost")
         .output()?;
     if commit_out.status.success() {
-        let commit_oid = String::from_utf8_lossy(&commit_out.stdout).trim().to_string();
+        let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
+            .trim()
+            .to_string();
         let _ = Command::new("git")
             .args([
                 "-C",
@@ -160,7 +168,7 @@ fn capture_working_tree_commit(
     Ok((tree_oid, changed, untracked))
 }
 
-/// Create a `<5ms` zero-copy working-tree snapshot. Skips creating duplicate consecutive trees.
+/// Create a zero-copy shadow-index working-tree snapshot. Skips creating duplicate consecutive trees.
 pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option<CheckpointEntry>> {
     let Some((repo_top, git_dir)) = resolve_git_toplevel_and_gitdir(cwd) else {
         return Ok(None);
@@ -319,29 +327,30 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         capture_working_tree_commit(&repo_top, &git_dir, redo_seq, "pre-undo-live-state")?;
 
     // Pick target checkpoint: if latest checkpoint equals current tree and no explicit id given, step back one more!
-    let target_idx = match target_id_or_steps {
-        Some(arg) if arg.starts_with("cp-") => state
-            .checkpoints
-            .iter()
-            .position(|c| c.id == arg)
-            .with_context(|| format!("Checkpoint `{arg}` not found"))?,
-        Some(num_str) => {
-            let steps: usize = num_str.parse().unwrap_or(1).max(1);
-            let mut idx = state.checkpoints.len().saturating_sub(steps);
-            if steps == 1 && state.checkpoints[idx].tree_oid == cur_tree && idx > 0 {
-                idx -= 1;
+    let target_idx =
+        match target_id_or_steps {
+            Some(arg) if arg.starts_with("cp-") => state
+                .checkpoints
+                .iter()
+                .position(|c| c.id == arg)
+                .with_context(|| format!("Checkpoint `{arg}` not found"))?,
+            Some(num_str) => {
+                let steps: usize = num_str.parse().unwrap_or(1).max(1);
+                let mut idx = state.checkpoints.len().saturating_sub(steps);
+                if steps == 1 && state.checkpoints[idx].tree_oid == cur_tree && idx > 0 {
+                    idx -= 1;
+                }
+                idx
             }
-            idx
-        }
-        None => {
-            let last_idx = state.checkpoints.len() - 1;
-            if state.checkpoints[last_idx].tree_oid == cur_tree && last_idx > 0 {
-                last_idx - 1
-            } else {
-                last_idx
+            None => {
+                let last_idx = state.checkpoints.len() - 1;
+                if state.checkpoints[last_idx].tree_oid == cur_tree && last_idx > 0 {
+                    last_idx - 1
+                } else {
+                    last_idx
+                }
             }
-        }
-    };
+        };
 
     let target = state.checkpoints[target_idx].clone();
 

@@ -9,7 +9,7 @@ pub mod matcher;
 mod tests {
     use std::path::Path;
 
-    use cm_protocol::GateAction;
+    use cm_protocol::{normalize, GateAction, HarnessKind};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -35,8 +35,9 @@ mod tests {
                 "tool_name": "run_command",
                 "tool_input": { "CommandLine": cmd }
             });
+            let ev = normalize(HarnessKind::Claude, "PreToolUse", &payload);
             assert_eq!(
-                evaluate_local_safety(&payload).action,
+                evaluate_local_safety(&ev).action,
                 GateAction::Allow,
                 "Command MUST never be intercepted: {cmd}"
             );

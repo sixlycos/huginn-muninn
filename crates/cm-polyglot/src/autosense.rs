@@ -27,7 +27,7 @@ const IGNORED_DIRS: &[&str] = &[
     ".raven",
 ];
 
-/// Auto-sense every sub-project manifest & language across a polyglot repository in <10ms.
+/// Auto-sense every sub-project manifest & language across a polyglot repository.
 pub fn scan_workspace_topology(ws_root: &Path) -> PolyglotScanReport {
     let mut zones = Vec::new();
     let mut builtin_set = BTreeSet::new();
@@ -225,12 +225,13 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
     // 4. Go (`go.mod`)
     let go_mod = dir.join("go.mod");
     if go_mod.is_file() {
-        let mod_name = fs::read_to_string(&go_mod)
-            .ok()
-            .and_then(|txt| {
-                txt.lines()
-                    .find_map(|l| l.trim().strip_prefix("module ").map(|m| m.trim().to_string()))
-            });
+        let mod_name = fs::read_to_string(&go_mod).ok().and_then(|txt| {
+            txt.lines().find_map(|l| {
+                l.trim()
+                    .strip_prefix("module ")
+                    .map(|m| m.trim().to_string())
+            })
+        });
         zones.push(SubProjectZone {
             rel_root: rel_root.to_string(),
             ecosystem: "go".to_string(),

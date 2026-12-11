@@ -4,18 +4,20 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use chrono::Utc;
 use cm_polyglot::graph::PolyglotGraph;
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
-    canon_path, format_post_tool_context, format_pre_invocation_context, format_stop_allow,
-    GateAction, GateVerdict, HarnessKind, HookLifecycle,
+    canon_path, extract_primary_file_path, format_post_tool_context, format_pre_invocation_context,
+    format_stop_allow, is_file_mutation_tool, normalize, GateAction, GateVerdict, HarnessKind,
+    HookLifecycle, NormalizedEvent,
 };
 use cm_rules::candidates::{observe_human_edit_for_candidate, record_ai_file_snapshot};
 use cm_rules::config::load_effective_rules;
 use cm_rules::local_safety::evaluate_local_safety;
 use cm_rules::matcher::check_file;
 use cm_timeline::checkpoints::{create_checkpoint, resolve_git_toplevel_and_gitdir};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::handoff::read_active_handoff;
@@ -50,47 +52,208 @@ pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
     serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
 }
 
-fn extract_tool_name(payload: &Value) -> &str {
-    payload
-        .get("tool_name")
-        .or_else(|| payload.get("toolName"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
+fn push_unique_path(
+    paths: &mut Vec<PathBuf>,
+    seen: &mut std::collections::HashSet<String>,
+    raw: &str,
+    cwd: &Path,
+) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(trimmed);
+    let resolved = if p.is_absolute() { p } else { cwd.join(p) };
+    let key = canon_path(&resolved);
+    if seen.insert(key) {
+        paths.push(resolved);
+    }
 }
 
-fn is_file_mutation_tool(tool_name: &str) -> bool {
-    let low = tool_name.to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "write_file"
-            | "edit_file"
-            | "multi_edit"
-            | "write"
-            | "edit"
-            | "multiedit"
-            | "replace_in_file"
-            | "create_file"
-            | "apply_patch"
-    )
-}
+/// Extract all edited/added/moved/deleted target file paths from a normalized hook event.
+/// Supports single-file tools (`Path`, `file_path`, `TargetFile`, `AbsolutePath`, ...) as well as
+/// Codex `apply_patch` multi-file patches (`tool_input.command` per HOOK_FACTS.md F3).
+pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
 
-fn extract_edited_file_path(payload: &Value, cwd: &Path) -> Option<PathBuf> {
-    let input = payload
-        .get("tool_input")
-        .or_else(|| payload.get("toolInput"))
-        .unwrap_or(payload);
-    for key in ["Path", "file_path", "path", "target_file", "TargetFile"] {
-        if let Some(s) = input.get(key).and_then(Value::as_str) {
-            let p = PathBuf::from(s.trim());
-            return Some(if p.is_absolute() { p } else { cwd.join(p) });
+    if let Some(raw) = extract_primary_file_path(&ev.tool_args) {
+        push_unique_path(&mut paths, &mut seen, &raw, cwd);
+    }
+
+    let patch_text = ["command", "patch", "input"]
+        .iter()
+        .find_map(|k| ev.tool_args.get(*k).and_then(Value::as_str))
+        .or_else(|| ev.tool_args.as_str());
+
+    if let Some(patch) = patch_text {
+        let looks_like_patch = ev.tool_name.eq_ignore_ascii_case("apply_patch")
+            || patch.contains("*** Begin Patch")
+            || patch.contains("*** Update File:")
+            || patch.contains("*** Add File:")
+            || patch.contains("*** Delete File:");
+        if looks_like_patch {
+            for line in patch.lines() {
+                let l = line.trim_end_matches('\r');
+                for prefix in [
+                    "*** Update File:",
+                    "*** Add File:",
+                    "*** Move to:",
+                    "*** Delete File:",
+                ] {
+                    if let Some(rest) = l.strip_prefix(prefix) {
+                        push_unique_path(&mut paths, &mut seen, rest, cwd);
+                        break;
+                    }
+                }
+            }
         }
     }
-    None
+
+    paths
 }
+
+const MAX_DELIVERED_SESSIONS: usize = 64;
 
 #[derive(Deserialize)]
 struct LedgerProbe {
     entries: HashMap<String, (String, String, i64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeliveredEntry {
+    hash: String,
+    at: i64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct DeliveredState {
+    #[serde(default)]
+    sessions: HashMap<String, DeliveredEntry>,
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("state"),
+        std::process::id()
+    );
+    let tmp = path.with_file_name(tmp_name);
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+/// Resolve per-session key for handoff delivery deduplication.
+/// Uses the harness payload's `session_id` / `conversationId` (F4).
+/// Limitation: when a harness omits session_id, falls back to `harness:ppid:<PPID>` (or current
+/// process ID on platforms like Windows where `$PPID` is not exported without unsafe Win32 FFI),
+/// meaning invocations without a session ID may re-deliver handoff notes rather than silently
+/// swallowing them for other sessions.
+fn resolve_session_key(ev: &NormalizedEvent) -> String {
+    if let Some(sid) = &ev.session_id {
+        return sid.clone();
+    }
+    let ppid = std::env::var("PPID")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| std::process::id().to_string());
+    format!("{}:ppid:{ppid}", ev.harness.as_str())
+}
+
+fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
+    if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(dir) {
+        return git_dir.join("cm").join("agy_feedback.txt");
+    }
+    let tag = &blake3::hash(canon_path(dir).as_bytes()).to_hex()[..16];
+    cm_home
+        .join("state")
+        .join(format!("agy_feedback_{tag}.txt"))
+}
+
+fn should_deliver_handoff(git_dir: &Path, session_key: &str, content_hash: &str) -> bool {
+    let state_path = git_dir.join("cm").join("delivered.json");
+    let mut state: DeliveredState = fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+
+    if state
+        .sessions
+        .get(session_key)
+        .is_some_and(|entry| entry.hash == content_hash)
+    {
+        return false;
+    }
+
+    state.sessions.insert(
+        session_key.to_string(),
+        DeliveredEntry {
+            hash: content_hash.to_string(),
+            at: Utc::now().timestamp_millis(),
+        },
+    );
+
+    if state.sessions.len() > MAX_DELIVERED_SESSIONS {
+        let mut by_age: Vec<(String, i64)> = state
+            .sessions
+            .iter()
+            .map(|(k, v)| (k.clone(), v.at))
+            .collect();
+        by_age.sort_by_key(|(_, at)| *at);
+        let to_drop = state.sessions.len().saturating_sub(MAX_DELIVERED_SESSIONS);
+        for (k, _) in by_age.into_iter().take(to_drop) {
+            state.sessions.remove(&k);
+        }
+    }
+
+    if let Ok(json_bytes) = serde_json::to_vec_pretty(&state) {
+        let _ = atomic_write(&state_path, &json_bytes);
+    }
+    true
+}
+
+fn pre_edit_snapshot_path(git_dir: &Path, file_path: &Path) -> PathBuf {
+    let key = blake3::hash(canon_path(file_path).as_bytes())
+        .to_hex()
+        .to_string();
+    git_dir.join("cm").join("pre").join(key)
+}
+
+fn save_pre_edit_source(file_path: &Path, fallback_cwd: &Path) {
+    let Ok(meta) = fs::metadata(file_path) else {
+        return;
+    };
+    if !meta.is_file() || meta.len() > 300 * 1024 {
+        return;
+    }
+    let Ok(bytes) = fs::read(file_path) else {
+        return;
+    };
+    let lookup_dir = file_path
+        .parent()
+        .filter(|d| d.exists())
+        .unwrap_or(fallback_cwd);
+    if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(lookup_dir) {
+        let snap = pre_edit_snapshot_path(&git_dir, file_path);
+        let _ = atomic_write(&snap, &bytes);
+    }
+}
+
+fn take_pre_edit_source(file_path: &Path, fallback_cwd: &Path) -> Option<String> {
+    let lookup_dir = file_path
+        .parent()
+        .filter(|d| d.exists())
+        .unwrap_or(fallback_cwd);
+    let (_, git_dir) = resolve_git_toplevel_and_gitdir(lookup_dir)?;
+    let snap = pre_edit_snapshot_path(&git_dir, file_path);
+    let prev = fs::read_to_string(&snap).ok();
+    if snap.exists() {
+        let _ = fs::remove_file(&snap);
+    }
+    prev
 }
 
 pub fn handle_hook_command(
@@ -102,93 +265,135 @@ pub fn handle_hook_command(
 ) -> Value {
     let harness = HarnessKind::parse(harness_str).unwrap_or(HarnessKind::Claude);
     let payload = parse_hook_stdin_bytes(raw_stdin);
-    let event = HookLifecycle::from_payload_or_arg(explicit_event, &payload);
+    let ev = normalize(harness, explicit_event, &payload);
 
-    let cwd = payload
-        .get("cwd")
-        .or_else(|| payload.get("workspacePath"))
-        .and_then(Value::as_str)
-        .map(PathBuf::from)
+    let cwd = ev
+        .cwd
+        .clone()
         .filter(|p| p.exists())
         .unwrap_or_else(|| fallback_cwd.to_path_buf());
 
-    match event {
+    match ev.event {
         HookLifecycle::PreToolUse => {
             // 1. Strictly local safety evaluation (NEVER touches git push / ssh / deploy!)
-            let verdict = evaluate_local_safety(&payload);
+            let verdict = evaluate_local_safety(&ev);
             if verdict.action == GateAction::Deny {
-                return verdict.format_pre_tool_response(harness);
+                return verdict.format_pre_tool_response(ev.harness);
             }
 
-            // 2. Auto-snapshot working tree BEFORE any AI file edit so `cm undo` works in <5ms!
-            let tool = extract_tool_name(&payload);
-            if is_file_mutation_tool(tool) {
-                let snap_dir = extract_edited_file_path(&payload, &cwd)
-                    .and_then(|p| p.parent().map(Path::to_path_buf))
-                    .filter(|d| d.exists())
+            // 2. Auto-snapshot working tree + save pre-edit file content for PostToolUse caller removal checks
+            if is_file_mutation_tool(&ev.tool_name) {
+                let targets = extract_edited_file_paths(&ev, &cwd);
+                for p in &targets {
+                    save_pre_edit_source(p, &cwd);
+                }
+                let snap_dir = targets
+                    .iter()
+                    .find_map(|p| p.parent().filter(|d| d.exists()).map(Path::to_path_buf))
                     .unwrap_or_else(|| cwd.clone());
-                let _ = create_checkpoint(&snap_dir, "pre-ai-edit", tool);
+                let _ = create_checkpoint(&snap_dir, "pre-ai-edit", &ev.tool_name);
             }
 
-            GateVerdict::allow().format_pre_tool_response(harness)
+            GateVerdict::allow().format_pre_tool_response(ev.harness)
         }
 
         HookLifecycle::PostToolUse => {
-            let tool = extract_tool_name(&payload);
-            if !is_file_mutation_tool(tool) {
-                return format_post_tool_context(harness, None);
+            if !is_file_mutation_tool(&ev.tool_name) {
+                return format_post_tool_context(ev.harness, None);
             }
-            let Some(file_path) = extract_edited_file_path(&payload, &cwd) else {
-                return format_post_tool_context(harness, None);
-            };
-            let Ok(meta) = fs::metadata(&file_path) else {
-                return format_post_tool_context(harness, None);
-            };
-            if !meta.is_file() || meta.len() > 300 * 1024 {
-                return format_post_tool_context(harness, None);
+            let file_paths = extract_edited_file_paths(&ev, &cwd);
+            if file_paths.is_empty() {
+                return format_post_tool_context(ev.harness, None);
             }
-            let Ok(content) = fs::read_to_string(&file_path) else {
-                return format_post_tool_context(harness, None);
-            };
 
-            let canon = canon_path(&file_path);
-            let _ = record_ai_file_snapshot(cm_home, &canon, &content);
+            let mut all_diags = Vec::new();
+            let mut all_breaks = Vec::new();
+            let mut checked_rels = Vec::new();
+            let mut primary_ws_root = cwd.clone();
+            let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
 
-            let ws_root = file_path
-                .parent()
-                .and_then(|d| resolve_git_toplevel_and_gitdir(d).map(|(top, _)| top))
-                .unwrap_or_else(|| cwd.clone());
+            for file_path in &file_paths {
+                let old_source = take_pre_edit_source(file_path, &cwd);
+                let Ok(meta) = fs::metadata(file_path) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > 300 * 1024 {
+                    continue;
+                }
+                let Ok(content) = fs::read_to_string(file_path) else {
+                    continue;
+                };
 
-            let rel_path = file_path
-                .strip_prefix(&ws_root)
-                .unwrap_or(&file_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+                let canon = canon_path(file_path);
+                let _ = record_ai_file_snapshot(cm_home, &canon, &content);
 
-            let rules = load_effective_rules(cm_home, Some(&ws_root));
-            let diags = check_file(&file_path, &rel_path, &content, &rules);
+                let ws_root = file_path
+                    .parent()
+                    .and_then(|d| resolve_git_toplevel_and_gitdir(d).map(|(top, _)| top))
+                    .unwrap_or_else(|| cwd.clone());
+                if checked_rels.is_empty() {
+                    primary_ws_root = ws_root.clone();
+                }
 
-            let breaks = if BuiltinLang::from_path(&file_path).is_some() {
-                let mut g = PolyglotGraph::new(&ws_root);
-                g.update_file_and_check_callers(&ws_root, &rel_path, &content)
+                let rel_path = file_path
+                    .strip_prefix(&ws_root)
+                    .unwrap_or(file_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+
+                let rules = load_effective_rules(cm_home, Some(&ws_root));
+                let file_diags = check_file(file_path, &rel_path, &content, &rules);
+                let file_breaks = if BuiltinLang::from_path(file_path).is_some() {
+                    let g = graphs
+                        .entry(ws_root.clone())
+                        .or_insert_with(|| PolyglotGraph::new(&ws_root));
+                    g.update_file_and_check_callers(
+                        &ws_root,
+                        &rel_path,
+                        &content,
+                        old_source.as_deref(),
+                    )
+                } else {
+                    Vec::new()
+                };
+
+                if !file_diags.is_empty() || !file_breaks.is_empty() {
+                    checked_rels.push(rel_path.clone());
+                }
+                all_diags.extend(file_diags);
+                all_breaks.extend(file_breaks);
+            }
+
+            if all_diags.is_empty() && all_breaks.is_empty() {
+                return format_post_tool_context(ev.harness, None);
+            }
+
+            let header_target = if checked_rels.len() == 1 {
+                checked_rels[0].clone()
             } else {
-                Vec::new()
+                checked_rels.join(", ")
             };
-
-            if diags.is_empty() && breaks.is_empty() {
-                return format_post_tool_context(harness, None);
-            }
-
-            let mut lines = vec![format!("[cm Instant Check · {rel_path}]")];
-            for d in diags.iter().take(4) {
+            let multi_file = checked_rels.len() > 1;
+            let mut lines = vec![format!("[cm Instant Check · {header_target}]")];
+            for d in all_diags.iter().take(4) {
                 let fix = d
                     .suggest_fix
                     .as_deref()
                     .map(|f| format!(" (Fix: {f})"))
                     .unwrap_or_default();
-                lines.push(format!("  • L{} [{}]: {}{}", d.line, d.code, d.message, fix));
+                if multi_file {
+                    lines.push(format!(
+                        "  • {}:L{} [{}]: {}{}",
+                        d.file, d.line, d.code, d.message, fix
+                    ));
+                } else {
+                    lines.push(format!(
+                        "  • L{} [{}]: {}{}",
+                        d.line, d.code, d.message, fix
+                    ));
+                }
             }
-            for b in breaks.iter().take(4) {
+            for b in all_breaks.iter().take(4) {
                 lines.push(format!(
                     "  • Caller break `{}:{}` — {}",
                     b.caller_file, b.caller_line, b.reason
@@ -196,21 +401,19 @@ pub fn handle_hook_command(
             }
             let summary = lines.join("\n");
 
-            if harness == HarnessKind::Antigravity {
-                let state_dir = cm_home.join("state");
-                let _ = fs::create_dir_all(&state_dir);
-                let _ = fs::write(state_dir.join("agy_feedback.txt"), &summary);
+            if ev.harness == HarnessKind::Antigravity {
+                let fb_path = agy_feedback_path(&primary_ws_root, cm_home);
+                let _ = atomic_write(&fb_path, summary.as_bytes());
                 return json!({});
             }
-            format_post_tool_context(harness, Some(&summary))
+            format_post_tool_context(ev.harness, Some(&summary))
         }
 
         HookLifecycle::PreInvocation | HookLifecycle::SessionStart => {
             let mut blocks = Vec::new();
-            let state_dir = cm_home.join("state");
 
-            if harness == HarnessKind::Antigravity {
-                let fb_file = state_dir.join("agy_feedback.txt");
+            if ev.harness == HarnessKind::Antigravity {
+                let fb_file = agy_feedback_path(&cwd, cm_home);
                 if let Ok(fb) = fs::read_to_string(&fb_file) {
                     let t = fb.trim();
                     if !t.is_empty() {
@@ -221,21 +424,20 @@ pub fn handle_hook_command(
             }
 
             if let Some(note) = read_active_handoff(&cwd) {
-                let hash = blake3::hash(note.as_bytes()).to_hex().to_string();
-                let seen_file = state_dir.join("last_handoff_hash.txt");
-                let prev = fs::read_to_string(&seen_file).unwrap_or_default();
-                if prev.trim() != hash {
-                    let _ = fs::create_dir_all(&state_dir);
-                    let _ = fs::write(&seen_file, &hash);
-                    blocks.push(format!("[cm Branch Handoff]\n{note}"));
+                if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(&cwd) {
+                    let hash = blake3::hash(note.as_bytes()).to_hex().to_string();
+                    let session_key = resolve_session_key(&ev);
+                    if should_deliver_handoff(&git_dir, &session_key, &hash) {
+                        blocks.push(format!("[cm Branch Handoff]\n{note}"));
+                    }
                 }
             }
 
             if blocks.is_empty() {
-                format_pre_invocation_context(harness, None)
+                format_pre_invocation_context(ev.harness, ev.event, None)
             } else {
                 let joined = blocks.join("\n\n");
-                format_pre_invocation_context(harness, Some(&joined))
+                format_pre_invocation_context(ev.harness, ev.event, Some(&joined))
             }
         }
 
@@ -247,13 +449,8 @@ pub fn handle_hook_command(
                     for canon_file in parsed.entries.keys().take(25) {
                         let p = PathBuf::from(canon_file);
                         if let Ok(disk) = fs::read_to_string(&p) {
-                            let _ = observe_human_edit_for_candidate(
-                                cm_home,
-                                &p,
-                                canon_file,
-                                &disk,
-                                2,
-                            );
+                            let _ =
+                                observe_human_edit_for_candidate(cm_home, &p, canon_file, &disk, 2);
                         }
                     }
                 }
@@ -267,14 +464,36 @@ pub fn handle_hook_command(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
     use serde_json::json;
     use tempfile::TempDir;
 
     use super::{handle_hook_command, parse_hook_stdin_bytes};
 
+    fn init_git_repo(dir: &Path) {
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .expect("git command should run");
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test User"]);
+        fs::write(dir.join("README.md"), "# test\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+    }
+
     #[test]
     fn parses_utf8_bom_and_utf16le_powershell_pipes_and_never_blocks_git_push() {
-        let json_str = r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push origin main"}}"#;
+        let json_str =
+            r#"{"tool_name":"run_command","tool_input":{"CommandLine":"git push origin main"}}"#;
 
         // 1. UTF-8 BOM
         let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
@@ -297,5 +516,820 @@ mod tests {
             cm_home.path(),
         );
         assert_eq!(resp, json!({ "decision": "allow" }));
+    }
+
+    #[test]
+    fn agy_real_capture_and_doc_sample_create_checkpoint_record_ledger_and_run_checks() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        let fallback = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        let db_path = ws.path().join("db.py");
+        fs::write(&db_path, "import os\nx = 1\n").unwrap();
+
+        // 1. AGY official doc shape: omits `cwd`, uses `workspacePaths[0]` and `toolCall.{id,name,args}`
+        let doc_pre = json!({
+            "conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+            "workspacePaths": [ws.path().to_string_lossy()],
+            "hookEventName": "PreToolUse",
+            "stepIdx": 19,
+            "toolCall": {
+                "id": "toolu_01",
+                "name": "edit_file",
+                "args": {
+                    "TargetFile": db_path.to_string_lossy(),
+                    "Replacement": "import os\nx = 2\n"
+                }
+            }
+        });
+        let resp_doc_pre = handle_hook_command(
+            "antigravity",
+            "PreToolUse",
+            doc_pre.to_string().as_bytes(),
+            fallback.path(),
+            cm_home.path(),
+        );
+        assert_eq!(resp_doc_pre, json!({ "decision": "allow" }));
+        assert!(
+            ws.path().join(".git/cm/timeline.json").is_file(),
+            "AGY PreToolUse(edit_file) must create git checkpoint in `.git/cm/timeline.json`"
+        );
+
+        // 2. Desensitized real capture from local `agy` CLI (2026-12-11)
+        let bad_py = "import os\nos.replace('a.tmp', 'index.sqlite')\n";
+        let real_pre = json!({
+            "artifactDirectoryPath": "/tmp/agy/brain/conv-001",
+            "conversationId": "conv-001",
+            "rootConversationId": "conv-001",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "PreToolUse",
+            "lastUserInput": "Edit db.py",
+            "modelName": "gemini-4-neon-medium",
+            "stepIdx": 4,
+            "toolCall": {
+                "args": {
+                    "Path": db_path.to_string_lossy(),
+                    "Replacement": bad_py,
+                    "Target": "import os\nx = 1\n"
+                },
+                "id": "call_5499704324208856926",
+                "name": "edit_file"
+            },
+            "transcriptPath": "/tmp/agy/brain/conv-001/transcript.jsonl",
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let _ = handle_hook_command(
+            "antigravity",
+            "PreToolUse",
+            real_pre.to_string().as_bytes(),
+            fallback.path(),
+            cm_home.path(),
+        );
+
+        fs::write(&db_path, bad_py).unwrap();
+
+        let real_post = json!({
+            "artifactDirectoryPath": "/tmp/agy/brain/conv-001",
+            "conversationId": "conv-001",
+            "rootConversationId": "conv-001",
+            "cwd": ws.path().to_string_lossy(),
+            "error": "",
+            "hookEventName": "PostToolUse",
+            "lastUserInput": "Edit db.py",
+            "modelName": "gemini-4-neon-medium",
+            "result": "Made 1 replacement in db.py starting at line 1 (+1/-1 lines).",
+            "stepIdx": 4,
+            "toolCall": {
+                "args": {
+                    "Path": db_path.to_string_lossy(),
+                    "Replacement": bad_py,
+                    "Target": "import os\nx = 1\n"
+                },
+                "id": "call_5499704324208856926",
+                "name": "edit_file"
+            },
+            "transcriptPath": "/tmp/agy/brain/conv-001/transcript.jsonl",
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let resp_post = handle_hook_command(
+            "antigravity",
+            "PostToolUse",
+            real_post.to_string().as_bytes(),
+            fallback.path(),
+            cm_home.path(),
+        );
+        assert_eq!(resp_post, json!({}));
+
+        // Ledger recorded
+        let ledger = cm_home.path().join("state/recent_ai_edits.json");
+        assert!(
+            ledger.is_file(),
+            "AGY PostToolUse must record AI edit snapshot"
+        );
+        let ledger_text = fs::read_to_string(&ledger).unwrap();
+        assert!(
+            ledger_text.contains("db.py"),
+            "ledger should contain db.py: {ledger_text}"
+        );
+
+        // Instant rule check ran and queued feedback for next PreInvocation
+        let pre_inv = json!({
+            "conversationId": "conv-001",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1,
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let inv_resp = handle_hook_command(
+            "antigravity",
+            "PreInvocation",
+            pre_inv.to_string().as_bytes(),
+            fallback.path(),
+            cm_home.path(),
+        );
+        let msg = inv_resp["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            msg.contains("win-sqlite-no-os-replace"),
+            "AGY PreInvocation must surface rule check from PostToolUse, got: {inv_resp}"
+        );
+    }
+
+    #[test]
+    fn claude_and_codex_hook_behavior_snapshot_locked() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        let db_path = ws.path().join("db.py");
+        let bad_py = "import os\nos.replace('a.tmp', 'index.sqlite')\n";
+        fs::write(&db_path, bad_py).unwrap();
+
+        // Claude PreToolUse (Bash git push -> allow {})
+        let claude_push = json!({
+            "session_id": "sess-claude-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_push",
+            "tool_input": { "command": "git push origin main" }
+        });
+        let r_push = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            claude_push.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_push, json!({}));
+
+        // Claude PostToolUse (Edit db.py -> additionalContext with rule violation)
+        let claude_post = json!({
+            "session_id": "sess-claude-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "toolu_edit",
+            "tool_input": { "file_path": db_path.to_string_lossy() }
+        });
+        let r_post = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            claude_post.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_post["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert!(
+            r_post["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("win-sqlite-no-os-replace"),
+            "got: {r_post}"
+        );
+
+        // Codex PreToolUse deny on root wipe preserves legacy + hookSpecificOutput format
+        let codex_wipe = json!({
+            "session_id": "thr-codex-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "call_wipe",
+            "tool_input": { "command": "rm -rf /" }
+        });
+        let r_codex = handle_hook_command(
+            "codex",
+            "PreToolUse",
+            codex_wipe.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_codex["permissionDecision"], "deny");
+        assert_eq!(r_codex["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert_eq!(r_codex["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
+
+    #[test]
+    fn handoff_delivery_is_isolated_per_session_and_per_repo() {
+        use crate::handoff::write_handoff_note;
+
+        let cm_home = TempDir::new().unwrap();
+        let repo_x = TempDir::new().unwrap();
+        let repo_y = TempDir::new().unwrap();
+        init_git_repo(repo_x.path());
+        init_git_repo(repo_y.path());
+
+        write_handoff_note(repo_x.path(), "Handoff v1: finish auth refactor").unwrap();
+        write_handoff_note(repo_y.path(), "Handoff v1: finish auth refactor").unwrap();
+
+        let claude_a_start = json!({
+            "session_id": "session-A",
+            "cwd": repo_x.path().to_string_lossy(),
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        let r1 = handle_hook_command(
+            "claude",
+            "SessionStart",
+            claude_a_start.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+        assert!(
+            r1["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Handoff v1"),
+            "Claude session A first SessionStart must receive handoff, got: {r1}"
+        );
+
+        // Codex session B in the SAME repo MUST also receive the handoff!
+        let codex_b_start = json!({
+            "session_id": "session-B",
+            "cwd": repo_x.path().to_string_lossy(),
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        let r2 = handle_hook_command(
+            "codex",
+            "SessionStart",
+            codex_b_start.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+        assert!(
+            r2["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Handoff v1"),
+            "Codex session B must also receive handoff (session-isolated), got: {r2}"
+        );
+
+        // Claude session A again on UserPromptSubmit MUST be silent (already delivered)
+        let claude_a_prompt = json!({
+            "session_id": "session-A",
+            "cwd": repo_x.path().to_string_lossy(),
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "continue"
+        });
+        let r3 = handle_hook_command(
+            "claude",
+            "UserPromptSubmit",
+            claude_a_prompt.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            r3,
+            json!({}),
+            "Same session must not receive duplicate handoff"
+        );
+
+        // Update handoff -> Claude session A receives updated handoff
+        write_handoff_note(repo_x.path(), "Handoff v2: wire retry queue").unwrap();
+        let r4 = handle_hook_command(
+            "claude",
+            "UserPromptSubmit",
+            claude_a_prompt.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+        assert!(
+            r4["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Handoff v2"),
+            "Updated handoff must re-deliver to session A, got: {r4}"
+        );
+
+        // Repo Y with identical session_id ("session-A") and identical handoff text MUST NOT be affected by repo X
+        let claude_a_repo_y = json!({
+            "session_id": "session-A",
+            "cwd": repo_y.path().to_string_lossy(),
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        let r_y = handle_hook_command(
+            "claude",
+            "SessionStart",
+            claude_a_repo_y.to_string().as_bytes(),
+            repo_y.path(),
+            cm_home.path(),
+        );
+        assert!(
+            r_y["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Handoff v1"),
+            "Repo X state must not suppress Repo Y handoff, got: {r_y}"
+        );
+
+        // Verify state is stored under `<git-dir>/cm/delivered.json`, not global `last_handoff_hash.txt`
+        assert!(repo_x.path().join(".git/cm/delivered.json").is_file());
+        assert!(!cm_home.path().join("state/last_handoff_hash.txt").exists());
+    }
+
+    #[test]
+    fn agy_feedback_is_isolated_per_repository() {
+        let cm_home = TempDir::new().unwrap();
+        let repo_x = TempDir::new().unwrap();
+        let repo_y = TempDir::new().unwrap();
+        init_git_repo(repo_x.path());
+        init_git_repo(repo_y.path());
+
+        let db_x = repo_x.path().join("db.py");
+        let bad_py = "import os\nos.replace('a.tmp', 'index.sqlite')\n";
+        fs::write(&db_x, bad_py).unwrap();
+
+        // Trigger AGY PostToolUse in repo X
+        let post_x = json!({
+            "conversationId": "conv-x",
+            "cwd": repo_x.path().to_string_lossy(),
+            "hookEventName": "PostToolUse",
+            "error": "",
+            "toolCall": {
+                "id": "call_1",
+                "name": "edit_file",
+                "args": { "Path": db_x.to_string_lossy(), "Replacement": bad_py }
+            }
+        });
+        let _ = handle_hook_command(
+            "antigravity",
+            "PostToolUse",
+            post_x.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+
+        assert!(
+            repo_x.path().join(".git/cm/agy_feedback.txt").is_file(),
+            "AGY feedback must be stored under repo X's `<git-dir>/cm/agy_feedback.txt`"
+        );
+
+        // PreInvocation in repo Y MUST NOT receive repo X's feedback!
+        let pre_inv_y = json!({
+            "conversationId": "conv-y",
+            "cwd": repo_y.path().to_string_lossy(),
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0
+        });
+        let resp_y = handle_hook_command(
+            "antigravity",
+            "PreInvocation",
+            pre_inv_y.to_string().as_bytes(),
+            repo_y.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            resp_y,
+            json!({ "terminationBehavior": "" }),
+            "Repo Y must not receive repo X's AGY feedback, got: {resp_y}"
+        );
+
+        // PreInvocation in repo X MUST still receive its own feedback
+        let pre_inv_x = json!({
+            "conversationId": "conv-x",
+            "cwd": repo_x.path().to_string_lossy(),
+            "hookEventName": "PreInvocation",
+            "invocationNum": 1
+        });
+        let resp_x = handle_hook_command(
+            "antigravity",
+            "PreInvocation",
+            pre_inv_x.to_string().as_bytes(),
+            repo_x.path(),
+            cm_home.path(),
+        );
+        assert!(
+            resp_x["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or("")
+                .contains("win-sqlite-no-os-replace"),
+            "Repo X must receive its own AGY feedback, got: {resp_x}"
+        );
+    }
+
+    #[test]
+    fn post_tool_use_detects_removed_or_renamed_exports_across_ts_py_go_rust() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        // --- 1. TypeScript ---
+        let ts_a = ws.path().join("a.ts");
+        let ts_b = ws.path().join("b.ts");
+        fs::write(&ts_a, "export function foo(x: number) { return x + 1; }\n").unwrap();
+        fs::write(
+            &ts_b,
+            "import { foo } from './a';\nexport const v = foo(1);\n",
+        )
+        .unwrap();
+
+        let run_edit = |file: &Path, new_src: &str| {
+            let pre = json!({
+                "session_id": "sess-rename",
+                "cwd": ws.path().to_string_lossy(),
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Edit",
+                "tool_use_id": "toolu_pre",
+                "tool_input": { "file_path": file.to_string_lossy() }
+            });
+            let _ = handle_hook_command(
+                "claude",
+                "PreToolUse",
+                pre.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path(),
+            );
+            fs::write(file, new_src).unwrap();
+            let post = json!({
+                "session_id": "sess-rename",
+                "cwd": ws.path().to_string_lossy(),
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Edit",
+                "tool_use_id": "toolu_post",
+                "tool_input": { "file_path": file.to_string_lossy() }
+            });
+            handle_hook_command(
+                "claude",
+                "PostToolUse",
+                post.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path(),
+            )
+        };
+
+        let ts_resp = run_edit(&ts_a, "export function bar(x: number) { return x + 1; }\n");
+        let ts_ctx = ts_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ts_ctx.contains("imported export `foo` was removed/renamed"),
+            "TS PostToolUse must detect renamed export `foo`, got: {ts_resp}"
+        );
+
+        // --- 2. Python ---
+        fs::create_dir_all(ws.path().join("pypkg")).unwrap();
+        let py_a = ws.path().join("pypkg/a.py");
+        let py_b = ws.path().join("pypkg/b.py");
+        fs::write(&py_a, "def foo(x):\n    return x + 1\n").unwrap();
+        fs::write(&py_b, "from .a import foo\nres = foo(1)\n").unwrap();
+
+        let py_resp = run_edit(&py_a, "def bar(x):\n    return x + 1\n");
+        let py_ctx = py_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            py_ctx.contains("imported export `foo` was removed/renamed"),
+            "Python PostToolUse must detect renamed export `foo`, got: {py_resp}"
+        );
+
+        // --- 3. Go ---
+        fs::create_dir_all(ws.path().join("goapp/pkg")).unwrap();
+        fs::write(
+            ws.path().join("goapp/go.mod"),
+            "module example.com/demo\n\ngo 1.22\n",
+        )
+        .unwrap();
+        let go_a = ws.path().join("goapp/pkg/a.go");
+        let go_b = ws.path().join("goapp/main.go");
+        fs::write(
+            &go_a,
+            "package pkg\n\nfunc Foo(x int) int { return x + 1 }\n",
+        )
+        .unwrap();
+        fs::write(
+            &go_b,
+            "package main\n\nimport \"example.com/demo/pkg\"\n\nfunc main() { _ = pkg.Foo(1) }\n",
+        )
+        .unwrap();
+
+        let go_resp = run_edit(
+            &go_a,
+            "package pkg\n\nfunc Bar(x int) int { return x + 1 }\n",
+        );
+        let go_ctx = go_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            go_ctx.contains("imported export `Foo` was removed/renamed"),
+            "Go PostToolUse must detect renamed export `Foo`, got: {go_resp}"
+        );
+
+        // --- 4. Rust ---
+        fs::create_dir_all(ws.path().join("rsapp/src")).unwrap();
+        fs::write(
+            ws.path().join("rsapp/Cargo.toml"),
+            "[package]\nname = \"rsapp\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        let rs_a = ws.path().join("rsapp/src/a.rs");
+        let rs_b = ws.path().join("rsapp/src/b.rs");
+        fs::write(&rs_a, "pub fn foo(x: i32) -> i32 { x + 1 }\n").unwrap();
+        fs::write(
+            &rs_b,
+            "use crate::a::foo;\npub fn run() -> i32 { foo(1) }\n",
+        )
+        .unwrap();
+
+        let rs_resp = run_edit(&rs_a, "pub fn bar(x: i32) -> i32 { x + 1 }\n");
+        let rs_ctx = rs_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            rs_ctx.contains("imported export `foo` was removed/renamed"),
+            "Rust PostToolUse must detect renamed export `foo`, got: {rs_resp}"
+        );
+
+        // --- 5. Brand-new file (no pre-edit snapshot) skips removal check cleanly ---
+        let new_file = ws.path().join("brand_new.ts");
+        let new_resp = run_edit(&new_file, "export function fresh() { return 42; }\n");
+        assert_eq!(new_resp, json!({}));
+
+        // Verify all consumed pre-edit snapshots were cleaned up
+        let pre_dir = ws.path().join(".git/cm/pre");
+        if pre_dir.is_dir() {
+            assert_eq!(
+                fs::read_dir(&pre_dir).unwrap().count(),
+                0,
+                "PostToolUse must delete consumed pre-edit snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn session_start_returns_exact_event_name_and_agy_omits_termination_behavior() {
+        use std::collections::BTreeSet;
+
+        use crate::handoff::write_handoff_note;
+
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        // 1. AGY SessionStart with NO content -> exact `{}` (no `terminationBehavior`)
+        let agy_empty = json!({
+            "conversationId": "agy-empty-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "SessionStart",
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let r_agy_empty = handle_hook_command(
+            "antigravity",
+            "SessionStart",
+            agy_empty.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            r_agy_empty,
+            json!({}),
+            "AGY SessionStart with no content must be exact `{{}}`, got: {r_agy_empty}"
+        );
+
+        // 2. Write handoff note so all SessionStart calls return context
+        write_handoff_note(ws.path(), "SessionStart context note").unwrap();
+
+        // Claude SessionStart -> hookEventName == "SessionStart"
+        let claude_start = json!({
+            "session_id": "claude-ss-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        let r_claude = handle_hook_command(
+            "claude",
+            "SessionStart",
+            claude_start.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            r_claude["hookSpecificOutput"]["hookEventName"], "SessionStart",
+            "Claude SessionStart must set hookEventName == SessionStart, got: {r_claude}"
+        );
+        assert!(r_claude["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .contains("SessionStart context note"));
+
+        // Codex SessionStart -> hookEventName == "SessionStart"
+        let codex_start = json!({
+            "session_id": "codex-ss-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "SessionStart",
+            "source": "startup"
+        });
+        let r_codex = handle_hook_command(
+            "codex",
+            "SessionStart",
+            codex_start.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            r_codex["hookSpecificOutput"]["hookEventName"], "SessionStart",
+            "Codex SessionStart must set hookEventName == SessionStart, got: {r_codex}"
+        );
+
+        // AGY SessionStart with content -> key set MUST be exactly {"injectSteps"}
+        let agy_start = json!({
+            "conversationId": "agy-ss-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "SessionStart",
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let r_agy_start = handle_hook_command(
+            "antigravity",
+            "SessionStart",
+            agy_start.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let agy_keys: BTreeSet<&str> = r_agy_start
+            .as_object()
+            .expect("AGY SessionStart must return JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            agy_keys,
+            BTreeSet::from(["injectSteps"]),
+            "AGY SessionStart output keys must be strictly {{injectSteps}}, got: {r_agy_start}"
+        );
+
+        // AGY PreInvocation MUST remain unaffected (still emits `terminationBehavior`)
+        let agy_pre_inv = json!({
+            "conversationId": "agy-preinv-1",
+            "cwd": ws.path().to_string_lossy(),
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "workspacePaths": [ws.path().to_string_lossy()]
+        });
+        let r_agy_pre_inv = handle_hook_command(
+            "antigravity",
+            "PreInvocation",
+            agy_pre_inv.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_agy_pre_inv["terminationBehavior"], "");
+        assert!(
+            r_agy_pre_inv["injectSteps"][0]["systemMessage"]["systemMessage"]
+                .as_str()
+                .unwrap_or("")
+                .contains("SessionStart context note")
+        );
+
+        // AGY PreInvocation with no new content -> {"terminationBehavior": ""}
+        let r_agy_pre_inv_empty = handle_hook_command(
+            "antigravity",
+            "PreInvocation",
+            agy_pre_inv.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_agy_pre_inv_empty, json!({ "terminationBehavior": "" }));
+    }
+
+    #[test]
+    fn codex_apply_patch_parses_multi_file_paths_and_reports_caller_break() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        let a_ts = ws.path().join("src/a.ts");
+        let b_ts = ws.path().join("src/b.ts");
+        let dead_ts = ws.path().join("src/dead.ts");
+        let old_ts = ws.path().join("src/old.ts");
+        fs::write(&a_ts, "export function foo(x: number) { return x + 1; }\n").unwrap();
+        fs::write(
+            &b_ts,
+            "import { foo } from './a';\nexport const out = foo(1);\n",
+        )
+        .unwrap();
+        fs::write(&dead_ts, "export const obsolete = true;\n").unwrap();
+        fs::write(&old_ts, "export const moved = 1;\n").unwrap();
+
+        // Desensitized real Codex `apply_patch` payload shape per HOOK_FACTS.md F3
+        // (`openai/codex` `codex-rs/core/src/tools/handlers/apply_patch.rs`)
+        let patch_text = concat!(
+            "*** Begin Patch\n",
+            "*** Update File: src/a.ts\n",
+            "@@\n",
+            "-export function foo(x: number) { return x + 1; }\n",
+            "+export function bar(x: number) { return x + 1; }\n",
+            "*** Add File: src/new_db.py\n",
+            "+import os\n",
+            "+os.replace('a.tmp', 'index.sqlite')\n",
+            "*** Update File: src/old.ts\n",
+            "*** Move to: src/moved.ts\n",
+            "@@\n",
+            "-export const moved = 1;\n",
+            "+export const moved = 2;\n",
+            "*** Delete File: src/dead.ts\n",
+            "*** End Patch"
+        );
+
+        let pre_payload = json!({
+            "session_id": "thr_codex_patch_01",
+            "turn_id": "turn_01",
+            "transcript_path": "/tmp/codex/rollout.jsonl",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "model": "gpt-5.4",
+            "permission_mode": "default",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_patch_01",
+            "tool_input": { "command": patch_text }
+        });
+
+        let r_pre = handle_hook_command(
+            "codex",
+            "PreToolUse",
+            pre_payload.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_pre, json!({}));
+
+        // Simulate Codex applying the multi-file patch to disk
+        fs::write(&a_ts, "export function bar(x: number) { return x + 1; }\n").unwrap();
+        fs::write(
+            ws.path().join("src/new_db.py"),
+            "import os\nos.replace('a.tmp', 'index.sqlite')\n",
+        )
+        .unwrap();
+        fs::remove_file(&old_ts).unwrap();
+        fs::write(ws.path().join("src/moved.ts"), "export const moved = 2;\n").unwrap();
+        fs::remove_file(&dead_ts).unwrap();
+
+        let post_payload = json!({
+            "session_id": "thr_codex_patch_01",
+            "turn_id": "turn_01",
+            "transcript_path": "/tmp/codex/rollout.jsonl",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "model": "gpt-5.4",
+            "permission_mode": "default",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_patch_01",
+            "tool_input": { "command": patch_text },
+            "tool_response": "Exit code: 0\nWall time: 0.01 seconds\nOutput:\nSuccess. Updated the following files:\nM src/a.ts\nA src/new_db.py\nM src/moved.ts\nD src/dead.ts\n"
+        });
+
+        let r_post = handle_hook_command(
+            "codex",
+            "PostToolUse",
+            post_payload.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let ctx = r_post["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ctx.contains("imported export `foo` was removed/renamed"),
+            "Codex apply_patch PostToolUse must detect caller break in src/b.ts, got: {r_post}"
+        );
+        assert!(
+            ctx.contains("win-sqlite-no-os-replace"),
+            "Codex apply_patch PostToolUse must also check added file src/new_db.py, got: {r_post}"
+        );
+
+        // Verify all existing modified/added/moved files were recorded into ledger
+        let ledger = fs::read_to_string(cm_home.path().join("state/recent_ai_edits.json")).unwrap();
+        assert!(ledger.contains("src/a.ts"), "ledger missing src/a.ts");
+        assert!(
+            ledger.contains("src/new_db.py"),
+            "ledger missing src/new_db.py"
+        );
+        assert!(
+            ledger.contains("src/moved.ts"),
+            "ledger missing src/moved.ts"
+        );
     }
 }

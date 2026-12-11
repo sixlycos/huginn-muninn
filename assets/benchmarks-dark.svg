@@ -14,7 +14,7 @@
 
   <!-- Header -->
   <text x="28" y="34" fill="#F8FAFC" font-family="ui-sans-serif,-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="15" font-weight="700" letter-spacing="0.2">
-    Engineering Benchmarks — Typical AI Dev Stack vs. cm v3.1 (Pure Rust)
+    Engineering Benchmarks — Typical AI Dev Stack vs. cm v3.1.1 (Pure Rust)
   </text>
   <text x="852" y="34" text-anchor="end" fill="#94A3B8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
     7 crates · #![forbid(unsafe_code)]
@@ -29,13 +29,13 @@
   <text x="368" y="94" fill="#94A3B8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
     Folder Copy / Manual Rollback: 250 – 2,000 ms
   </text>
-  <rect x="28" y="102" width="14" height="14" rx="4" fill="url(#accentDark)"/>
-  <text x="52" y="113" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
-    cm Shadow Git Index + Redo Stack: &lt;5 ms (byte-for-byte lossless)
+  <rect x="28" y="102" width="110" height="14" rx="4" fill="url(#accentDark)"/>
+  <text x="148" y="113" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    cm Shadow Git Index + Redo: ~261–340 ms (50 files, Win11)
   </text>
   <rect x="700" y="88" width="152" height="24" rx="12" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
   <text x="776" y="104" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
-    50x+ faster · 0 log
+    0 git log · lossless
   </text>
 
   <!-- Row 2: Cross-File Caller Verification -->
@@ -46,13 +46,13 @@
   <text x="368" y="162" fill="#94A3B8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5">
     Regex / Same-Name Search: High false positives
   </text>
-  <rect x="28" y="170" width="16" height="14" rx="4" fill="url(#accentDark)"/>
-  <text x="54" y="181" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
-    cm Import-Proven Tree-sitter AST (10 langs): &lt;10 ms · 0% FP
+  <rect x="28" y="170" width="76" height="14" rx="4" fill="url(#accentDark)"/>
+  <text x="114" y="181" fill="#34D399" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" font-weight="700">
+    cm Import-Proven Tree-sitter AST: ~149 ms CLI hook (Win11)
   </text>
   <rect x="700" y="156" width="152" height="24" rx="12" fill="#064E3B" stroke="#10B981" stroke-width="1"/>
   <text x="776" y="172" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11.5" font-weight="700">
-    0% same-name FP
+    import-proven AST
   </text>
 
   <!-- Row 3: Broken Dev Server Fast-Fail -->

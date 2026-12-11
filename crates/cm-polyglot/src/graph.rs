@@ -85,7 +85,17 @@ impl PolyglotGraph {
             let ns = entry.file_name().to_string_lossy().to_string();
             if matches!(
                 ns.as_str(),
-                ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".venv" | "venv" | "__pycache__" | ".cm" | ".raven"
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | "dist"
+                    | "build"
+                    | ".next"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".cm"
+                    | ".raven"
             ) {
                 continue;
             }
@@ -167,21 +177,30 @@ impl PolyglotGraph {
     }
 
     /// Update one edited file and return **strictly import-proven** downstream caller signature breaks (0% false positives!).
+    /// Pass `old_source` when the file on disk has already been overwritten (e.g., PostToolUse hook)
+    /// so deleted/renamed exports can be compared against the pre-edit source.
     pub fn update_file_and_check_callers(
         &mut self,
         ws_root: &Path,
         rel_path: &str,
         new_source: &str,
+        old_source: Option<&str>,
     ) -> Vec<CallerBreak> {
         self.ensure_indexed(ws_root);
         let norm_rel = rel_path.replace('\\', "/");
-        let old_exports = self
-            .files
-            .get(&norm_rel)
-            .map(|f| f.exports.clone())
-            .unwrap_or_default();
-
         let full_p = ws_root.join(&norm_rel);
+        let old_exports = match old_source {
+            Some(prev) => {
+                self.index_single_file(ws_root, &norm_rel, &full_p, prev)
+                    .exports
+            }
+            None => self
+                .files
+                .get(&norm_rel)
+                .map(|f| f.exports.clone())
+                .unwrap_or_default(),
+        };
+
         let new_idx = self.index_single_file(ws_root, &norm_rel, &full_p, new_source);
         let new_exports = new_idx.exports.clone();
         self.files.insert(norm_rel.clone(), new_idx);
@@ -207,11 +226,14 @@ impl PolyglotGraph {
                 continue;
             }
 
-            // 1. Check explicitly imported symbol that was deleted/renamed in `norm_rel`
+            // 1a. Check explicitly named imported symbols that were deleted/renamed in `norm_rel`
+            let mut reported_removed: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
             for (local_ident, binding) in &relevant_bindings {
                 if binding.exported_name != "*"
                     && old_exports.contains_key(&binding.exported_name)
                     && !new_exports.contains_key(&binding.exported_name)
+                    && reported_removed.insert(binding.exported_name.clone())
                 {
                     let line = caller_idx
                         .calls
@@ -228,6 +250,35 @@ impl PolyglotGraph {
                         reason: format!(
                             "imported export `{}` was removed/renamed in `{}`",
                             binding.exported_name, norm_rel
+                        ),
+                    });
+                }
+            }
+
+            // 1b. Check namespace-qualified calls (Go `pkg.Foo()` / TS `import * as ns; ns.foo()`)
+            // whose target symbol existed in `old_exports` and disappeared from `new_exports`.
+            for call in &caller_idx.calls {
+                let Some(qual) = &call.qualifier else {
+                    continue;
+                };
+                let is_ns_binding = caller_idx.imports.get(qual).is_some_and(|b| {
+                    (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+                        && b.exported_name == "*"
+                });
+                if is_ns_binding
+                    && old_exports.contains_key(&call.callee)
+                    && !new_exports.contains_key(&call.callee)
+                    && reported_removed.insert(call.callee.clone())
+                {
+                    breaks.push(CallerBreak {
+                        exported_symbol: call.callee.clone(),
+                        target_file: norm_rel.clone(),
+                        caller_file: caller_file.clone(),
+                        caller_line: call.line,
+                        caller_col: call.col,
+                        reason: format!(
+                            "imported export `{}` was removed/renamed in `{}`",
+                            call.callee, norm_rel
                         ),
                     });
                 }
@@ -298,9 +349,7 @@ impl PolyglotGraph {
         let mut out: Vec<String> = self
             .files
             .iter()
-            .filter(|(f, idx)| {
-                *f != &norm && idx.imports.values().any(|b| b.target_path == norm)
-            })
+            .filter(|(f, idx)| *f != &norm && idx.imports.values().any(|b| b.target_path == norm))
             .map(|(f, _)| f.clone())
             .collect();
         out.sort();
@@ -364,8 +413,8 @@ fn extract_ast_exports_and_calls(
         && (0..node.child_count())
             .filter_map(|i| node.child(i))
             .any(|c| c.kind() == "visibility_modifier");
-    let is_py_top = lang == BuiltinLang::Python
-        && node.parent().map(|p| p.kind() == "module").unwrap_or(false);
+    let is_py_top =
+        lang == BuiltinLang::Python && node.parent().map(|p| p.kind() == "module").unwrap_or(false);
     let is_go_top = lang == BuiltinLang::Go && kind == "function_declaration";
     let is_c_java_fn = matches!(
         lang,
@@ -378,10 +427,7 @@ fn extract_ast_exports_and_calls(
     if exported
         && matches!(
             kind,
-            "function_declaration"
-                | "function_definition"
-                | "function_item"
-                | "method_declaration"
+            "function_declaration" | "function_definition" | "function_item" | "method_declaration"
         )
     {
         if let Some(name_node) = node
@@ -490,7 +536,10 @@ fn extract_resolved_imports(
     let mut bindings = HashMap::new();
 
     match lang {
-        BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::JavaScript | BuiltinLang::WebSfc => {
+        BuiltinLang::TypeScript
+        | BuiltinLang::Tsx
+        | BuiltinLang::JavaScript
+        | BuiltinLang::WebSfc => {
             // Named imports: `import { a, b as c } from 'spec'`
             let named_re =
                 Regex::new(r#"(?m)import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]"#)
@@ -576,7 +625,8 @@ fn extract_resolved_imports(
         BuiltinLang::Rust => {
             // `use crate::foo::bar::baz;` or `use crate::foo::{a, b as c};`
             let rs_single_re =
-                Regex::new(r"(?m)^\s*use\s+((?:crate|super|self)(?:::[A-Za-z0-9_]+)+)\s*;").unwrap();
+                Regex::new(r"(?m)^\s*use\s+((?:crate|super|self)(?:::[A-Za-z0-9_]+)+)\s*;")
+                    .unwrap();
             for cap in rs_single_re.captures_iter(code) {
                 let full = &cap[1];
                 if let Some((mod_path, sym)) = full.rsplit_once("::") {
@@ -600,7 +650,8 @@ fn extract_resolved_imports(
             }
         }
         BuiltinLang::Go => {
-            let go_imp_re = Regex::new(r#"(?m)^\s*(?:([A-Za-z0-9_]+)\s+)?"([^"]+)""#).unwrap();
+            let go_imp_re =
+                Regex::new(r#"(?m)^\s*(?:import\s+)?(?:([A-Za-z0-9_]+)\s+)?"([^"]+)""#).unwrap();
             for cap in go_imp_re.captures_iter(code) {
                 let spec = &cap[2];
                 let alias = cap
@@ -622,6 +673,7 @@ fn extract_resolved_imports(
         }
         BuiltinLang::C | BuiltinLang::Cpp => {
             let inc_re = Regex::new(r#"(?m)^\s*#\s*include\s+"([^"]+)""#).unwrap();
+            let fn_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
             for cap in inc_re.captures_iter(code) {
                 let spec = &cap[1];
                 if let Some(target_path) =
@@ -629,7 +681,6 @@ fn extract_resolved_imports(
                 {
                     // Header exports become directly callable in C/C++ translation unit
                     if let Ok(hdr_src) = fs::read_to_string(ws_root.join(&target_path)) {
-                        let fn_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
                         for fcap in fn_re.captures_iter(&hdr_src) {
                             let fn_name = &fcap[1];
                             bindings.insert(

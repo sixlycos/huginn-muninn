@@ -2,11 +2,11 @@
 
 <img src="./assets/logo.png" alt="Huginn & Muninn Logo" width="96" height="96" />
 
-# Huginn & Muninn（`cm` v3.1 纯 Rust 单文件版）
+# Huginn & Muninn（`cm` v3.1.1 纯 Rust 单文件版）
 
-**一颗纯 Rust 单文件工具：不管你用哪款 AI 写代码工具，改完即查跨文件调用防崩、`<5 ms` 无损撤回重做、明文规则防踩坑、零依赖原生浏览器双视口验收。**
+**一颗纯 Rust 单文件工具：不管你用哪款 AI 写代码工具，改完即查跨文件调用防崩、基于影子 Git 的无损撤回重做、明文规则防踩坑、零依赖原生浏览器双视口验收。**
 
-**100% 纯 Rust 单文件 `cm`** · **`0` Python · `0` Playwright · `0` 常驻 MCP · `0` 后台进程** · **`#![forbid(unsafe_code)]`** · **`0%` 同名函数误报**
+**100% 纯 Rust 单文件 `cm`** · **`0` Python · `0` Playwright · `0` 常驻 MCP · `0` 后台进程** · **`#![forbid(unsafe_code)]`** · **导入绑定跨文件调用检查**
 
 [![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Pure Rust](https://img.shields.io/badge/Core-100%25%20Pure%20Rust-0F172A?style=flat-square&logo=rust)](./Cargo.toml)
@@ -44,9 +44,10 @@
 - 静态内置 **10 大主流语言** Tree-sitter 语法树（`TS`、`TSX`、`JS`、`Vue/Svelte/Astro <script>` 精确还原原文件行号、`Python`、`Rust`、`Go`、`Java`、`C`、`C++`、`C#`），并自动识别 **30+ 种扩展语言**。
 - **0% 同名函数误报**：只有当下游文件通过明确的 `import` / `use` / `#include`（支持 `tsconfig` `@/*` 路径别名与 Python 相对导入）指向被改文件时，才会报参数签名断裂；两个毫不相干的文件都有 `validate()` 绝不误报。
 
-### 2. `<5 ms` 零拷贝撤回与手写代码无损恢复（`cm undo` / `cm redo`）
+### 2. 影子 Git 无损撤回与重做（`cm undo` / `cm redo`）
 - 基于独立影子索引（`.git/cm/temp.index`）与 `refs/cm/checkpoints/<seq>` 做工作区快照，不复制目录、**不污染 `git log`**。
-- 执行 `cm undo` 前会自动把当前未提交的手写代码压入 `redo` 栈；随时跑 `cm redo` 即可 **100% 字节级（含 LF/CRLF 换行符）无损找回**。
+- 执行 `cm undo` 前会自动把当前未提交改动压入 `redo` 栈；随时跑 `cm redo` 即可 **100% 字节级（含 LF/CRLF 换行符）无损找回**。
+- **Windows 11 实测耗时（`cm` v3.1.1 release，含进程启动）**：50 文件仓库下，`PreToolUse` 自动快照中位数 **261 ms**（252–283 ms）、`PostToolUse` 检查中位数 **149 ms**（138–163 ms）、`cm undo` 中位数 **340 ms**（318–456 ms）、`cm redo` 中位数 **197 ms**（178–208 ms）；500 文件仓库下，`PreToolUse` 自动快照中位数 **487 ms**，`cm undo` 中位数 **633 ms**。由于目前每次 AI 写入前的自动快照仍调用 Git 对整棵工作区建影子索引，Windows 下约在百毫秒级（计划在 v4 阶段 2 改为纯 Rust 单文件 blob 账本以大幅提速）。
 
 ### 3. 明文双层 TOML 规则 + 候选确认制
 - 个人规则放 `~/.cm/rules.toml`（逛第三方开源仓库零痕迹），团队规则放 `.cm/rules.toml`，直接用 `$VAR` / `$$$` 代码模板编写；AST 自动屏蔽代码注释，**注释里提到违禁词 0 误报**。
@@ -54,7 +55,7 @@
 
 ```toml
 # .cm/rules.toml — 看得懂的明文模板，自动忽略注释
-[[rule]]
+[[rules]]
 id = "no-raw-sql-format"
 languages = ["python"]
 pattern = "cursor.execute(f$$$)"
@@ -71,7 +72,7 @@ message = "请使用参数化 SQL 查询，禁止直接用 f-string 拼接 SQL�
 
 - **绝不拦截或触碰你的 `git push`、`ssh` 与任何远端部署命令**：推代码、发版本完全由你做主，`cm` 绝不拦路。
 - **`cm init` 无参数时 100% 只读（`0` 文件修改）**：所有钩子或编辑器配置写入都必须显式传参（如 `--claude`、`--zed-lsp`），写入前自动生成 `.cm.bak` 备份；随时运行 `cm uninstall` 一键还原。
-- **运行期 100% 离线、0 常驻后台进程**：`cm hook` `<5 ms` 同步跑完即退，`cm lsp` 随编辑器关闭立即退出。
+- **运行期 100% 离线、0 常驻后台进程**：`cm hook` 按需同步跑完即退，`cm lsp` 随编辑器关闭立即退出。
 
 ---
 
@@ -84,9 +85,9 @@ message = "请使用参数化 SQL 查询，禁止直接用 f-string 拼接 SQL�
 | **Cursor / Windsurf / VS Code** | `cm lsp` 标准 STDIO Language Server | 45 行透明扩展 [`adapters/vscode-cm-lsp`](./adapters/vscode-cm-lsp) + `cm init --vscode-lsp` |
 | **Zed** | `cm lsp` 原生 STDIO LSP | `cm init --zed-lsp` |
 | **Neovim (`0.10+`)** | `cm lsp`（8 行 `vim.lsp.start`） | 见 [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) |
-| **Claude Code** | `<5 ms` 同步编辑钩子 | `cm init --claude`（卸载：`cm uninstall --claude`） |
-| **OpenAI Codex** | `<5 ms` 同步编辑钩子 | `cm init --codex`（卸载：`cm uninstall --codex`） |
-| **Google Antigravity** | `<5 ms` 同步编辑钩子 | `cm init --antigravity`（卸载：`cm uninstall --antigravity`） |
+| **Claude Code** | 同步编辑钩子 | `cm init --claude`（卸载：`cm uninstall --claude`） |
+| **OpenAI Codex** | 同步编辑钩子 | `cm init --codex`（卸载：`cm uninstall --codex`） |
+| **Google Antigravity** | 同步编辑钩子 | `cm init --antigravity`（卸载：`cm uninstall --antigravity`） |
 | **Aider / OpenCode / 纯终端** | 命令行 + Git 时间轴 + 跨工具交接便签 | `cm brief`、`cm check --fast`、`cm undo` / `cm redo`、`cm handoff` |
 
 完整复制即用配置与一键卸载步骤见：**[`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md)**。
@@ -115,7 +116,7 @@ cm init
 ```bash
 cm brief                     # 秒看子项目分区、导出函数、真实导入调用方与交接便签
 cm check --fast              # 跑 TOML 规则 + 0% 误报跨文件调用签名检查
-cm undo                      # <5 ms 撤回（自动把未提交手写代码压入 redo 栈）
+cm undo                      # 影子 Git 撤回（自动把未提交改动压入 redo 栈）
 cm redo                      # 100% 字节级无损找回手写进度
 cm ui /pricing --after       # 原生 Chrome/Edge CDP 拍手机+桌面双视口并生成对比页
 ```
@@ -132,7 +133,7 @@ cm ui /pricing --after       # 原生 Chrome/Edge CDP 拍手机+桌面双视口�
 | `cm lsp` | 启动随编辑器关闭即退的标准 STDIO Language Server |
 | `cm brief [路径...]` | 秒看 Monorepo 子包、导出函数、**真实导入绑定**的下游调用方与分支交接便签 |
 | `cm check [文件...] [--fast]` | 跑双层 TOML 规则 + 0% 误报跨文件调用检查 + 受影响子项目检查 |
-| `cm undo [步数\|cp-id]` / `cm redo` | `<5 ms` 零拷贝撤回与手写代码字节级无损恢复（不污染 `git log`） |
+| `cm undo [步数\|cp-id]` / `cm redo` | 影子 Git 撤回与未提交改动字节级无损恢复（不污染 `git log`） |
 | `cm checkpoint [label]` / `cm timeline` | 手动打影子快照并查看撤回/重做时间轴 |
 | `cm sandbox <start\|list\|diff\|apply\|abort>` | 秒开共享 `node_modules` / `.venv` / `target` 的独立隔离试验区 |
 | `cm server [/route] [--seo] [--ui]` | 复用或拉起本地开发服（`404`/`500` `<1 s` 快速止损并清理子进程树） |
@@ -153,7 +154,7 @@ cm ui /pricing --after       # 原生 Chrome/Edge CDP 拍手机+桌面双视口�
 - `cm-protocol` — 公共协议类型、跨 ADE Hook 报文与跨平台规范化路径
 - `cm-polyglot` — Monorepo 自动识别、10 大内置 Tree-sitter 语法树、30+ 扩展语言与导入绑定调用图
 - `cm-rules` — 双层 TOML 规则（`~/.cm/rules.toml` + `.cm/rules.toml`）、AST 注释屏蔽与候选池 `~/.cm/candidates.toml`
-- `cm-timeline` — 独立影子索引 `<5 ms` 撤回/重做时间轴与 `cm sandbox` 隔离试验区
+- `cm-timeline` — 独立影子索引撤回/重做时间轴与 `cm sandbox` 隔离试验区
 - `cm-lsp` — 随编辑器生灭的标准 STDIO Language Server
 - `cm-web` — 本地开发服秒退管理与原生 Chrome/Edge CDP 双视口对比引擎
 - `cm-cli` — 单文件 CLI 入口、跨工具交接便签与纯 Rust `cm audit-privacy`

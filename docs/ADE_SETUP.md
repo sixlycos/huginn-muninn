@@ -1,4 +1,4 @@
-# Universal ADE Setup Guide (`cm` v3.1)
+# Universal ADE Setup Guide (`cm` v3.1.1)
 
 `cm` is a single native Rust executable (`0` Python, `0` Node daemon, `0` resident MCP). Every integration below is **100% opt-in**, offline at runtime, and reversible in one command.
 
@@ -74,11 +74,11 @@ vim.api.nvim_create_autocmd("FileType", {
 
 ---
 
-## 3. CLI AI Agent Hooks (`<5 ms` Pre/Post Edit Checks + Instant Undo Checkpoints)
+## 3. CLI AI Agent Hooks (Pre/Post Edit Checks + Automatic Undo Checkpoints)
 
 When enabled, `cm hook`:
-- Snapshots a `<5 ms` zero-copy Git checkpoint before AI edits so `cm undo` / `cm redo` works instantly (`git log` is never touched).
-- Runs `<10 ms` AST rule & import-proven caller checks right after AI edits a file (`0` tokens emitted when clean).
+- Snapshots a Git shadow-index checkpoint before AI edits so `cm undo` / `cm redo` works cleanly without touching `git log` (measured median ~261 ms for 50 files / ~487 ms for 500 files on Windows 11; moving to per-file blobs in v4).
+- Runs AST rule & import-proven caller checks right after AI edits a file (measured median ~149 ms on Windows 11 incl. process startup; `0` tokens emitted when clean).
 - Blocks destructive local accidents (`rm -rf /`, `git reset --hard`, writing raw live API keys into tracked files) while **never** intercepting `git push`, `ssh`, or remote deploy workflows.
 
 ### Claude Code

@@ -125,3 +125,28 @@ test('renders Muninn panel, opens decision console, and supports 2-step dismiss'
   assert.equal(decided, true)
   await view.unmount()
 })
+
+test('renders cleanly when optional fabricated metrics are omitted from raven_kernel', async () => {
+  const minimalSnap: MuninnSnapshot = {
+    ...SAMPLE_SNAP,
+    raven_kernel: {
+      version: '3.1.1',
+      active_spinal_rules: 4,
+      captured_human_overrides: 0,
+      active_sandboxes: 0,
+      recent_capsules: []
+    }
+  }
+  const host = mockHost({
+    requests: {
+      'muninn.getSnapshot': minimalSnap
+    }
+  })
+
+  const view = await mount(panel, { host })
+  assert.equal(view.errors.length, 0)
+  assert.ok(view.find({ text: /自动检查规则 4/ }))
+  assert.equal(view.find({ text: /已转代码检查/ }), null)
+  assert.equal(view.find({ text: /每轮省/ }), null)
+  await view.unmount()
+})

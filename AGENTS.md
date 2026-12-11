@@ -1,6 +1,6 @@
 # AGENTS.md — Non-Interactive Guide for AI Coding Agents
 
-When a developer asks **Cursor**, **Windsurf**, **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Zed**, **Aider**, or **OpenCode** to set up, use, or remove **Huginn & Muninn (`cm` v3.1)**, follow these exact commands.
+When a developer asks **Cursor**, **Windsurf**, **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Zed**, **Aider**, or **OpenCode** to set up, use, or remove **Huginn & Muninn (`cm` v3.1.1)**, follow these exact commands.
 
 ## 1. Build or Verify the Single `cm` Binary (`0` Python · `0` MCP · `0` Daemon)
 
@@ -34,7 +34,7 @@ cm doctor
 ```bash
 cm brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & branch handoff
 cm check [files...] [--fast]     # TOML code rules + 0%-false-positive caller checks + sub-project checks
-cm undo [steps|cp-id]            # <5 ms revert (saves live uncommitted edits onto `cm redo` stack)
+cm undo [steps|cp-id]            # Shadow-Git revert (saves live uncommitted edits onto `cm redo` stack; ~260-630 ms on Windows for 50-500 files)
 cm redo                          # Restore working tree state saved before `cm undo`
 cm sandbox start [name]          # Isolated worktree copy (shared node_modules/.venv/target)
 cm server [/route] [--ui]        # Reuse/spawn dev server (404/500 fast-fail) + native CDP screenshots

@@ -34,28 +34,52 @@ impl InitOptions {
 pub fn detect_installed_ades(cwd: &Path, user_home: &Path) -> Vec<(&'static str, String)> {
     let mut found = Vec::new();
     if cwd.join(".cursor").exists() || user_home.join(".cursor").exists() {
-        found.push(("Cursor", "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string()));
+        found.push((
+            "Cursor",
+            "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string(),
+        ));
     }
     if cwd.join(".windsurf").exists() || user_home.join(".codeium").exists() {
-        found.push(("Windsurf", "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string()));
+        found.push((
+            "Windsurf",
+            "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string(),
+        ));
     }
     if cwd.join(".vscode").exists() || user_home.join(".vscode").exists() {
-        found.push(("VS Code", "Editor LSP via `cm init --vscode-lsp`".to_string()));
+        found.push((
+            "VS Code",
+            "Editor LSP via `cm init --vscode-lsp`".to_string(),
+        ));
     }
-    if cwd.join(".zed").exists() || user_home.join(".config/zed").exists() || user_home.join("AppData/Roaming/Zed").exists() {
-        found.push(("Zed", "Native STDIO LSP via `cm init --zed-lsp`".to_string()));
+    if cwd.join(".zed").exists()
+        || user_home.join(".config/zed").exists()
+        || user_home.join("AppData/Roaming/Zed").exists()
+    {
+        found.push((
+            "Zed",
+            "Native STDIO LSP via `cm init --zed-lsp`".to_string(),
+        ));
     }
     if user_home.join(".claude").exists() {
-        found.push(("Claude Code", "Opt-in Hook via `cm init --claude`".to_string()));
+        found.push((
+            "Claude Code",
+            "Opt-in Hook via `cm init --claude`".to_string(),
+        ));
     }
     if user_home.join(".codex").exists() {
         found.push(("Codex", "Opt-in Hook via `cm init --codex`".to_string()));
     }
     if user_home.join(".gemini/config").exists() {
-        found.push(("Antigravity", "Opt-in Hook via `cm init --antigravity`".to_string()));
+        found.push((
+            "Antigravity",
+            "Opt-in Hook via `cm init --antigravity`".to_string(),
+        ));
     }
     if cwd.join(".aider.conf.yml").exists() || user_home.join(".aider.conf.yml").exists() {
-        found.push(("Aider", "CLI / Git timeline (`cm check`, `cm undo`)".to_string()));
+        found.push((
+            "Aider",
+            "CLI / Git timeline (`cm check`, `cm undo`)".to_string(),
+        ));
     }
     found
 }
@@ -86,7 +110,10 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
     let ades = detect_installed_ades(cwd, user_home);
     let mut out = Vec::new();
 
-    out.push(format!("cm v{} — Workspace Auto-Sensing", env!("CARGO_PKG_VERSION")));
+    out.push(format!(
+        "cm v{} — Workspace Auto-Sensing",
+        env!("CARGO_PKG_VERSION")
+    ));
     out.push(format!("  Root: {}", scan.workspace_root));
     if scan.zones.is_empty() {
         out.push("  Sub-projects: (none detected yet)".to_string());
@@ -126,14 +153,24 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
         }
         out.push(String::new());
         out.push("Choose explicitly what you want to enable:".to_string());
-        out.push("  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo".to_string());
+        out.push(
+            "  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo"
+                .to_string(),
+        );
         out.push("  cm init --git-hook        Install local `.git/hooks/pre-commit` privacy/secret check".to_string());
-        out.push("  cm init --zed-lsp         Configure `.zed/settings.json` to run `cm lsp`".to_string());
-        out.push("  cm init --vscode-lsp      Write `.vscode/settings.json` for `cm lsp`".to_string());
-        out.push("  cm init --claude          Register `<5ms` hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
-        out.push("  cm init --codex           Register `<5ms` hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
-        out.push("  cm init --antigravity     Register `<5ms` hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
-        out.push("  See `docs/ADE_SETUP.md` for Cursor, Windsurf, Neovim, Aider & OpenCode.".to_string());
+        out.push(
+            "  cm init --zed-lsp         Configure `.zed/settings.json` to run `cm lsp`"
+                .to_string(),
+        );
+        out.push(
+            "  cm init --vscode-lsp      Write `.vscode/settings.json` for `cm lsp`".to_string(),
+        );
+        out.push("  cm init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
+        out.push("  cm init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
+        out.push("  cm init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
+        out.push(
+            "  See `docs/ADE_SETUP.md` for Cursor, Windsurf, Neovim, Aider & OpenCode.".to_string(),
+        );
         return Ok(out.join("\n"));
     }
 
@@ -144,7 +181,10 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
     if opts.project_rules {
         let rules_path = cwd.join(".cm").join("rules.toml");
         if rules_path.exists() {
-            out.push(format!("  • Skipped {} (already exists)", rules_path.display()));
+            out.push(format!(
+                "  • Skipped {} (already exists)",
+                rules_path.display()
+            ));
         } else {
             fs::create_dir_all(cwd.join(".cm"))?;
             let starter = r#"# Project-level `cm` rules (shared with teammates via Git)
@@ -204,7 +244,10 @@ disabled_rules = []
             }
         });
         fs::write(&zed_cfg, serde_json::to_string_pretty(&root)?)?;
-        out.push(format!("  • Configured Zed STDIO LSP in {}", zed_cfg.display()));
+        out.push(format!(
+            "  • Configured Zed STDIO LSP in {}",
+            zed_cfg.display()
+        ));
     }
 
     if opts.vscode_lsp {
@@ -226,7 +269,10 @@ disabled_rules = []
 
     if opts.claude {
         let p = install_harness_hook(user_home, "claude", &cm_bin)?;
-        out.push(format!("  • Registered Claude Code hooks in {}", p.display()));
+        out.push(format!(
+            "  • Registered Claude Code hooks in {}",
+            p.display()
+        ));
     }
     if opts.codex {
         let p = install_harness_hook(user_home, "codex", &cm_bin)?;
@@ -234,7 +280,10 @@ disabled_rules = []
     }
     if opts.antigravity {
         let p = install_harness_hook(user_home, "antigravity", &cm_bin)?;
-        out.push(format!("  • Registered Antigravity hooks in {}", p.display()));
+        out.push(format!(
+            "  • Registered Antigravity hooks in {}",
+            p.display()
+        ));
     }
 
     Ok(out.join("\n"))
@@ -260,15 +309,19 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
     let cmd_for = |ev: &str| format!("\"{cm_bin}\" hook {harness} --event {ev}");
 
     if harness == "antigravity" {
-        root["hooks"]["PreInvocation"] = json!([{ "hooks": [{ "type": "command", "command": cmd_for("PreInvocation") }] }]);
+        root["hooks"]["PreInvocation"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("PreInvocation") }] }]);
         root["hooks"]["PreToolUse"] = json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
         root["hooks"]["PostToolUse"] = json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
-        root["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+        root["hooks"]["Stop"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
     } else {
-        root["hooks"]["UserPromptSubmit"] = json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
+        root["hooks"]["UserPromptSubmit"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
         root["hooks"]["PreToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
         root["hooks"]["PostToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
-        root["hooks"]["Stop"] = json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+        root["hooks"]["Stop"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
     }
 
     fs::write(&cfg_path, serde_json::to_string_pretty(&root)?)
@@ -277,15 +330,23 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
 }
 
 pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
-    let home = user_home.map(Path::to_path_buf).unwrap_or_else(resolve_user_home);
+    let home = user_home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_user_home);
     let all = args.is_empty() || args.iter().any(|a| a == "--all");
     let mut actions = Vec::new();
 
     for (flag, file) in [
         ("--claude", home.join(".claude").join("settings.json")),
         ("--codex", home.join(".codex").join("hooks.json")),
-        ("--antigravity", home.join(".gemini").join("config").join("hooks.json")),
-        ("--git-hook", cwd.join(".git").join("hooks").join("pre-commit")),
+        (
+            "--antigravity",
+            home.join(".gemini").join("config").join("hooks.json"),
+        ),
+        (
+            "--git-hook",
+            cwd.join(".git").join("hooks").join("pre-commit"),
+        ),
     ] {
         if !all && !args.iter().any(|a| a == flag) {
             continue;
