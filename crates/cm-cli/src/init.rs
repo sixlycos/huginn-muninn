@@ -315,7 +315,19 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
         root["hooks"]["PostToolUse"] = json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
         root["hooks"]["Stop"] =
             json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+    } else if harness == "claude" {
+        root["hooks"]["SessionStart"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }]);
+        root["hooks"]["UserPromptSubmit"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
+        root["hooks"]["PreToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
+        root["hooks"]["PostToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
+        root["hooks"]["PostToolUseFailure"] = json!([{ "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": cmd_for("PostToolUseFailure") }] }]);
+        root["hooks"]["Stop"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
     } else {
+        root["hooks"]["SessionStart"] =
+            json!([{ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }]);
         root["hooks"]["UserPromptSubmit"] =
             json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
         root["hooks"]["PreToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);

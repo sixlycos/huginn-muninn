@@ -10,6 +10,7 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::drift::Hunk;
 use crate::git_store::{
     keep_blobs_alive, read_blob, read_head_and_branch, write_loose_blob, GitRepoPaths,
 };
@@ -130,6 +131,8 @@ pub struct PendingPreEdit {
     pub pre_blob_oid: Option<String>,
     pub existed: bool,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub external_hunks: Vec<Hunk>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -241,6 +244,18 @@ pub fn record_before_edit(
     source: &str,
     label: &str,
 ) -> Result<Option<UndoBatch>> {
+    record_before_edit_with_external(repo, target_paths, source, label, &BTreeMap::new())
+}
+
+/// Same as `record_before_edit`, attaching any external hunks observed before the AI edit so
+/// `record_after_edit` can detect whether the AI overwrote externally-written lines (3.2).
+pub fn record_before_edit_with_external(
+    repo: &GitRepoPaths,
+    target_paths: &[PathBuf],
+    source: &str,
+    label: &str,
+    external_by_rel: &BTreeMap<String, Vec<Hunk>>,
+) -> Result<Option<UndoBatch>> {
     if target_paths.is_empty() {
         return Ok(None);
     }
@@ -259,12 +274,14 @@ pub fn record_before_edit(
             (false, None)
         };
 
+        let ext_hunks = external_by_rel.get(&rel).cloned().unwrap_or_default();
         writes.pending_pre.insert(
             rel.clone(),
             PendingPreEdit {
                 pre_blob_oid: pre_blob_oid.clone(),
                 existed,
                 at: now,
+                external_hunks: ext_hunks,
             },
         );
         undo_records.push(UndoFileRecord {
@@ -303,6 +320,7 @@ pub struct AfterEditResult {
     pub pre_blob_oid: Option<String>,
     pub agent_blob_oid: Option<String>,
     pub old_bytes: Option<Vec<u8>>,
+    pub pre_external_hunks: Vec<Hunk>,
 }
 
 /// Record post-edit file blobs in `<common-git-dir>/objects` (0 git spawns), update `writes.json`,
@@ -328,6 +346,10 @@ pub fn record_after_edit(
         let rel = repo_relative_path(repo, path);
         let pending = writes.pending_pre.remove(&rel);
         let pre_blob_oid = pending.as_ref().and_then(|p| p.pre_blob_oid.clone());
+        let pre_external_hunks = pending
+            .as_ref()
+            .map(|p| p.external_hunks.clone())
+            .unwrap_or_default();
         let old_bytes = match &pre_blob_oid {
             Some(oid) => read_blob(repo, oid).ok().flatten(),
             None => None,
@@ -363,6 +385,7 @@ pub fn record_after_edit(
             pre_blob_oid,
             agent_blob_oid,
             old_bytes,
+            pre_external_hunks,
         });
     }
 
@@ -443,14 +466,28 @@ pub fn undo_file_edit(repo: &GitRepoPaths, steps: usize) -> Result<UndoBatch> {
 
         ledger.next_seq += 1;
         let redo_seq = ledger.next_seq;
+        let now_ts = Utc::now().timestamp();
         ledger.redo_stack.push(UndoBatch {
             id: format!("redo-{redo_seq}"),
             seq: redo_seq,
-            created_at: Utc::now().timestamp(),
+            created_at: now_ts,
             source: "auto-redo-guard".to_string(),
             label: format!("Live state before undoing {}", batch.id),
             files: redo_files,
         });
+
+        // Record in `reverts.json` that this AI write was undone (3.3 revert signal)
+        let mut reverts = RevertsLedger::load(repo);
+        for f in &batch.files {
+            reverts.entries.push(RevertRecord {
+                rel_path: f.rel_path.clone(),
+                reason: "undo_reverted_ai_edit".to_string(),
+                anchor: f.blob_oid.clone().unwrap_or_else(|| batch.id.clone()),
+                at: now_ts,
+            });
+        }
+        let _ = reverts.save(repo);
+
         last_applied = Some(batch);
     }
 
@@ -603,6 +640,14 @@ pub struct FailureRecord {
     pub signature_hash: String,
     pub stderr_tail: Vec<String>,
     pub occurrences: u32,
+    #[serde(default)]
+    pub recent_ats: Vec<i64>,
+    #[serde(default)]
+    pub mentioned_file_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub harness: String,
+    #[serde(default)]
+    pub session_id: String,
     pub first_at: i64,
     pub at: i64,
 }
@@ -643,6 +688,18 @@ pub struct DeliveredLedger {
     /// Tracks deny-once keys `(session_id, path, hunks_hash)` already shown.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub denied_once: BTreeMap<String, i64>,
+    /// Tracks which sessions have already received their initial blackbox (3.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub blackbox_sessions: BTreeMap<String, i64>,
+    /// Tracks repo-relative files edited per session (for 3.5 co-change suppression).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_touched: BTreeMap<String, Vec<String>>,
+    /// Tracks `(session_id, src, partner)` co-change reminders already emitted (3.5).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cochange_reminded: BTreeMap<String, i64>,
+    /// Tracks `(session_id, rel_path, anchor)` revert notices already injected (3.3).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revert_reminded: BTreeMap<String, i64>,
 }
 
 impl DeliveredLedger {
@@ -661,7 +718,29 @@ impl DeliveredLedger {
             if n > 0 {
                 return n;
             }
-            evict_oldest_from_map(&mut ledger.denied_once, count, |&ts| ts)
+            let n2 = evict_oldest_from_map(&mut ledger.denied_once, count, |&ts| ts);
+            if n2 > 0 {
+                return n2;
+            }
+            let n3 = evict_oldest_from_map(&mut ledger.blackbox_sessions, count, |&ts| ts);
+            if n3 > 0 {
+                return n3;
+            }
+            let n4 = evict_oldest_from_map(&mut ledger.cochange_reminded, count, |&ts| ts);
+            if n4 > 0 {
+                return n4;
+            }
+            let n5 = evict_oldest_from_map(&mut ledger.revert_reminded, count, |&ts| ts);
+            if n5 > 0 {
+                return n5;
+            }
+            if !ledger.session_touched.is_empty() {
+                if let Some(first_k) = ledger.session_touched.keys().next().cloned() {
+                    ledger.session_touched.remove(&first_k);
+                    return 1;
+                }
+            }
+            0
         })
     }
 }

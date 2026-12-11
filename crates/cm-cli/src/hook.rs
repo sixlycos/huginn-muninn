@@ -8,16 +8,24 @@ use chrono::Utc;
 use cm_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
-    canon_path, extract_primary_file_path, format_post_tool_context, format_pre_invocation_context,
-    format_stop_allow, is_file_mutation_tool, normalize, GateAction, GateVerdict, HarnessKind,
-    HookLifecycle, NormalizedEvent,
+    canon_path, extract_primary_file_path, extract_shell_command, format_post_tool_context,
+    format_post_tool_failure_context, format_pre_invocation_context,
+    format_pre_tool_allow_with_context, format_stop_allow, is_file_mutation_tool, is_shell_tool,
+    normalize, GateAction, GateVerdict, HarnessKind, HookLifecycle, NormalizedEvent,
 };
 use cm_rules::config::load_effective_rules;
 use cm_rules::local_safety::evaluate_local_safety;
 use cm_rules::matcher::check_file;
+use muninn_recorder::cochange::cochange_reminder_for_edit;
+use muninn_recorder::drift::Hunk;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use muninn_recorder::ledger::{
-    check_and_record_dedupe, record_after_edit, record_before_edit, repo_relative_path,
+    check_and_record_dedupe, record_after_edit, record_before_edit_with_external,
+    repo_relative_path,
+};
+use muninn_recorder::signals::{
+    build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
+    evaluate_pre_edit_guard, parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -273,7 +281,8 @@ pub fn handle_hook_command(
                 return verdict.format_pre_tool_response(ev.harness);
             }
 
-            // 2. Per-file pure-Rust Git loose blob pre-edit snapshot (0 git subprocesses!)
+            // 2. External drift guard (deny once) + per-file pure-Rust Git loose blob snapshot
+            let mut pre_edit_note: Option<String> = None;
             if is_file_mutation_tool(&ev.tool_name) {
                 let targets = extract_edited_file_paths(&ev, &cwd);
                 if !targets.is_empty() {
@@ -292,22 +301,98 @@ pub fn handle_hook_command(
                             now_ms,
                         )
                         .unwrap_or(false);
-                        if !is_dup {
-                            let _ = record_before_edit(
-                                &repo,
-                                &repo_targets,
-                                "pre-ai-edit",
-                                &ev.tool_name,
-                            );
+                        if is_dup {
+                            continue;
+                        }
+                        match evaluate_pre_edit_guard(&repo, &session_key, &repo_targets, true) {
+                            PreEditGuardOutcome::Deny { reason } => {
+                                return GateVerdict::deny("external-drift-guard", reason)
+                                    .format_pre_tool_response(ev.harness);
+                            }
+                            PreEditGuardOutcome::Allow {
+                                external_by_rel,
+                                revert_hint,
+                            } => {
+                                let _ = record_before_edit_with_external(
+                                    &repo,
+                                    &repo_targets,
+                                    "pre-ai-edit",
+                                    &ev.tool_name,
+                                    &external_by_rel,
+                                );
+                                if let Some(hint) = revert_hint {
+                                    if ev.harness == HarnessKind::Antigravity {
+                                        let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
+                                        let _ = atomic_write(&fb_path, hint.as_bytes());
+                                    } else if pre_edit_note.is_none() {
+                                        pre_edit_note = Some(hint);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            GateVerdict::allow().format_pre_tool_response(ev.harness)
+            format_pre_tool_allow_with_context(ev.harness, pre_edit_note.as_deref())
         }
 
         HookLifecycle::PostToolUse => {
+            // A. Shell command outcomes (strictly on harnesses with deterministic exit/error signals)
+            if is_shell_tool(&ev.tool_name) {
+                if ev.harness == HarnessKind::Codex {
+                    // Per S1 decision: Codex neither captures nor clears shell failures.
+                    return format_post_tool_context(ev.harness, None);
+                }
+                if let (Some(repo), Some(cmd)) = (
+                    discover_git_repo(&cwd),
+                    extract_shell_command(&ev.tool_args),
+                ) {
+                    let now_ts = Utc::now().timestamp();
+                    let now_ms = Utc::now().timestamp_millis();
+                    let session_key = resolve_session_key(&ev);
+                    let args_hash = event_args_hash(&ev);
+                    match ev.harness {
+                        HarnessKind::Claude | HarnessKind::Grok => {
+                            // Claude `PostToolUse` fires only on command success -> clear failure.
+                            clear_shell_failure_on_success(&repo, &cmd);
+                        }
+                        HarnessKind::Antigravity => {
+                            if let Some(err_text) = ev.error.as_deref() {
+                                let is_dup = check_and_record_dedupe(
+                                    &repo,
+                                    ev.harness.as_str(),
+                                    &session_key,
+                                    "PostToolUseFailure",
+                                    ev.tool_use_id.as_deref(),
+                                    &args_hash,
+                                    now_ms,
+                                )
+                                .unwrap_or(false);
+                                if !is_dup {
+                                    if let Some(warn) = record_shell_failure(
+                                        &repo,
+                                        ev.harness.as_str(),
+                                        &session_key,
+                                        &cmd,
+                                        1,
+                                        err_text,
+                                        now_ts,
+                                    ) {
+                                        let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
+                                        let _ = atomic_write(&fb_path, warn.as_bytes());
+                                    }
+                                }
+                            } else {
+                                clear_shell_failure_on_success(&repo, &cmd);
+                            }
+                        }
+                        HarnessKind::Codex => {}
+                    }
+                }
+                return format_post_tool_context(ev.harness, None);
+            }
+
             if !is_file_mutation_tool(&ev.tool_name) {
                 return format_post_tool_context(ev.harness, None);
             }
@@ -322,7 +407,9 @@ pub fn handle_hook_command(
             let (grouped, non_git) = group_targets_by_repo(&file_paths, &cwd);
 
             let mut old_sources: HashMap<String, String> = HashMap::new();
-            let mut active_files: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+            let mut pre_externals: HashMap<String, (GitRepoPaths, Vec<Hunk>)> = HashMap::new();
+            let mut active_files: Vec<(PathBuf, PathBuf, String, Option<GitRepoPaths>)> =
+                Vec::new();
             let mut all_deduped = !grouped.is_empty();
 
             for (repo, repo_targets) in grouped {
@@ -347,15 +434,23 @@ pub fn handle_hook_command(
                         let key = canon_path(path);
                         if let Some(prev_bytes) = rec.old_bytes {
                             if let Ok(prev_str) = String::from_utf8(prev_bytes) {
-                                old_sources.insert(key, prev_str);
+                                old_sources.insert(key.clone(), prev_str);
                             }
                         }
-                        active_files.push((path.clone(), repo.repo_top.clone(), rec.rel_path));
+                        if !rec.pre_external_hunks.is_empty() {
+                            pre_externals.insert(key, (repo.clone(), rec.pre_external_hunks));
+                        }
+                        active_files.push((
+                            path.clone(),
+                            repo.repo_top.clone(),
+                            rec.rel_path,
+                            Some(repo.clone()),
+                        ));
                     }
                 } else {
                     for path in repo_targets {
                         let rel = repo_relative_path(&repo, &path);
-                        active_files.push((path, repo.repo_top.clone(), rel));
+                        active_files.push((path, repo.repo_top.clone(), rel, Some(repo.clone())));
                     }
                 }
             }
@@ -370,17 +465,20 @@ pub fn handle_hook_command(
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
-                active_files.push((path, cwd.clone(), rel));
+                active_files.push((path, cwd.clone(), rel, None));
             }
 
             let mut all_diags = Vec::new();
             let mut all_breaks = Vec::new();
+            let mut overwrite_warnings = Vec::new();
+            let mut cochange_notes = Vec::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
             let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
 
-            for (file_path, ws_root, rel_path) in &active_files {
-                let old_source = old_sources.get(&canon_path(file_path));
+            for (file_path, ws_root, rel_path, repo_opt) in &active_files {
+                let canon = canon_path(file_path);
+                let old_source = old_sources.get(&canon);
                 let Ok(meta) = fs::metadata(file_path) else {
                     continue;
                 };
@@ -393,6 +491,22 @@ pub fn handle_hook_command(
 
                 if checked_rels.is_empty() {
                     primary_ws_root = ws_root.clone();
+                }
+
+                // 3.2 Post-edit overwrite check against external hunks recorded before edit
+                if let Some((repo, hunks)) = pre_externals.get(&canon) {
+                    let warns = detect_post_edit_overwrites(repo, rel_path, &content, hunks);
+                    overwrite_warnings.extend(warns);
+                }
+
+                // 3.5 Huginn co-change reminder (cached per HEAD, 0 git spawns on cache hit)
+                if cochange_notes.is_empty() {
+                    if let Some(repo) = repo_opt {
+                        if let Some(note) = cochange_reminder_for_edit(repo, &session_key, rel_path)
+                        {
+                            cochange_notes.push(note);
+                        }
+                    }
                 }
 
                 let rules = load_effective_rules(cm_home, Some(ws_root));
@@ -427,40 +541,53 @@ pub fn handle_hook_command(
                 all_breaks.extend(file_breaks);
             }
 
-            if all_diags.is_empty() && all_breaks.is_empty() {
+            if all_diags.is_empty()
+                && all_breaks.is_empty()
+                && overwrite_warnings.is_empty()
+                && cochange_notes.is_empty()
+            {
                 return format_post_tool_context(ev.harness, None);
             }
 
-            let header_target = if checked_rels.len() == 1 {
-                checked_rels[0].clone()
-            } else {
-                checked_rels.join(", ")
-            };
-            let multi_file = checked_rels.len() > 1;
-            let mut lines = vec![format!("[cm Instant Check · {header_target}]")];
-            for d in all_diags.iter().take(4) {
-                let fix = d
-                    .suggest_fix
-                    .as_deref()
-                    .map(|f| format!(" (Fix: {f})"))
-                    .unwrap_or_default();
-                if multi_file {
-                    lines.push(format!(
-                        "  • {}:L{} [{}]: {}{}",
-                        d.file, d.line, d.code, d.message, fix
-                    ));
+            let mut lines = Vec::new();
+            if !all_diags.is_empty() || !all_breaks.is_empty() {
+                let header_target = if checked_rels.len() == 1 {
+                    checked_rels[0].clone()
                 } else {
+                    checked_rels.join(", ")
+                };
+                let multi_file = checked_rels.len() > 1;
+                lines.push(format!("[cm Instant Check · {header_target}]"));
+                for d in all_diags.iter().take(4) {
+                    let fix = d
+                        .suggest_fix
+                        .as_deref()
+                        .map(|f| format!(" (Fix: {f})"))
+                        .unwrap_or_default();
+                    if multi_file {
+                        lines.push(format!(
+                            "  • {}:L{} [{}]: {}{}",
+                            d.file, d.line, d.code, d.message, fix
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "  • L{} [{}]: {}{}",
+                            d.line, d.code, d.message, fix
+                        ));
+                    }
+                }
+                for b in all_breaks.iter().take(4) {
                     lines.push(format!(
-                        "  • L{} [{}]: {}{}",
-                        d.line, d.code, d.message, fix
+                        "  • Caller break `{}:{}` — {}",
+                        b.caller_file, b.caller_line, b.reason
                     ));
                 }
             }
-            for b in all_breaks.iter().take(4) {
-                lines.push(format!(
-                    "  • Caller break `{}:{}` — {}",
-                    b.caller_file, b.caller_line, b.reason
-                ));
+            for w in overwrite_warnings.iter().take(2) {
+                lines.push(w.clone());
+            }
+            for c in cochange_notes.iter().take(1) {
+                lines.push(c.clone());
             }
             let summary = lines.join("\n");
 
@@ -472,8 +599,55 @@ pub fn handle_hook_command(
             format_post_tool_context(ev.harness, Some(&summary))
         }
 
+        HookLifecycle::PostToolUseFailure => {
+            // Per S1 decision: only capture deterministic failures (skip Codex & user interrupts).
+            if ev.harness == HarnessKind::Codex || ev.is_interrupt || !is_shell_tool(&ev.tool_name)
+            {
+                return format_post_tool_failure_context(ev.harness, None);
+            }
+            let (Some(repo), Some(cmd)) = (
+                discover_git_repo(&cwd),
+                extract_shell_command(&ev.tool_args),
+            ) else {
+                return format_post_tool_failure_context(ev.harness, None);
+            };
+
+            let session_key = resolve_session_key(&ev);
+            let args_hash = event_args_hash(&ev);
+            let now_ms = Utc::now().timestamp_millis();
+            let now_ts = Utc::now().timestamp();
+
+            let is_dup = check_and_record_dedupe(
+                &repo,
+                ev.harness.as_str(),
+                &session_key,
+                "PostToolUseFailure",
+                ev.tool_use_id.as_deref(),
+                &args_hash,
+                now_ms,
+            )
+            .unwrap_or(false);
+            if is_dup {
+                return format_post_tool_failure_context(ev.harness, None);
+            }
+
+            let err_text = ev.error.as_deref().unwrap_or("");
+            let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
+            let warning = record_shell_failure(
+                &repo,
+                ev.harness.as_str(),
+                &session_key,
+                &cmd,
+                exit_code,
+                err_text,
+                now_ts,
+            );
+            format_post_tool_failure_context(ev.harness, warning.as_deref())
+        }
+
         HookLifecycle::PreInvocation | HookLifecycle::SessionStart => {
             let mut blocks = Vec::new();
+            let session_key = resolve_session_key(&ev);
 
             if ev.harness == HarnessKind::Antigravity {
                 let fb_file = agy_feedback_path(&cwd, cm_home);
@@ -486,10 +660,16 @@ pub fn handle_hook_command(
                 }
             }
 
-            if let Some(note) = read_active_handoff(&cwd) {
-                if let Some(repo) = discover_git_repo(&cwd) {
+            if let Some(repo) = discover_git_repo(&cwd) {
+                // 3.4 First-appearance session blackbox (<= 600 chars, clean branch = None)
+                if let Some(bb) =
+                    build_session_blackbox(&repo, &session_key, Utc::now().timestamp())
+                {
+                    blocks.push(bb);
+                }
+
+                if let Some(note) = read_active_handoff(&cwd) {
                     let hash = blake3::hash(note.as_bytes()).to_hex().to_string();
-                    let session_key = resolve_session_key(&ev);
                     if should_deliver_handoff(&repo.git_dir, &session_key, &hash) {
                         blocks.push(format!("[cm Branch Handoff]\n{note}"));
                     }
@@ -1536,5 +1716,273 @@ mod tests {
             writes_ledger.write_count, 1,
             "duplicate PostToolUse payload must increment write_count only once"
         );
+    }
+
+    #[test]
+    fn phase3_e2e_claude_write_human_edit_codex_blackbox_deny_once_and_overwrite_check() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        let svc = ws.path().join("src/service.ts");
+        fs::create_dir_all(svc.parent().unwrap()).unwrap();
+        fs::write(&svc, "export function bill(n: number) {\n  return n;\n}\n").unwrap();
+        Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "add service"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+
+        // 1. Claude writes `src/service.ts`
+        let claude_pre = json!({
+            "session_id": "claude-s1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "c_edit_1",
+            "tool_input": { "file_path": svc.to_string_lossy() }
+        });
+        assert_eq!(
+            handle_hook_command(
+                "claude",
+                "PreToolUse",
+                claude_pre.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+        fs::write(
+            &svc,
+            "export function bill(n: number) {\n  return n * 100;\n}\n",
+        )
+        .unwrap();
+        let claude_post = json!({
+            "session_id": "claude-s1",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "c_edit_1",
+            "tool_input": { "file_path": svc.to_string_lossy() }
+        });
+        assert_eq!(
+            handle_hook_command(
+                "claude",
+                "PostToolUse",
+                claude_post.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+
+        // 2. External user modifies 3 lines in `src/service.ts`
+        let with_human = "export function bill(n: number) {\n  if (!Number.isFinite(n)) throw new Error('nan');\n  if (n < 0) throw new Error('neg');\n  const cents = Math.round(n * 100);\n  return cents;\n}\n";
+        fs::write(&svc, with_human).unwrap();
+
+        // 3. Switch to Codex new session -> receives blackbox mentioning external change
+        let codex_start = json!({
+            "session_id": "codex-s2",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "SessionStart"
+        });
+        let bb_resp = handle_hook_command(
+            "codex",
+            "SessionStart",
+            codex_start.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let bb_ctx = bb_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert_eq!(
+            bb_resp["hookSpecificOutput"]["hookEventName"],
+            "SessionStart"
+        );
+        assert!(
+            bb_ctx.contains("[Muninn Workspace State]") && bb_ctx.contains("src/service.ts"),
+            "Codex SessionStart must receive blackbox, got: {bb_resp}"
+        );
+
+        // 4. Codex tries to edit `src/service.ts` -> DENIED once!
+        let codex_pre_1 = json!({
+            "session_id": "codex-s2",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "x_edit_1",
+            "tool_input": { "command": "*** Begin Patch\n*** Update File: src/service.ts\n*** End Patch\n" }
+        });
+        let deny_resp = handle_hook_command(
+            "codex",
+            "PreToolUse",
+            codex_pre_1.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(deny_resp["permissionDecision"], "deny");
+        let deny_reason = deny_resp["permissionDecisionReason"].as_str().unwrap_or("");
+        assert!(deny_reason.contains("File changed outside any agent since the last AI write:"));
+        assert!(deny_reason.contains("Retry the edit to proceed."));
+
+        // 5. Codex retries with new tool_use_id -> ALLOWED!
+        let codex_pre_2 = json!({
+            "session_id": "codex-s2",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "x_edit_2",
+            "tool_input": { "command": "*** Begin Patch\n*** Update File: src/service.ts\n*** End Patch\n" }
+        });
+        assert_eq!(
+            handle_hook_command(
+                "codex",
+                "PreToolUse",
+                codex_pre_2.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+
+        // 6. Codex clobbers the human lines -> PostToolUse warns!
+        fs::write(
+            &svc,
+            "export function bill(n: number) {\n  return n * 100 + 5;\n}\n",
+        )
+        .unwrap();
+        let codex_post = json!({
+            "session_id": "codex-s2",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "x_edit_2",
+            "tool_input": { "command": "*** Begin Patch\n*** Update File: src/service.ts\n*** End Patch\n" }
+        });
+        let warn_resp = handle_hook_command(
+            "codex",
+            "PostToolUse",
+            codex_post.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let warn_ctx = warn_resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            warn_ctx.contains("You just removed externally-written lines"),
+            "PostToolUse must warn when external lines were clobbered, got: {warn_resp}"
+        );
+    }
+
+    #[test]
+    fn phase3_e2e_shell_failures_respect_harness_scope_and_interrupt_filter() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        // 1. Claude PostToolUseFailure(PowerShell) with is_interrupt=true -> ignored
+        let intr = json!({
+            "session_id": "c-shell",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "PowerShell",
+            "tool_use_id": "ps_0",
+            "tool_input": { "command": "cargo test" },
+            "error": "Exit code 130\nInterrupted",
+            "is_interrupt": true
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PostToolUseFailure",
+            intr.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
+        assert!(muninn_recorder::ledger::FailuresLedger::load(&repo)
+            .entries
+            .is_empty());
+
+        // 2. Claude PostToolUseFailure(PowerShell) 3x -> wall-hit warning with exact hookEventName
+        let mut last = json!({});
+        for i in 1..=3 {
+            let fail = json!({
+                "session_id": "c-shell",
+                "cwd": ws.path().to_string_lossy(),
+                "hook_event_name": "PostToolUseFailure",
+                "tool_name": "PowerShell",
+                "tool_use_id": format!("ps_{i}"),
+                "tool_input": { "command": "cargo test" },
+                "error": "Exit code 101\nerror[E0425]: cannot find value `x`",
+                "is_interrupt": false
+            });
+            last = handle_hook_command(
+                "claude",
+                "PostToolUseFailure",
+                fail.to_string().as_bytes(),
+                ws.path(),
+                cm_home.path(),
+            );
+        }
+        assert_eq!(
+            last["hookSpecificOutput"]["hookEventName"],
+            "PostToolUseFailure"
+        );
+        assert!(last["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Same failure 3x in 20 min:"));
+
+        // 3. Codex PostToolUse(Bash) MUST NOT clear Claude's recorded failure (per S1 decision)
+        let codex_bash = json!({
+            "session_id": "x-shell",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "xb_1",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": "ok"
+        });
+        let _ = handle_hook_command(
+            "codex",
+            "PostToolUse",
+            codex_bash.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(
+            muninn_recorder::ledger::FailuresLedger::load(&repo)
+                .entries
+                .len(),
+            1,
+            "Codex must neither capture nor clear shell failures"
+        );
+
+        // 4. Claude PostToolUse(PowerShell) success DOES clear the failure
+        let claude_ok = json!({
+            "session_id": "c-shell",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "PowerShell",
+            "tool_use_id": "ps_ok",
+            "tool_input": { "command": "cargo test" }
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            claude_ok.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert!(muninn_recorder::ledger::FailuresLedger::load(&repo)
+            .entries
+            .is_empty());
     }
 }

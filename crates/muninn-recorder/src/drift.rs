@@ -13,6 +13,9 @@ use crate::ledger::{WriteEntry, WritesLedger};
 pub struct Hunk {
     /// Content anchor: `blake3(normalized hunk tokens)` for overwrite tracking independent of line shifts.
     pub anchor: String,
+    /// Number of non-empty normalized lines in this hunk (used for shift-resilient survival checks).
+    #[serde(default)]
+    pub line_count: usize,
     /// 1-based inclusive line numbers in current disk file (display-only).
     pub start_line: usize,
     pub end_line: usize,
@@ -22,6 +25,39 @@ pub struct Hunk {
     pub context_after: Vec<String>,
     /// Concise first changed line (trimmed, <= 120 chars) for human/agent prompts.
     pub first_line: String,
+}
+
+/// Format a hunk's line range concisely (`L40` or `L40-52`).
+pub fn format_hunk_range(h: &Hunk) -> String {
+    if h.start_line == h.end_line {
+        format!("L{}", h.start_line)
+    } else {
+        format!("L{}-{}", h.start_line, h.end_line)
+    }
+}
+
+/// Check whether an external hunk's normalized content anchor still survives anywhere in `new_source`
+/// (resilient to line number shifts and indentation changes).
+pub fn hunk_survives_in_source(hunk: &Hunk, new_source: &str) -> bool {
+    if hunk.first_line.starts_with("- ") || hunk.line_count == 0 {
+        return true;
+    }
+    let norm_lines: Vec<String> = new_source
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if norm_lines.len() < hunk.line_count {
+        return false;
+    }
+    for win in norm_lines.windows(hunk.line_count) {
+        let candidate = win.join("\n");
+        let h = blake3::hash(candidate.as_bytes()).to_hex().to_string();
+        if h == hunk.anchor {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +123,7 @@ pub fn classify_drift(
     else {
         let h = Hunk {
             anchor: blake3::hash(disk).to_hex().to_string(),
+            line_count: 0,
             start_line: 1,
             end_line: 1,
             context_before: Vec::new(),
@@ -640,14 +677,20 @@ fn compute_line_hunks(old_str: &str, new_str: &str) -> Vec<Hunk> {
             (new_start_0 + 1, new_end_0_excl)
         };
 
-        let (anchor_source, first_line) = if !inserted_indices.is_empty() {
+        let (anchor_source, line_count, first_line) = if !inserted_indices.is_empty() {
             let added_lines: Vec<&str> = inserted_indices.iter().map(|&ni| new_lines[ni]).collect();
             let first = added_lines
                 .iter()
                 .find(|l| !l.trim().is_empty())
                 .copied()
                 .unwrap_or(added_lines[0]);
-            (normalize_hunk_text(&added_lines), truncate_line(first, 120))
+            let norm_non_empty: Vec<String> = added_lines
+                .iter()
+                .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+                .filter(|l| !l.is_empty())
+                .collect();
+            let count = norm_non_empty.len();
+            (norm_non_empty.join("\n"), count, truncate_line(first, 120))
         } else {
             let first = deleted_texts
                 .iter()
@@ -656,6 +699,7 @@ fn compute_line_hunks(old_str: &str, new_str: &str) -> Vec<Hunk> {
                 .unwrap_or("");
             (
                 format!("DEL:{}", normalize_hunk_text(&deleted_texts)),
+                0,
                 truncate_line(&format!("- {}", first.trim()), 120),
             )
         };
@@ -663,6 +707,7 @@ fn compute_line_hunks(old_str: &str, new_str: &str) -> Vec<Hunk> {
         let anchor = blake3::hash(anchor_source.as_bytes()).to_hex().to_string();
         hunks.push(Hunk {
             anchor,
+            line_count,
             start_line,
             end_line,
             context_before,

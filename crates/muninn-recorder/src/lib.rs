@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+pub mod cochange;
 pub mod drift;
 pub mod git_store;
 pub mod ledger;
+pub mod signals;
 
 #[cfg(test)]
 mod tests {
@@ -10,15 +12,23 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
+    use chrono::Utc;
     use tempfile::TempDir;
 
+    use crate::cochange::{cochange_reminder_for_edit, load_or_update_cochange};
     use crate::drift::{classify_drift, Drift};
     use crate::git_store::{
         discover_git_repo, keep_blobs_alive, read_blob, read_head_and_branch, write_loose_blob,
     };
     use crate::ledger::{
-        check_and_record_dedupe, record_after_edit, record_before_edit, redo_file_edit,
-        undo_file_edit, WriteEntry, WritesLedger, KEEP_ALIVE_WRITE_INTERVAL, MAX_LEDGER_BYTES,
+        check_and_record_dedupe, record_after_edit, record_before_edit,
+        record_before_edit_with_external, redo_file_edit, undo_file_edit, FailuresLedger,
+        RevertsLedger, WriteEntry, WritesLedger, KEEP_ALIVE_WRITE_INTERVAL, MAX_LEDGER_BYTES,
+    };
+    use crate::signals::{
+        build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
+        evaluate_pre_edit_guard, normalize_shell_command, parse_claude_exit_code,
+        record_shell_failure, scrub_secrets, PreEditGuardOutcome,
     };
 
     fn init_repo(dir: &std::path::Path) {
@@ -719,5 +729,281 @@ mod tests {
                 "autocrlf={autocrlf}: pure LF->CRLF change must classify as FormatOnly, not External"
             );
         }
+    }
+
+    #[test]
+    fn phase3_pre_edit_deny_once_and_post_edit_overwrite_detection() {
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        let file = ws.path().join("src/pay.ts");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+
+        let ai_v1 = "export function charge(x: number) {\n  return x * 100;\n}\n";
+        let (repo, _) = record_ai_write_and_get_entry(ws.path(), "src/pay.ts", ai_v1.as_bytes());
+
+        // FormatOnly must NOT deny
+        let formatted = "export function charge(\n  x: number,\n) {\n  return x * 100;\n}\n";
+        fs::write(&file, formatted).unwrap();
+        assert!(matches!(
+            evaluate_pre_edit_guard(&repo, "sess-1", std::slice::from_ref(&file), true),
+            PreEditGuardOutcome::Allow { .. }
+        ));
+
+        // Real external logic change -> 1st edit DENIED once (<= 400 chars)
+        let human_edit = "export function charge(x: number) {\n  if (x <= 0) throw new Error('bad');\n  return x * 100;\n}\n";
+        fs::write(&file, human_edit).unwrap();
+        let r1 = evaluate_pre_edit_guard(&repo, "sess-1", std::slice::from_ref(&file), true);
+        match r1 {
+            PreEditGuardOutcome::Deny { reason } => {
+                assert!(reason.chars().count() <= 400);
+                assert!(reason.contains("File changed outside any agent since the last AI write:"));
+                assert!(reason.contains("L2"));
+                assert!(reason.contains("Retry the edit to proceed."));
+            }
+            other => panic!("1st PreToolUse on external edit must Deny, got {other:?}"),
+        }
+
+        // 2nd retry with same content -> ALLOWED and captures external hunks
+        let r2 = evaluate_pre_edit_guard(&repo, "sess-1", std::slice::from_ref(&file), true);
+        let ext_map = match r2 {
+            PreEditGuardOutcome::Allow {
+                external_by_rel, ..
+            } => external_by_rel,
+            other => panic!("2nd retry must Allow, got {other:?}"),
+        };
+        assert!(ext_map.contains_key("src/pay.ts"));
+
+        // External content changes AGAIN -> DENIED once again!
+        let human_edit_2 = "export function charge(x: number) {\n  if (x <= 0) throw new Error('negative');\n  return x * 100;\n}\n";
+        fs::write(&file, human_edit_2).unwrap();
+        assert!(matches!(
+            evaluate_pre_edit_guard(&repo, "sess-1", std::slice::from_ref(&file), true),
+            PreEditGuardOutcome::Deny { .. }
+        ));
+
+        // Retry allowed -> save pending external hunks, simulate AI clobbering the human line -> 3.2 warns & logs revert
+        let ext_map_2 =
+            match evaluate_pre_edit_guard(&repo, "sess-1", std::slice::from_ref(&file), true) {
+                PreEditGuardOutcome::Allow {
+                    external_by_rel, ..
+                } => external_by_rel,
+                other => panic!("expected Allow, got {other:?}"),
+            };
+        record_before_edit_with_external(
+            &repo,
+            std::slice::from_ref(&file),
+            "pre-ai-edit",
+            "Edit",
+            &ext_map_2,
+        )
+        .unwrap();
+
+        // AI writes back code WITHOUT the external guard line
+        let ai_clobber = "export function charge(x: number) {\n  return x * 100 + 1;\n}\n";
+        fs::write(&file, ai_clobber).unwrap();
+        let after =
+            record_after_edit(&repo, std::slice::from_ref(&file), "claude", "sess-1").unwrap();
+        let warnings = detect_post_edit_overwrites(
+            &repo,
+            &after[0].rel_path,
+            ai_clobber,
+            &after[0].pre_external_hunks,
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("You just removed externally-written lines L2"));
+        assert!(warnings[0].contains("muninn undo"));
+        let reverts = RevertsLedger::load(&repo);
+        assert!(reverts
+            .entries
+            .iter()
+            .any(|r| r.rel_path == "src/pay.ts" && r.reason == "ai_overwrote_external"));
+    }
+
+    #[test]
+    fn phase3_shell_failures_secret_scrubbing_wall_hit_and_clear_conditions() {
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let src_file = ws.path().join("src/main.rs");
+        fs::create_dir_all(src_file.parent().unwrap()).unwrap();
+        fs::write(&src_file, "fn main() { let x: i32 = \"bad\"; }\n").unwrap();
+
+        assert_eq!(
+            parse_claude_exit_code("Exit code 101\nerror[E0308]"),
+            Some(101)
+        );
+        assert!(
+            scrub_secrets("token=ghp_1234567890abcdef123456 sk-proj-abcdefgh1234567890")
+                .contains("[REDACTED_KEY]")
+        );
+        assert_eq!(
+            normalize_shell_command(
+                "cargo test --manifest-path C:\\Users\\dev\\repo\\Cargo.toml 2026-12-11T10:00:00Z"
+            ),
+            "cargo test --manifest-path <PATH> <TS>"
+        );
+
+        let raw_err = "Exit code 101\nerror[E0308]: mismatched types in src/main.rs with sk-live_secretkey1234567890\n";
+        let t0 = 1_700_000_000i64;
+        assert!(
+            record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0).is_none()
+        );
+        assert!(
+            record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0 + 60)
+                .is_none()
+        );
+        let w3 = record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0 + 120);
+        let warn_msg = w3.expect("3rd failure within 20 min must trigger wall-hit warning");
+        assert!(warn_msg.contains("Same failure 3x in 20 min:"));
+        assert!(!warn_msg.contains("sk-live_secretkey1234567890"));
+
+        // Changing mentioned file clears failure automatically on next prune/read
+        fs::write(&src_file, "fn main() { let x: i32 = 42; }\n").unwrap();
+        let mut fl = FailuresLedger::load(&repo);
+        assert!(crate::signals::prune_stale_failures(
+            &repo,
+            &mut fl,
+            t0 + 130
+        ));
+        assert!(fl.entries.is_empty());
+
+        // Exit-0 success clears matching normalized command
+        let _ = record_shell_failure(
+            &repo,
+            "claude",
+            "s1",
+            "npm test",
+            1,
+            "FAILED: auth spec",
+            t0 + 200,
+        );
+        assert_eq!(FailuresLedger::load(&repo).entries.len(), 1);
+        clear_shell_failure_on_success(&repo, "npm test");
+        assert!(FailuresLedger::load(&repo).entries.is_empty());
+    }
+
+    #[test]
+    fn phase3_new_session_blackbox_clean_priority_cap_and_cross_harness() {
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let now = Utc::now().timestamp();
+
+        // 1. Clean branch -> None (`{}`)
+        assert_eq!(build_session_blackbox(&repo, "clean-sess", now), None);
+
+        // 2. Claude writes 6 files; human externally edits 4 of them; Claude also hits a shell failure
+        for i in 1..=6 {
+            let rel = format!("src/module_very_long_name_{i}.ts");
+            let v1 = format!("export function f{i}() {{ return {i}; }}\n");
+            let _ = record_ai_write_and_get_entry(ws.path(), &rel, v1.as_bytes());
+            if i <= 4 {
+                let v2 = format!(
+                    "export function f{i}() {{ return {i} + 999; /* external logic */ }}\n"
+                );
+                fs::write(ws.path().join(&rel), v2).unwrap();
+            }
+        }
+        let _ = record_shell_failure(
+            &repo,
+            "claude",
+            "sess-drift",
+            "npm run build",
+            2,
+            "Error: Cannot find module './missing-dep'",
+            now,
+        );
+
+        // Same session (`sess-drift`) MUST NOT receive its own edits/failure
+        assert_eq!(build_session_blackbox(&repo, "sess-drift", now + 5), None);
+
+        // New Codex session receives blackbox <= 600 chars, prioritizing External (<=3) -> Fail (<=1) -> Recent (<=5)
+        let bb = build_session_blackbox(&repo, "codex-new-sess", now + 10)
+            .expect("new cross-harness session must receive blackbox");
+        assert!(
+            bb.chars().count() <= 600,
+            "blackbox must be <= 600 chars, got {}",
+            bb.chars().count()
+        );
+        assert!(bb.contains("Ext `src/module_very_long_name_"));
+        assert!(bb.contains("Fail(1x) `npm run build`"));
+        // At most 3 Ext lines
+        let ext_count = bb.lines().filter(|l| l.starts_with("- Ext ")).count();
+        assert!(ext_count <= 3, "expected <= 3 Ext lines, got {ext_count}");
+
+        // Same new session does NOT receive blackbox a second time
+        assert_eq!(
+            build_session_blackbox(&repo, "codex-new-sess", now + 20),
+            None
+        );
+    }
+
+    #[test]
+    fn phase3_cochange_history_threshold_naming_map_and_single_session_dedupe() {
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+
+        let a = ws.path().join("src/auth.ts");
+        let b = ws.path().join("src/session.ts");
+        let c = ws.path().join("src/rare.ts");
+        let a_test = ws.path().join("src/auth.test.ts");
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::write(&a_test, "test('auth', () => {});\n").unwrap();
+        fs::write(&c, "export const r = 0;\n").unwrap();
+
+        // Create 5 commits changing auth.ts + session.ts together (5/5 = 100% >= 60%),
+        // and only 2 commits also touching rare.ts (2/5 < 5 threshold).
+        for i in 1..=5 {
+            fs::write(&a, format!("export const a = {i};\n")).unwrap();
+            fs::write(&b, format!("export const b = {i};\n")).unwrap();
+            if i <= 2 {
+                fs::write(&c, format!("export const r = {i};\n")).unwrap();
+            }
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+            Command::new("git")
+                .args(["commit", "-m", &format!("cochange {i}")])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+        }
+
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let cache = load_or_update_cochange(&repo);
+        assert!(cache
+            .partners
+            .get("src/auth.ts")
+            .is_some_and(|p| p.contains(&"src/session.ts".to_string())));
+        assert!(!cache
+            .partners
+            .get("src/auth.ts")
+            .is_some_and(|p| p.contains(&"src/rare.ts".to_string())));
+
+        // Editing auth.ts in sess-1 reminds session.ts once
+        let r1 = cochange_reminder_for_edit(&repo, "sess-1", "src/auth.ts")
+            .expect("must remind co-change partner src/session.ts");
+        assert!(r1.contains("src/session.ts"));
+
+        // Editing auth.ts again in sess-1 reminds auth.test.ts (naming mapping) once, NOT repeating session.ts
+        let r2 = cochange_reminder_for_edit(&repo, "sess-1", "src/auth.ts")
+            .expect("must remind naming-mapped src/auth.test.ts");
+        assert!(r2.contains("src/auth.test.ts"));
+
+        // 3rd edit in sess-1 -> no more reminders
+        assert_eq!(
+            cochange_reminder_for_edit(&repo, "sess-1", "src/auth.ts"),
+            None
+        );
+
+        // In sess-2, if session.ts and auth.test.ts were ALREADY touched first -> no reminder on auth.ts!
+        let _ = cochange_reminder_for_edit(&repo, "sess-2", "src/session.ts");
+        let _ = cochange_reminder_for_edit(&repo, "sess-2", "src/auth.test.ts");
+        assert_eq!(
+            cochange_reminder_for_edit(&repo, "sess-2", "src/auth.ts"),
+            None
+        );
     }
 }

@@ -94,6 +94,10 @@ pub struct NormalizedEvent {
     pub tool_args: Value,
     pub tool_use_id: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub is_interrupt: bool,
+    #[serde(default)]
+    pub tool_response: Value,
 }
 
 fn non_empty_str(v: Option<&Value>) -> Option<String> {
@@ -170,7 +174,24 @@ pub fn normalize(harness: HarnessKind, explicit_event: &str, payload: &Value) ->
         })
         .map(PathBuf::from);
 
-    let error = non_empty_str(payload.get("error"));
+    let error =
+        non_empty_str(payload.get("error")).or_else(|| non_empty_str(payload.get("error_message")));
+
+    let is_interrupt = payload
+        .get("is_interrupt")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || non_empty_str(payload.get("failure_type")).is_some_and(|ft| {
+            let low = ft.to_ascii_lowercase();
+            low.contains("interrupt") || low.contains("permission_denied")
+        });
+
+    let tool_response = payload
+        .get("tool_response")
+        .or_else(|| payload.get("tool_output"))
+        .or_else(|| payload.get("result"))
+        .cloned()
+        .unwrap_or(Value::Null);
 
     NormalizedEvent {
         harness,
@@ -181,7 +202,39 @@ pub fn normalize(harness: HarnessKind, explicit_event: &str, payload: &Value) ->
         tool_args,
         tool_use_id,
         error,
+        is_interrupt,
+        tool_response,
     }
+}
+
+pub fn is_shell_tool(tool_name: &str) -> bool {
+    let low = tool_name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "bash" | "powershell" | "pwsh" | "shell" | "run_command" | "execute_command" | "terminal"
+    )
+}
+
+pub fn extract_shell_command(tool_args: &Value) -> Option<String> {
+    if let Some(s) = tool_args.as_str() {
+        let t = s.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    for k in [
+        "command",
+        "CommandLine",
+        "command_line",
+        "cmd",
+        "script",
+        "input",
+    ] {
+        if let Some(s) = non_empty_str(tool_args.get(k)) {
+            return Some(s);
+        }
+    }
+    None
 }
 
 pub fn is_file_mutation_tool(tool_name: &str) -> bool {
@@ -323,6 +376,24 @@ pub fn format_pre_invocation_context(
     }
 }
 
+pub fn format_pre_tool_allow_with_context(harness: HarnessKind, context: Option<&str>) -> Value {
+    let text = context.unwrap_or("").trim();
+    if text.is_empty() {
+        return GateVerdict::allow().format_pre_tool_response(harness);
+    }
+    let capped: String = text.chars().take(1200).collect();
+    match harness {
+        HarnessKind::Antigravity => json!({ "decision": "allow" }),
+        _ => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "allow",
+                "additionalContext": capped
+            }
+        }),
+    }
+}
+
 pub fn format_post_tool_context(harness: HarnessKind, context: Option<&str>) -> Value {
     let text = context.unwrap_or("").trim();
     if text.is_empty() {
@@ -334,6 +405,23 @@ pub fn format_post_tool_context(harness: HarnessKind, context: Option<&str>) -> 
         _ => json!({
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
+                "additionalContext": capped
+            }
+        }),
+    }
+}
+
+pub fn format_post_tool_failure_context(harness: HarnessKind, context: Option<&str>) -> Value {
+    let text = context.unwrap_or("").trim();
+    if text.is_empty() {
+        return json!({});
+    }
+    let capped: String = text.chars().take(1200).collect();
+    match harness {
+        HarnessKind::Antigravity => json!({}),
+        _ => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUseFailure",
                 "additionalContext": capped
             }
         }),
