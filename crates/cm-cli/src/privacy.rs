@@ -101,11 +101,17 @@ pub fn run_privacy_audit(repo_root: &Path, staged_only: bool) -> Result<PrivacyA
     let secret_rules: Vec<(&str, Regex)> = vec![
         (
             "openai-api-key",
-            Regex::new(&format!(r"\b{}[A-Za-z0-9_-]{{20,}}", concat!("sk-", "proj-")))?,
+            Regex::new(&format!(
+                r"\b{}[A-Za-z0-9_-]{{20,}}",
+                concat!("sk-", "proj-")
+            ))?,
         ),
         (
             "anthropic-api-key",
-            Regex::new(&format!(r"\b{}[A-Za-z0-9_-]{{20,}}", concat!("sk-", "ant-")))?,
+            Regex::new(&format!(
+                r"\b{}[A-Za-z0-9_-]{{20,}}",
+                concat!("sk-", "ant-")
+            ))?,
         ),
         (
             "github-pat",
@@ -130,7 +136,10 @@ pub fn run_privacy_audit(repo_root: &Path, staged_only: bool) -> Result<PrivacyA
         ),
         (
             "slack-token",
-            Regex::new(&format!(r"\b{}[abprs]-[A-Za-z0-9-]{{20,}}", concat!("xo", "x")))?,
+            Regex::new(&format!(
+                r"\b{}[abprs]-[A-Za-z0-9-]{{20,}}",
+                concat!("xo", "x")
+            ))?,
         ),
         (
             "pem-private-key",
@@ -142,7 +151,10 @@ pub fn run_privacy_audit(repo_root: &Path, staged_only: bool) -> Result<PrivacyA
         ),
         (
             "orca-pairing-token",
-            Regex::new(&format!(r"\b{}[A-Za-z0-9+/=_-]{{16,}}", concat!("orca", "1:")))?,
+            Regex::new(&format!(
+                r"\b{}[A-Za-z0-9+/=_-]{{16,}}",
+                concat!("orca", "1:")
+            ))?,
         ),
     ];
 
@@ -245,24 +257,44 @@ mod tests {
         let repo = TempDir::new().unwrap();
         let root = repo.path();
 
-        Command::new("git").args(["init"]).current_dir(root).output().unwrap();
+        Command::new("git")
+            .args(["init"])
+            .current_dir(root)
+            .output()
+            .unwrap();
         std::fs::write(
             root.join("README.md"),
             "Example paths: `/Users/you/.cm/rules.toml` and `C:\\Users\\you\\.cm\\rules.toml`\n",
         )
         .unwrap();
-        Command::new("git").args(["add", "README.md"]).current_dir(root).output().unwrap();
+        Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(root)
+            .output()
+            .unwrap();
 
         let clean = run_privacy_audit(root, false).unwrap();
-        assert!(clean.ok, "Safe doc placeholders must pass: {:?}", clean.findings);
+        assert!(
+            clean.ok,
+            "Safe doc placeholders must pass: {:?}",
+            clean.findings
+        );
 
-        let leaked_tok = format!("{}{}", concat!("gh", "p_"), "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        let leaked_tok = format!(
+            "{}{}",
+            concat!("gh", "p_"),
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456"
+        );
         std::fs::write(
             root.join("leak.txt"),
             format!("token = {leaked_tok}\npath = C:\\Users\\Administrator\\secret.txt\n"),
         )
         .unwrap();
-        Command::new("git").args(["add", "leak.txt"]).current_dir(root).output().unwrap();
+        Command::new("git")
+            .args(["add", "leak.txt"])
+            .current_dir(root)
+            .output()
+            .unwrap();
 
         let dirty = run_privacy_audit(root, false).unwrap();
         assert!(!dirty.ok);

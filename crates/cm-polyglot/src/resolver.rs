@@ -68,7 +68,10 @@ pub fn strip_jsonc_comments(raw: &str) -> String {
     re.replace_all(&out, "$1").into_owned()
 }
 
-pub fn load_tsconfig_aliases(ws_root: &Path, report: &PolyglotScanReport) -> HashMap<String, TsPathAliases> {
+pub fn load_tsconfig_aliases(
+    ws_root: &Path,
+    report: &PolyglotScanReport,
+) -> HashMap<String, TsPathAliases> {
     let mut map = HashMap::new();
     for z in &report.zones {
         let Some(ts_rel) = &z.tsconfig_path else {
@@ -90,7 +93,8 @@ pub fn load_tsconfig_aliases(ws_root: &Path, report: &PolyglotScanReport) -> Has
                     .unwrap_or(".");
                 let base_url = normalize_lexically(&zone_dir.join(base_rel));
                 let mut mappings = Vec::new();
-                if let Some(paths_obj) = co.and_then(|c| c.get("paths")).and_then(Value::as_object) {
+                if let Some(paths_obj) = co.and_then(|c| c.get("paths")).and_then(Value::as_object)
+                {
                     for (pat, targets) in paths_obj {
                         let Some(first_target) = targets
                             .as_array()
@@ -190,7 +194,9 @@ pub fn resolve_import_target(
     report: &PolyglotScanReport,
     ts_aliases: &HashMap<String, TsPathAliases>,
 ) -> Option<String> {
-    let spec = specifier.trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+    let spec = specifier
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'' || c == '`');
     if spec.is_empty() {
         return None;
     }
@@ -208,7 +214,10 @@ pub fn resolve_import_target(
         .unwrap_or_else(|| ws_root.to_path_buf());
 
     match lang {
-        BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::JavaScript | BuiltinLang::WebSfc => {
+        BuiltinLang::TypeScript
+        | BuiltinLang::Tsx
+        | BuiltinLang::JavaScript
+        | BuiltinLang::WebSfc => {
             if spec.starts_with("./") || spec.starts_with("../") || spec == "." || spec == ".." {
                 let cand = normalize_lexically(&caller_dir.join(spec));
                 return probe_js_ts_candidate(ws_root, &cand);
@@ -249,7 +258,11 @@ pub fn resolve_import_target(
                     base.pop();
                 }
                 let rest = spec[leading_dots..].replace('.', "/");
-                let target_base = if rest.is_empty() { base } else { base.join(rest) };
+                let target_base = if rest.is_empty() {
+                    base
+                } else {
+                    base.join(rest)
+                };
                 for cand in [
                     target_base.with_extension("py"),
                     target_base.join("__init__.py"),
@@ -283,7 +296,10 @@ pub fn resolve_import_target(
             let base = if let Some(rest) = spec.strip_prefix("crate::") {
                 src_dir.join(rest.replace("::", "/"))
             } else if let Some(rest) = spec.strip_prefix("super::") {
-                caller_dir.parent().unwrap_or(caller_dir).join(rest.replace("::", "/"))
+                caller_dir
+                    .parent()
+                    .unwrap_or(caller_dir)
+                    .join(rest.replace("::", "/"))
             } else if let Some(rest) = spec.strip_prefix("self::") {
                 caller_dir.join(rest.replace("::", "/"))
             } else {
@@ -316,7 +332,11 @@ pub fn resolve_import_target(
             None
         }
         BuiltinLang::C | BuiltinLang::Cpp => {
-            for base in [caller_dir.to_path_buf(), zone_root.join("include"), zone_root.join("src")] {
+            for base in [
+                caller_dir.to_path_buf(),
+                zone_root.join("include"),
+                zone_root.join("src"),
+            ] {
                 let cand = normalize_lexically(&base.join(spec));
                 if let Some(rel) = to_ws_rel(ws_root, &cand) {
                     return Some(rel);
@@ -326,7 +346,11 @@ pub fn resolve_import_target(
         }
         BuiltinLang::Java => {
             let rel_java = format!("{}.java", spec.replace('.', "/"));
-            for base in [zone_root.join("src/main/java"), zone_root.join("src"), zone_root] {
+            for base in [
+                zone_root.join("src/main/java"),
+                zone_root.join("src"),
+                zone_root,
+            ] {
                 let cand = base.join(&rel_java);
                 if let Some(rel) = to_ws_rel(ws_root, &cand) {
                     return Some(rel);

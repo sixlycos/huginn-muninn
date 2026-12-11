@@ -52,8 +52,10 @@ pub fn record_ai_file_snapshot(cm_home: &Path, canon_file: &str, content: &str) 
     }
     let hash = blake3::hash(content.as_bytes()).to_hex().to_string();
     let capped: String = content.chars().take(24_000).collect();
-    data.entries
-        .insert(canon_file.to_string(), (hash, capped, Utc::now().timestamp()));
+    data.entries.insert(
+        canon_file.to_string(),
+        (hash, capped, Utc::now().timestamp()),
+    );
     fs::write(&ledger_path, serde_json::to_string(&data)?)?;
     Ok(())
 }
@@ -100,8 +102,10 @@ pub fn observe_human_edit_for_candidate(
     let added_good: Vec<&str> = disk_lines.difference(&ai_lines).copied().take(3).collect();
 
     // Update stored hash so we don't double-count
-    data.entries
-        .insert(canon_file.to_string(), (disk_hash, disk_content.chars().take(24_000).collect(), now));
+    data.entries.insert(
+        canon_file.to_string(),
+        (disk_hash, disk_content.chars().take(24_000).collect(), now),
+    );
     let _ = fs::write(&ledger_path, serde_json::to_string(&data)?);
 
     if removed_bad.is_empty() || added_good.is_empty() {
@@ -164,7 +168,8 @@ pub fn observe_human_edit_for_candidate(
 }
 
 fn extract_distinctive_call(bad_code: &str, good_code: &str) -> Option<String> {
-    let dotted_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*\(").ok()?;
+    let dotted_re =
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\s*\(").ok()?;
     for cap in dotted_re.captures_iter(bad_code) {
         let callee = cap.get(1)?.as_str();
         if callee.len() >= 6 && !good_code.contains(callee) {
@@ -217,7 +222,10 @@ pub fn approve_candidate(
         when_file_mentions: Vec::new(),
         unless_file_contains: Vec::new(),
         severity: "warning".to_string(),
-        message: format!("Avoid `{}` (approved from your manual edits).", cand.bad_call),
+        message: format!(
+            "Avoid `{}` (approved from your manual edits).",
+            cand.bad_call
+        ),
         suggest_fix: (!cand.replacement_hint.is_empty()).then(|| cand.replacement_hint.clone()),
         enabled: true,
     };

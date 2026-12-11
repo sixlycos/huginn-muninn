@@ -42,7 +42,13 @@ fn link_dir(src: &Path, dst: &Path) -> Result<()> {
     #[cfg(windows)]
     {
         let out = Command::new("cmd")
-            .args(["/C", "mklink", "/J", &dst.to_string_lossy(), &src.to_string_lossy()])
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &dst.to_string_lossy(),
+                &src.to_string_lossy(),
+            ])
             .output()?;
         if !out.status.success() {
             bail!("mklink /J failed");
@@ -76,11 +82,21 @@ fn unlink_dir(p: &Path) -> Result<()> {
 pub fn start_sandbox(cwd: &Path, name: &str, cm_home: &Path) -> Result<SandboxManifest> {
     let clean: String = name
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect::<String>()
         .trim_matches('-')
         .to_string();
-    let clean = if clean.is_empty() { "trial".to_string() } else { clean };
+    let clean = if clean.is_empty() {
+        "trial".to_string()
+    } else {
+        clean
+    };
     let now = Utc::now().timestamp();
     let short = &blake3::hash(format!("{}:{clean}:{now}", cwd.display()).as_bytes()).to_hex()[..8];
     let id = format!("sbx-{clean}-{short}");
@@ -143,7 +159,10 @@ pub fn start_sandbox(cwd: &Path, name: &str, cm_home: &Path) -> Result<SandboxMa
         junctions,
         created_at: now,
     };
-    fs::write(mf_dir.join(format!("{id}.json")), serde_json::to_string_pretty(&mf)?)?;
+    fs::write(
+        mf_dir.join(format!("{id}.json")),
+        serde_json::to_string_pretty(&mf)?,
+    )?;
     Ok(mf)
 }
 
@@ -152,7 +171,10 @@ fn copy_filtered(src: &Path, dst: &Path, junctions: &mut Vec<String>) -> Result<
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let ns = entry.file_name().to_string_lossy().to_string();
-        if matches!(ns.as_str(), ".git" | ".next" | ".cm" | ".raven" | "__pycache__") {
+        if matches!(
+            ns.as_str(),
+            ".git" | ".next" | ".cm" | ".raven" | "__pycache__"
+        ) {
             continue;
         }
         let sp = entry.path();
@@ -191,19 +213,28 @@ pub fn list_sandboxes(cm_home: &Path) -> Result<Vec<SandboxManifest>> {
 }
 
 pub fn load_sandbox(id: &str, cm_home: &Path) -> Result<SandboxManifest> {
-    let p = sandboxes_dir(cm_home).join("manifests").join(format!("{id}.json"));
+    let p = sandboxes_dir(cm_home)
+        .join("manifests")
+        .join(format!("{id}.json"));
     let raw = fs::read_to_string(&p).with_context(|| format!("Sandbox `{id}` not found"))?;
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn hash_tree(base: &Path, cur: &Path, skip: &[String], out: &mut BTreeMap<String, String>) -> Result<()> {
+fn hash_tree(
+    base: &Path,
+    cur: &Path,
+    skip: &[String],
+    out: &mut BTreeMap<String, String>,
+) -> Result<()> {
     if !cur.exists() {
         return Ok(());
     }
     for e in fs::read_dir(cur)?.flatten() {
         let ns = e.file_name().to_string_lossy().to_string();
-        if matches!(ns.as_str(), ".git" | ".next" | ".cm" | ".raven" | "__pycache__")
-            || SHARED_DIRS.contains(&ns.as_ref())
+        if matches!(
+            ns.as_str(),
+            ".git" | ".next" | ".cm" | ".raven" | "__pycache__"
+        ) || SHARED_DIRS.contains(&ns.as_ref())
             || skip.contains(&ns)
         {
             continue;
@@ -216,7 +247,11 @@ fn hash_tree(base: &Path, cur: &Path, skip: &[String], out: &mut BTreeMap<String
         if meta.is_dir() {
             hash_tree(base, &p, skip, out)?;
         } else if meta.is_file() {
-            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
             let h = blake3::hash(&fs::read(&p)?).to_hex().to_string();
             out.insert(rel, h);
         }
@@ -227,8 +262,18 @@ fn hash_tree(base: &Path, cur: &Path, skip: &[String], out: &mut BTreeMap<String
 pub fn diff_sandbox(id: &str, cm_home: &Path) -> Result<SandboxDiff> {
     let mf = load_sandbox(id, cm_home)?;
     let (mut src_m, mut sbx_m) = (BTreeMap::new(), BTreeMap::new());
-    hash_tree(Path::new(&mf.source_root), Path::new(&mf.source_root), &mf.junctions, &mut src_m)?;
-    hash_tree(Path::new(&mf.sandbox_path), Path::new(&mf.sandbox_path), &mf.junctions, &mut sbx_m)?;
+    hash_tree(
+        Path::new(&mf.source_root),
+        Path::new(&mf.source_root),
+        &mf.junctions,
+        &mut src_m,
+    )?;
+    hash_tree(
+        Path::new(&mf.sandbox_path),
+        Path::new(&mf.sandbox_path),
+        &mf.junctions,
+        &mut sbx_m,
+    )?;
 
     let mut added = Vec::new();
     let mut modified = Vec::new();
@@ -245,7 +290,12 @@ pub fn diff_sandbox(id: &str, cm_home: &Path) -> Result<SandboxDiff> {
             deleted.push(k.clone());
         }
     }
-    Ok(SandboxDiff { id: mf.id, added, modified, deleted })
+    Ok(SandboxDiff {
+        id: mf.id,
+        added,
+        modified,
+        deleted,
+    })
 }
 
 pub fn apply_sandbox(id: &str, cm_home: &Path) -> Result<SandboxDiff> {
@@ -274,12 +324,23 @@ pub fn abort_sandbox(id: &str, cm_home: &Path) -> Result<()> {
     }
     if mf.is_git_worktree {
         let _ = Command::new("git")
-            .args(["-C", &mf.source_root, "worktree", "remove", "--force", &mf.sandbox_path])
+            .args([
+                "-C",
+                &mf.source_root,
+                "worktree",
+                "remove",
+                "--force",
+                &mf.sandbox_path,
+            ])
             .output();
     }
     if sbx_r.exists() {
         fs::remove_dir_all(sbx_r)?;
     }
-    let _ = fs::remove_file(sandboxes_dir(cm_home).join("manifests").join(format!("{id}.json")));
+    let _ = fs::remove_file(
+        sandboxes_dir(cm_home)
+            .join("manifests")
+            .join(format!("{id}.json")),
+    );
     Ok(())
 }

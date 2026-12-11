@@ -21,7 +21,10 @@ pub fn compile_code_pattern(template: &str) -> Option<Regex> {
     let chars: Vec<char> = trimmed.chars().collect();
     let len = chars.len();
 
-    if chars.first().is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+    if chars
+        .first()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+    {
         regex_buf.push_str(r"\b");
     }
 
@@ -34,7 +37,10 @@ pub fn compile_code_pattern(template: &str) -> Option<Regex> {
             continue;
         }
         // Single expression metavariable `$IDENT`
-        if chars[i] == '$' && i + 1 < len && (chars[i + 1].is_ascii_uppercase() || chars[i + 1] == '_') {
+        if chars[i] == '$'
+            && i + 1 < len
+            && (chars[i + 1].is_ascii_uppercase() || chars[i + 1] == '_')
+        {
             i += 1;
             while i < len && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
                 i += 1;
@@ -50,7 +56,10 @@ pub fn compile_code_pattern(template: &str) -> Option<Regex> {
             continue;
         }
         let ch = chars[i];
-        if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '.' | '+' | '*' | '?' | '^' | '$' | '|' | '\\') {
+        if matches!(
+            ch,
+            '(' | ')' | '[' | ']' | '{' | '}' | '.' | '+' | '*' | '?' | '^' | '$' | '|' | '\\'
+        ) {
             regex_buf.push('\\');
             regex_buf.push(ch);
             if matches!(ch, '(' | ',') {
@@ -201,7 +210,12 @@ pub fn check_file_with_parsed(
     diags
 }
 
-pub fn check_file(path: &Path, rel_path: &str, raw_source: &str, rules: &[RuleSpec]) -> Vec<DiagnosticItem> {
+pub fn check_file(
+    path: &Path,
+    rel_path: &str,
+    raw_source: &str,
+    rules: &[RuleSpec],
+) -> Vec<DiagnosticItem> {
     let parsed = parse_and_mask(path, raw_source);
     check_file_with_parsed(rel_path, raw_source, &parsed, rules)
 }

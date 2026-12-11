@@ -66,9 +66,23 @@ impl BuiltinLang {
         }
         match self {
             Self::TypeScript => matches!(f.as_str(), "typescript" | "ts" | "ts/js" | "js/ts"),
-            Self::Tsx => matches!(f.as_str(), "tsx" | "typescript" | "ts" | "javascript" | "js" | "ts/js" | "js/ts"),
+            Self::Tsx => matches!(
+                f.as_str(),
+                "tsx" | "typescript" | "ts" | "javascript" | "js" | "ts/js" | "js/ts"
+            ),
             Self::JavaScript => matches!(f.as_str(), "javascript" | "js" | "ts/js" | "js/ts"),
-            Self::WebSfc => matches!(f.as_str(), "sfc" | "vue" | "svelte" | "astro" | "typescript" | "ts" | "javascript" | "js" | "ts/js"),
+            Self::WebSfc => matches!(
+                f.as_str(),
+                "sfc"
+                    | "vue"
+                    | "svelte"
+                    | "astro"
+                    | "typescript"
+                    | "ts"
+                    | "javascript"
+                    | "js"
+                    | "ts/js"
+            ),
             Self::Python => matches!(f.as_str(), "python" | "py"),
             Self::Rust => matches!(f.as_str(), "rust" | "rs"),
             Self::Go => matches!(f.as_str(), "go" | "golang"),
