@@ -28,10 +28,6 @@ use cm_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
 use cm_timeline::sandbox::{
     abort_sandbox, apply_sandbox, diff_sandbox, list_sandboxes, start_sandbox,
 };
-use cm_web::cdp_ui::{capture_ui_dual_viewport, discover_local_chromium};
-use cm_web::server::{
-    is_port_open, kill_process_tree, probe_http, spawn_dev_command, wait_server_ready_fast_fail,
-};
 use muninn_recorder::git_store::discover_git_repo;
 use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
 use serde_json::json;
@@ -67,11 +63,6 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
   cm sandbox <start|list|diff|apply|abort> [name|id]
-
-WEB, VISUAL & DELIVERY VERIFICATION (0 Python · 0 Playwright):
-  cm server [/route] [--port N] [--cmd \"...\"] [--seo] [--ui]
-  cm ui <url_or_route> [--before|--after] [--port N]
-  cm http <url...> [--seo]
   cm ship [-m \"commit msg\"] [--dry-run] [--fast]   (Local commit only — NEVER touches `git push`)
 
 RULES, LANGUAGES & CROSS-ADE HANDOFF:
@@ -880,159 +871,6 @@ fn run() -> Result<i32> {
             Ok(0)
         }
 
-        "http" => {
-            let with_seo = rest.iter().any(|a| a == "--seo");
-            let urls: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
-            if urls.is_empty() {
-                bail!("Usage: cm http <url...> [--seo]");
-            }
-            let mut all_ok = true;
-            let mut reports = Vec::new();
-            for u in urls {
-                let rep = probe_http(u, with_seo);
-                if !rep.ok {
-                    all_ok = false;
-                }
-                reports.push(rep);
-            }
-            println!("{}", serde_json::to_string_pretty(&reports)?);
-            Ok(if all_ok { 0 } else { 1 })
-        }
-
-        "ui" => {
-            let allow_err = rest.iter().any(|a| a == "--allow-http-errors");
-            let mode = if rest.iter().any(|a| a == "--before") {
-                "before"
-            } else if rest.iter().any(|a| a == "--after") {
-                "after"
-            } else {
-                "single"
-            };
-            let mut port = 3000u16;
-            let mut target_arg: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                if rest[i] == "--port" && i + 1 < rest.len() {
-                    port = rest[i + 1].parse().unwrap_or(3000);
-                    i += 2;
-                } else if !rest[i].starts_with('-') && target_arg.is_none() {
-                    target_arg = Some(rest[i].clone());
-                    i += 1;
-                } else {
-                    i += 1;
-                }
-            }
-            let raw_target = target_arg.unwrap_or_else(|| "/".to_string());
-            let url = if raw_target.starts_with("http://") || raw_target.starts_with("https://") {
-                raw_target
-            } else {
-                let r = if raw_target.starts_with('/') {
-                    raw_target
-                } else {
-                    format!("/{raw_target}")
-                };
-                format!("http://127.0.0.1:{port}{r}")
-            };
-
-            let rep = capture_ui_dual_viewport(&url, mode, &ws_root, allow_err)?;
-            println!("{}", serde_json::to_string_pretty(&rep)?);
-            Ok(if rep.ok { 0 } else { 1 })
-        }
-
-        "server" => {
-            let mut port = 3000u16;
-            let mut route = "/".to_string();
-            let mut custom_cmd: Option<String> = None;
-            let mut with_seo = false;
-            let mut with_ui = false;
-            let mut ui_mode = "single";
-
-            let mut i = 0;
-            while i < rest.len() {
-                match rest[i].as_str() {
-                    "--port" if i + 1 < rest.len() => {
-                        port = rest[i + 1].parse().unwrap_or(3000);
-                        i += 2;
-                    }
-                    "--cmd" if i + 1 < rest.len() => {
-                        custom_cmd = Some(rest[i + 1].clone());
-                        i += 2;
-                    }
-                    "--seo" => {
-                        with_seo = true;
-                        i += 1;
-                    }
-                    "--ui" => {
-                        with_ui = true;
-                        i += 1;
-                    }
-                    "--before" => {
-                        ui_mode = "before";
-                        i += 1;
-                    }
-                    "--after" => {
-                        ui_mode = "after";
-                        i += 1;
-                    }
-                    arg if !arg.starts_with('-') => {
-                        route = arg.to_string();
-                        i += 1;
-                    }
-                    _ => i += 1,
-                }
-            }
-
-            let reused = is_port_open(port);
-            let mut spawned = if reused {
-                None
-            } else {
-                let dev_cmd = custom_cmd
-                    .or_else(|| {
-                        scan_workspace_topology(&ws_root)
-                            .zones
-                            .into_iter()
-                            .find_map(|z| z.dev_cmd)
-                    })
-                    .context(
-                        "Port is closed and no `--cmd` or auto-sensed dev script was found.",
-                    )?;
-                Some(spawn_dev_command(&ws_root, &dev_cmd)?)
-            };
-
-            let ready = wait_server_ready_fast_fail(port, &route, spawned.as_mut(), 45);
-            let ok = ready.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-            let url = format!(
-                "http://127.0.0.1:{port}{}",
-                if route.starts_with('/') {
-                    route.clone()
-                } else {
-                    format!("/{route}")
-                }
-            );
-
-            let seo_rep = (ok && with_seo).then(|| probe_http(&url, true));
-            let ui_rep = if ok && with_ui {
-                Some(capture_ui_dual_viewport(&url, ui_mode, &ws_root, false)?)
-            } else {
-                None
-            };
-
-            if let Some(child) = spawned {
-                kill_process_tree(child.id());
-            }
-
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "reused_existing_port": reused,
-                    "ready": ready,
-                    "http": seo_rep,
-                    "ui": ui_rep,
-                }))?
-            );
-            Ok(if ok { 0 } else { 1 })
-        }
-
         "ship" => {
             let dry_run = rest.iter().any(|a| a == "--dry-run");
             let fast = rest.iter().any(|a| a == "--fast");
@@ -1206,19 +1044,12 @@ fn run() -> Result<i32> {
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success());
-            let browser = discover_local_chromium();
             let rules = load_effective_rules(&cm_home, Some(&ws_root));
             println!("cm doctor v{}:", env!("CARGO_PKG_VERSION"));
-            println!("  • Binary        : single pure-Rust executable (0 Python, 0 Playwright, 0 resident daemon)");
+            println!("  • Binary        : single pure-Rust executable (0 Python, 0 resident daemon, 100% offline)");
             println!(
                 "  • Git CLI       : {}",
                 if git_ok { "OK" } else { "MISSING" }
-            );
-            println!(
-                "  • CDP Browser   : {}",
-                browser
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "Not found (set CM_BROWSER_BIN for `cm ui`)".to_string())
             );
             println!("  • Global Home   : {}", cm_home.display());
             println!("  • Active Rules  : {}", rules.len());
