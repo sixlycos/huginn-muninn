@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "muninn-panel",
   "name": "雾尼 Muninn",
-  "version": "8.0.0",
-  "description": "Huginn & Muninn v3 侧边栏操作台：查看自动代码检查规则、每轮节省的 Token、最近提交验收记录，以及零额度拍板决策与划掉待办。",
+  "version": "4.0.0",
+  "description": "只读展示当前 worktree 的真实状态：外部改动、未清除失败命令、最近改前拦截记录、同仓兄弟 worktree 并行编辑提醒与新会话黑匣子预览（数据直接来自 `cm status --json`）。",
   "engines": {
     "orca": ">=1.4.259"
   },
@@ -23,11 +23,7 @@
     "commands": [
       {
         "id": "muninn.refresh",
-        "title": "雾尼：刷新记忆状态"
-      },
-      {
-        "id": "muninn.curateNow",
-        "title": "雾尼：立即触发一次记忆整理"
+        "title": "雾尼：刷新当前 worktree 状态"
       }
     ],
     "events": [
@@ -38,10 +34,10 @@
     "statusBarItems": [
       {
         "id": "muninn-status",
-        "text": "雾尼",
+        "text": "Muninn",
         "icon": "book",
         "tone": "neutral",
-        "tooltip": "雾尼记忆系统状态（点击刷新）",
+        "tooltip": "当前 worktree 外部改动与失败命令状态（点击刷新）",
         "command": "muninn.refresh"
       }
     ]
@@ -49,12 +45,6 @@
   "capabilities": [
     {
       "kind": "workspace:read"
-    },
-    {
-      "kind": "workspace:write"
-    },
-    {
-      "kind": "agent:launch"
     },
     {
       "kind": "storage:own"

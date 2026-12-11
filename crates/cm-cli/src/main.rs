@@ -4,6 +4,7 @@ mod handoff;
 mod hook;
 mod init;
 mod privacy;
+mod status;
 
 use std::env;
 use std::fs;
@@ -36,12 +37,13 @@ use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
 use serde_json::json;
 
 use crate::handoff::{
-    add_note, build_panel_snapshot_json, clear_handoff, current_git_branch, find_notes,
-    read_active_handoff, write_handoff_note,
+    add_note, clear_handoff, current_git_branch, find_notes, read_active_handoff,
+    write_handoff_note,
 };
 use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
 use crate::privacy::run_privacy_audit;
+use crate::status::{build_worktree_status, format_worktree_status_human};
 
 fn print_help() {
     println!(
@@ -59,7 +61,8 @@ SETUP & UNIVERSAL EDITOR INTEGRATION:
 
 DAILY DEVELOPMENT & INSTANT UNDO:
   cm brief [paths...]          Polyglot sub-project map, exports, proven callers & branch handoff
-  cm check [files...] [--fast] Run rule checks, 0%-false-positive caller checks & sub-project checks
+  cm status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
+  cm check [files...] [--fast] Run rule checks, caller checks & sub-project checks
   cm undo [steps|cp-id]        Revert working tree via shadow Git index (auto-saves live edits onto redo stack)
   cm redo                      Restore working tree state saved before `cm undo`
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
@@ -1185,19 +1188,28 @@ fn run() -> Result<i32> {
             Ok(if rep.ok { 0 } else { 1 })
         }
 
-        "panel" => {
-            let mut ws_path = String::new();
+        "status" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let mut target_path: Option<PathBuf> = None;
             let mut i = 0;
             while i < rest.len() {
                 if rest[i] == "--path" && i + 1 < rest.len() {
-                    ws_path = rest[i + 1].clone();
+                    let p = rest[i + 1].trim();
+                    if !p.is_empty() {
+                        target_path = Some(PathBuf::from(p));
+                    }
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
-            let snap = build_panel_snapshot_json(&cm_home, &ws_path);
-            println!("{}", serde_json::to_string(&snap)?);
+            let effective_path = target_path.unwrap_or_else(|| cwd.clone());
+            let rep = build_worktree_status(&effective_path);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!("{}", format_worktree_status_human(&rep));
+            }
             Ok(0)
         }
 

@@ -751,6 +751,14 @@ pub fn build_session_blackbox(
         .map(|(_, harness, rel)| format!("{rel} ({harness})"))
         .collect();
 
+    assemble_blackbox(top_ext, top_fail, top_recent)
+}
+
+fn assemble_blackbox(
+    top_ext: Vec<String>,
+    top_fail: Option<String>,
+    top_recent: Vec<String>,
+) -> Option<String> {
     if top_ext.is_empty() && top_fail.is_none() && top_recent.is_empty() {
         return None;
     }
@@ -796,4 +804,236 @@ pub fn build_session_blackbox(
     }
     let out = lines.join("\n");
     Some(truncate_chars(&out, BLACKBOX_MAX_CHARS))
+}
+
+// ============================================================================
+// 4.2a Read-only worktree status collector (`cm status --json [--path <wt>]`)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExternalChangeStatus {
+    pub path: String,
+    pub ranges: Vec<String>,
+    pub snippet: String,
+    pub last_ai_harness: String,
+    pub last_ai_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenFailureStatus {
+    pub command: String,
+    pub exit_code: i32,
+    pub occurrences: u32,
+    pub stderr_tail: Vec<String>,
+    pub harness: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RecentDenialStatus {
+    pub session_id: String,
+    pub path: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct CochangeStatsStatus {
+    pub tracked_pairs: usize,
+    pub reminded_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UncommittedWriteStatus {
+    pub path: String,
+    pub harness: String,
+    pub branch: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorktreeStatusReport {
+    pub schema_version: u32,
+    pub version: String,
+    pub updated_at: i64,
+    pub workspace_path: String,
+    pub is_git_repo: bool,
+    pub branch: Option<String>,
+    pub worktree_name: Option<String>,
+    pub blackbox_preview: Option<String>,
+    pub external_changes: Vec<ExternalChangeStatus>,
+    pub open_failures: Vec<OpenFailureStatus>,
+    pub recent_denials: Vec<RecentDenialStatus>,
+    pub cochange_stats: CochangeStatsStatus,
+    pub uncommitted_ai_writes: Vec<UncommittedWriteStatus>,
+    pub sibling_worktrees: Vec<SiblingWorktreeEdit>,
+}
+
+/// Strictly read-only worktree status snapshot for `cm status --json` and Orca sidebar.
+/// Never mutates `writes.json`, `delivered.json`, `failures.json`, or `cochange.bin`.
+pub fn collect_worktree_status(
+    repo: &GitRepoPaths,
+    version: &str,
+    now_ts: i64,
+) -> WorktreeStatusReport {
+    let (cur_head_opt, branch_raw) = read_head_and_branch(repo);
+    let branch = (!branch_raw.is_empty()).then_some(branch_raw);
+    let worktree_name = repo
+        .repo_top
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty());
+
+    let writes = WritesLedger::load(repo);
+    let stale_wiped = writes
+        .entries
+        .values()
+        .max_by_key(|e| e.at)
+        .is_some_and(|latest| {
+            let stale_72h = now_ts - latest.at >= STALE_LEDGER_TTL_SECS;
+            let head_moved = cur_head_opt
+                .as_deref()
+                .is_some_and(|h| !latest.head_oid.is_empty() && h != latest.head_oid);
+            stale_72h && head_moved
+        });
+
+    let mut external_changes = Vec::new();
+    let mut uncommitted_ai_writes = Vec::new();
+    let mut ext_preview_items: Vec<(i64, String)> = Vec::new();
+    let mut recent_preview_items: Vec<(i64, String, String)> = Vec::new();
+
+    if !stale_wiped {
+        for (rel, entry) in &writes.entries {
+            let full = repo.repo_top.join(rel);
+            let Ok(disk) = fs::read(&full) else {
+                continue;
+            };
+            if let Some(head_bytes) = read_head_file_blob(repo, rel) {
+                if disk == head_bytes || normalize_lf(&disk) == normalize_lf(&head_bytes) {
+                    continue;
+                }
+            }
+            match classify_drift(rel, &disk, entry, repo) {
+                Drift::GitOp => continue,
+                Drift::External(hunks) if !hunks.is_empty() => {
+                    let ranges: Vec<String> = hunks.iter().map(format_hunk_range).collect();
+                    let snippet = truncate_chars(&hunks[0].first_line, 100);
+                    ext_preview_items.push((
+                        entry.at,
+                        format!(
+                            "- Ext `{rel}` {}: {}",
+                            ranges[0],
+                            truncate_chars(&hunks[0].first_line, 60)
+                        ),
+                    ));
+                    external_changes.push(ExternalChangeStatus {
+                        path: rel.clone(),
+                        ranges,
+                        snippet,
+                        last_ai_harness: entry.harness.clone(),
+                        last_ai_at: entry.at,
+                    });
+                }
+                _ => {
+                    recent_preview_items.push((entry.at, entry.harness.clone(), rel.clone()));
+                }
+            }
+            uncommitted_ai_writes.push(UncommittedWriteStatus {
+                path: rel.clone(),
+                harness: entry.harness.clone(),
+                branch: entry.branch.clone(),
+                at: entry.at,
+            });
+        }
+    }
+
+    external_changes.sort_by(|a, b| {
+        b.last_ai_at
+            .cmp(&a.last_ai_at)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    uncommitted_ai_writes.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+
+    let mut failures = FailuresLedger::load(repo);
+    let _ = prune_stale_failures(repo, &mut failures, now_ts);
+    let mut open_failures: Vec<OpenFailureStatus> = failures
+        .entries
+        .values()
+        .map(|f| OpenFailureStatus {
+            command: f.command.clone(),
+            exit_code: f.exit_code,
+            occurrences: f.occurrences,
+            stderr_tail: f.stderr_tail.clone(),
+            harness: f.harness.clone(),
+            at: f.at,
+        })
+        .collect();
+    open_failures.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.command.cmp(&b.command)));
+
+    let delivered = DeliveredLedger::load(repo);
+    let mut recent_denials: Vec<RecentDenialStatus> = delivered
+        .denied_once
+        .iter()
+        .filter_map(|(k, &at)| {
+            let mut parts = k.splitn(3, '|');
+            let session_id = parts.next()?.to_string();
+            let path = parts.next()?.to_string();
+            Some(RecentDenialStatus {
+                session_id,
+                path,
+                at,
+            })
+        })
+        .collect();
+    recent_denials.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
+    recent_denials.truncate(10);
+
+    let tracked_pairs = crate::cochange::CochangeCache::load(repo)
+        .map(|c| c.partners.values().map(Vec::len).sum::<usize>() / 2)
+        .unwrap_or(0);
+    let cochange_stats = CochangeStatsStatus {
+        tracked_pairs,
+        reminded_count: delivered.cochange_reminded.len(),
+    };
+
+    let sibling_worktrees = list_sibling_worktree_edits(repo, now_ts);
+
+    ext_preview_items.sort_by(|a, b| b.0.cmp(&a.0));
+    let top_ext: Vec<String> = ext_preview_items
+        .into_iter()
+        .take(3)
+        .map(|(_, s)| s)
+        .collect();
+    let top_fail: Option<String> = open_failures.first().map(|f| {
+        let err_line = f
+            .stderr_tail
+            .last()
+            .map(|s| truncate_chars(s, 80))
+            .unwrap_or_else(|| format!("exit {}", f.exit_code));
+        let cmd_short = truncate_chars(&f.command, 60);
+        format!("- Fail({}x) `{cmd_short}`: {err_line}", f.occurrences)
+    });
+    recent_preview_items.sort_by(|a, b| b.0.cmp(&a.0));
+    let top_recent: Vec<String> = recent_preview_items
+        .into_iter()
+        .take(5)
+        .map(|(_, harness, rel)| format!("{rel} ({harness})"))
+        .collect();
+    let blackbox_preview = assemble_blackbox(top_ext, top_fail, top_recent);
+
+    WorktreeStatusReport {
+        schema_version: 1,
+        version: version.to_string(),
+        updated_at: now_ts,
+        workspace_path: repo.repo_top.to_string_lossy().replace('\\', "/"),
+        is_git_repo: true,
+        branch,
+        worktree_name,
+        blackbox_preview,
+        external_changes,
+        open_failures,
+        recent_denials,
+        cochange_stats,
+        uncommitted_ai_writes,
+        sibling_worktrees,
+    }
 }

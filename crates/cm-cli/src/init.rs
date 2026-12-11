@@ -289,12 +289,17 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
     let cmd_for = |ev: &str| format!("\"{cm_bin}\" hook {harness} --event {ev}");
 
     if harness == "antigravity" {
-        root["hooks"]["PreInvocation"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("PreInvocation") }] }]);
-        root["hooks"]["PreToolUse"] = json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
-        root["hooks"]["PostToolUse"] = json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
-        root["hooks"]["Stop"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+        // Antigravity `hooks.json` uses named top-level hook groups that merge sequentially
+        // (preserving existing sibling groups such as `orca-status`).
+        // SessionStart / PreInvocation / Stop are flat handler arrays; PreToolUse / PostToolUse are matcher-grouped.
+        root["muninn"] = json!({
+            "enabled": true,
+            "SessionStart": [{ "type": "command", "command": cmd_for("SessionStart"), "timeout": 10 }],
+            "PreInvocation": [{ "type": "command", "command": cmd_for("PreInvocation"), "timeout": 10 }],
+            "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse"), "timeout": 10 }] }],
+            "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse"), "timeout": 10 }] }],
+            "Stop": [{ "type": "command", "command": cmd_for("Stop"), "timeout": 10 }]
+        });
     } else if harness == "claude" {
         root["hooks"]["SessionStart"] =
             json!([{ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }]);
@@ -441,5 +446,48 @@ mod tests {
         std::fs::write(&legacy_file, r#"{"entries":{}}"#).unwrap();
         run_uninstall(ws.path(), Some(home.path()), &["--all".to_string()]).unwrap();
         assert!(!legacy_file.exists());
+    }
+
+    #[test]
+    fn init_antigravity_preserves_orca_status_and_writes_named_flat_and_grouped_hooks() {
+        let ws = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let agy_dir = home.path().join(".gemini/config");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let hooks_file = agy_dir.join("hooks.json");
+        let existing_orca = serde_json::json!({
+            "orca-status": {
+                "PreInvocation": [{ "type": "command", "command": "orca-pre-inv", "timeout": 30 }],
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "orca-pre-tool", "timeout": 30 }] }]
+            }
+        });
+        let before_str = serde_json::to_string_pretty(&existing_orca).unwrap();
+        std::fs::write(&hooks_file, &before_str).unwrap();
+
+        let _ = run_init(
+            ws.path(),
+            home.path(),
+            &InitOptions {
+                antigravity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&hooks_file).unwrap()).unwrap();
+        assert_eq!(
+            after["orca-status"], existing_orca["orca-status"],
+            "`orca-status` hook group MUST remain completely untouched"
+        );
+        assert!(after["muninn"]["SessionStart"][0]["command"].is_string());
+        assert!(after["muninn"]["PreInvocation"][0]["command"].is_string());
+        assert_eq!(after["muninn"]["PreToolUse"][0]["matcher"], "*");
+        assert!(after["muninn"]["PreToolUse"][0]["hooks"][0]["command"].is_string());
+        assert!(after.get("hooks").is_none());
+
+        // Uninstall restores original hooks.json byte-for-byte
+        run_uninstall(ws.path(), Some(home.path()), &["--antigravity".to_string()]).unwrap();
+        assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), before_str);
     }
 }
