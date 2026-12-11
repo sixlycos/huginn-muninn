@@ -66,7 +66,28 @@ const SAMPLE_SNAP: MuninnSnapshot = {
       repeats: 2,
       description: '示例'
     }
-  ]
+  ],
+  raven_kernel: {
+    version: '3.0.0',
+    daemon_online: true,
+    active_spinal_rules: 6,
+    retired_prompt_cards: 2,
+    saved_prompt_tokens: 930,
+    total_spinal_hits: 3,
+    captured_human_overrides: 1,
+    active_sandboxes: 0,
+    recent_capsules: [
+      {
+        capsule_id: 'cap-1796950000-a1b2c3d4',
+        created_at: 1796950000,
+        repo_root: '/workspace/demo-app',
+        touched_count: 5,
+        passed: true,
+        commit: '9f8e7d6',
+        summary: 'Shipped 5 verified files in commit 9f8e7d6 (2 checks green)'
+      }
+    ]
+  }
 }
 
 test('renders Muninn panel, opens decision console, and supports 2-step dismiss', async () => {

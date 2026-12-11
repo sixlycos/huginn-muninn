@@ -13,7 +13,14 @@ memory/
 **/*.sqlite-wal
 **/*.sqlite-shm
 **/*.lock
+!Cargo.lock
 **/*.holder.json
+**/*.db
+**/*.db-wal
+**/*.db-shm
+.raven/
+/target/
+*.pdb
 
 # Python
 __pycache__/

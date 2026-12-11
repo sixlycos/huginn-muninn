@@ -50,6 +50,28 @@ export interface ProjectRow {
   repeat_lessons: { slug: string; title: string; repeats: number; description: string }[]
 }
 
+export interface ProofCapsuleSummary {
+  capsule_id: string
+  created_at: number
+  repo_root: string
+  touched_count: number
+  passed: boolean
+  commit?: string | null
+  summary: string
+}
+
+export interface RavenKernelMetrics {
+  version: string
+  daemon_online: boolean
+  active_spinal_rules: number
+  retired_prompt_cards: number
+  saved_prompt_tokens: number
+  total_spinal_hits: number
+  captured_human_overrides: number
+  active_sandboxes: number
+  recent_capsules: ProofCapsuleSummary[]
+}
+
 export interface MuninnSnapshot {
   ok: boolean
   error?: string
@@ -66,6 +88,7 @@ export interface MuninnSnapshot {
   }
   projects: ProjectRow[]
   repeat_lessons: RepeatLessonItem[]
+  raven_kernel?: RavenKernelMetrics
 }
 
 export interface DetailCard {

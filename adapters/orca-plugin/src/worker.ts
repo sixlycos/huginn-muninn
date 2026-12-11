@@ -86,12 +86,23 @@ const BIN_DIR = resolveBinDir(MEMORY_ROOT)
 const CFG_DIR = path.join(MEMORY_ROOT, '.config')
 
 const WATCH_FILES = [
+  'raven.db-wal',
+  'raven.db',
   'curator-state.json',
   'last-refresh',
   'status.json',
   'projects.json',
   'muninn.json'
 ]
+
+export function resolveRavenExe(platform: NodeJS.Platform = process.platform): string | null {
+  if (process.env.RAVEN_EXE?.trim() && fs.existsSync(process.env.RAVEN_EXE.trim())) {
+    return process.env.RAVEN_EXE.trim()
+  }
+  const binName = platform === 'win32' ? 'rvn.exe' : 'rvn'
+  const cand = path.join(os.homedir(), '.local', 'bin', binName)
+  return fs.existsSync(cand) ? cand : null
+}
 
 export function resolvePythonExe(platform: NodeJS.Platform = process.platform): string {
   if (process.env.MUNINN_PYTHON_EXE?.trim()) {
@@ -331,9 +342,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const mySeq = ++seq
     const wsPath = await resolveCurrentWorkspacePath()
-    const args = ['--status-json']
-    if (wsPath) args.push('--path', wsPath)
-    const res = await runPythonScript('muninn_orca_precheck.py', args, { timeoutMs: 15000 })
+    const rvnExe = resolveRavenExe()
+    let res: { code: number; stdout: string; stderr: string }
+    if (rvnExe) {
+      const rvnArgs = ['panel', 'snapshot']
+      if (wsPath) rvnArgs.push('--path', wsPath)
+      res = await runExe(rvnExe, rvnArgs, { timeoutMs: 8000 })
+    } else {
+      const args = ['--status-json']
+      if (wsPath) args.push('--path', wsPath)
+      res = await runPythonScript('muninn_orca_precheck.py', args, { timeoutMs: 15000 })
+    }
 
     let snap: MuninnSnapshot
     try {
@@ -368,15 +387,20 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function triggerCurateNow(): Promise<ActionResult> {
+    const rvnExe = resolveRavenExe()
+    if (rvnExe) {
+      await runExe(rvnExe, ['rules', 'sync', '--quiet'], { timeoutMs: 8000 })
+      await fetchSnapshot(true)
+    }
     const pre = await runPythonScript('muninn_orca_precheck.py', ['--fast'], { timeoutMs: 15000 })
     if (pre.code === 1) {
       await orca.host
         .call('notifications.show', {
-          title: '雾尼 Muninn',
-          body: '当前所有活跃项目均无待整理日志，无需消耗额度。'
+          title: 'Huginn & Muninn v3',
+          body: '已完成自动检查规则同步与过期笔记清理（0 Token，无需拉起对话）。'
         })
         .catch(() => undefined)
-      return { ok: true, message: '无需整理（0 额度跳过）' }
+      return { ok: true, message: '已同步自动检查规则（0 Token 免打扰）' }
     }
     if (pre.code !== 0) {
       return { ok: false, error: pre.stderr.trim() || `预检失败 (exit ${pre.code})` }

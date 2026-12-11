@@ -353,6 +353,46 @@ export default function MuninnPanel() {
           </Callout>
         ) : null}
 
+        {/* Huginn & Muninn v3.0 自动检查与省流统计 */}
+        {snap.raven_kernel ? (
+          <Card
+            title={`Huginn & Muninn v${snap.raven_kernel.version}`}
+            description={
+              snap.raven_kernel.daemon_online
+                ? '后台实时检查已开启（改完即查 · 0 MCP 占用）'
+                : '按需自动启动（原生单文件 · 0 MCP 占用）'
+            }
+          >
+            <Stack gap="xs">
+              <Row gap="xs" wrap>
+                <Badge tone="success">自动检查规则 {snap.raven_kernel.active_spinal_rules}</Badge>
+                <Badge tone="accent">已转代码检查 {snap.raven_kernel.retired_prompt_cards}</Badge>
+                <Badge tone="neutral">每轮省 ~{snap.raven_kernel.saved_prompt_tokens} Token</Badge>
+                {snap.raven_kernel.active_sandboxes > 0 ? (
+                  <Badge tone="warning">隔离试验区 {snap.raven_kernel.active_sandboxes}</Badge>
+                ) : null}
+              </Row>
+              {snap.raven_kernel.recent_capsules.length > 0 ? (
+                <Collapsible
+                  title={`最近验收记录 (${snap.raven_kernel.recent_capsules.length})`}
+                  defaultOpen={false}
+                >
+                  <List label="最近验收记录">
+                    {snap.raven_kernel.recent_capsules.map((cap) => (
+                      <ListItem
+                        key={cap.capsule_id}
+                        icon={cap.passed ? 'check' : 'warning'}
+                        title={cap.summary}
+                        description={`${cap.capsule_id}${cap.commit ? ` · ${cap.commit}` : ''}`}
+                      />
+                    ))}
+                  </List>
+                </Collapsible>
+              ) : null}
+            </Stack>
+          </Card>
+        ) : null}
+
         {/* 项目选择器与指标栏 */}
         {currentProj ? (
           <Card>

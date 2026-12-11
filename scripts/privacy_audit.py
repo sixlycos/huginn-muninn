@@ -51,10 +51,12 @@ SKIP_DIR_PARTS = {
     ".venv",
     ".orca",
     "dist",
+    "target",
+    ".raven",
 }
 
 TEXT_EXTENSIONS = {
-    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rs", ".sql",
     ".json", ".jsonc", ".toml", ".yml", ".yaml",
     ".md", ".txt", ".sh", ".ps1", ".cmd", ".bat",
     ".css", ".html", ".gitignore", "",

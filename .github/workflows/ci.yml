@@ -25,6 +25,15 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
+      - name: Set up Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run v3 Rust native core unit & integration tests
+        run: cargo test --workspace
+
       - name: Run privacy audit & standalone core parity gate
         run: |
           python -X utf8 scripts/privacy_audit.py

@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/raven-protocol",
+    "crates/raven-sandbox",
+    "crates/raven-spinal",
+    "crates/raven-gravity",
+    "crates/raven-cli",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2021"
+license = "MIT"
+description = "Huginn & Muninn v3 — Single-binary instant code checks, isolated sandboxes, and zero-MCP auto-learned rules for AI coding agents"
+
+[workspace.dependencies]
+anyhow = "1.0"
+blake3 = "1.5"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+globset = "0.4"
+notify = "6.1"
+regex = "1.11"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.13"
+toml = "0.8"
+tree-sitter = "0.25"
+tree-sitter-python = "0.25.0"
+tree-sitter-rust = "0.24.2"
+tree-sitter-typescript = "0.23.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

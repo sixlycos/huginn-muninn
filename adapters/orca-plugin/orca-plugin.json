@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "muninn-panel",
   "name": "雾尼 Muninn",
-  "version": "7.3.0",
-  "description": "雾尼（Muninn）v7.3 产品负责人拍板操作台（Windows 原生版）：零额度查看待拍板事项与卡片背景、直接填结论落盘、一键划掉已办、或一键切项目拉起 AI 对话讨论与升级教训。",
+  "version": "8.0.0",
+  "description": "Huginn & Muninn v3 侧边栏操作台：查看自动代码检查规则、每轮节省的 Token、最近提交验收记录，以及零额度拍板决策与划掉待办。",
   "engines": {
     "orca": ">=1.4.259"
   },
