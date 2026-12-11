@@ -259,29 +259,7 @@ fn event_args_hash(ev: &NormalizedEvent) -> String {
     blake3::hash(raw.as_bytes()).to_hex().to_string()
 }
 
-fn parse_cursor_shell_exit_code(tool_response: &Value) -> Option<(i32, String)> {
-    let obj = if let Some(s) = tool_response.as_str() {
-        serde_json::from_str::<Value>(s).ok()?
-    } else if tool_response.is_object() {
-        tool_response.clone()
-    } else {
-        return None;
-    };
-    let code = obj
-        .get("exitCode")
-        .or_else(|| obj.get("exit_code"))
-        .and_then(Value::as_i64)? as i32;
-    let out_text = obj
-        .get("stderr")
-        .or_else(|| obj.get("output"))
-        .or_else(|| obj.get("stdout"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    Some((code, out_text))
-}
-
-/// Full adapter entry point returning JSON stdout + optional stderr + exit code (for Windsurf exit 2).
+/// Full adapter entry point returning JSON stdout + optional stderr + exit code.
 pub fn handle_hook_command_full(
     harness_str: &str,
     explicit_event: &str,
@@ -301,8 +279,6 @@ pub fn handle_hook_command_full(
         .unwrap_or_else(|| fallback_cwd.to_path_buf());
 
     match ev.event {
-        HookLifecycle::BeforeRead => HookResponse::ok(json!({})),
-
         HookLifecycle::PreToolUse => {
             if is_read_tool(&ev.tool_name) {
                 return GateVerdict::allow().into_hook_response(ev.harness);
@@ -394,44 +370,8 @@ pub fn handle_hook_command_full(
                     let session_key = resolve_session_key(&ev);
                     let args_hash = event_args_hash(&ev);
                     match ev.harness {
-                        HarnessKind::Claude | HarnessKind::Grok => {
+                        HarnessKind::Claude => {
                             clear_shell_failure_on_success(&repo, &cmd);
-                        }
-                        HarnessKind::Cursor => {
-                            if let Some((code, out_text)) =
-                                parse_cursor_shell_exit_code(&ev.tool_response)
-                            {
-                                if code == 0 {
-                                    clear_shell_failure_on_success(&repo, &cmd);
-                                } else {
-                                    let is_dup = check_and_record_dedupe(
-                                        &repo,
-                                        ev.harness.as_str(),
-                                        &session_key,
-                                        "PostToolUseFailure",
-                                        ev.tool_use_id.as_deref(),
-                                        &args_hash,
-                                        now_ms,
-                                    )
-                                    .unwrap_or(false);
-                                    if !is_dup {
-                                        if let Some(warn) = record_shell_failure(
-                                            &repo,
-                                            ev.harness.as_str(),
-                                            &session_key,
-                                            &cmd,
-                                            code,
-                                            &out_text,
-                                            now_ts,
-                                        ) {
-                                            return HookResponse::ok(format_post_tool_context(
-                                                ev.harness,
-                                                Some(&warn),
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
                         }
                         HarnessKind::Antigravity => {
                             if let Some(err_text) = ev.error.as_deref() {
@@ -463,7 +403,7 @@ pub fn handle_hook_command_full(
                                 clear_shell_failure_on_success(&repo, &cmd);
                             }
                         }
-                        HarnessKind::Codex | HarnessKind::Windsurf => {}
+                        HarnessKind::Codex => {}
                     }
                 }
                 return HookResponse::ok(format_post_tool_context(ev.harness, None));
@@ -1790,7 +1730,7 @@ mod tests {
             "tool_use_id": "toolu_dup_01",
             "tool_input": { "file_path": file_p.to_string_lossy() }
         });
-        // Feed identical PreToolUse twice (e.g. Devin + Claude hooks firing on same tool call)
+        // Feed identical PreToolUse twice (e.g. duplicate hook firing on same tool call)
         let _ = handle_hook_command(
             "claude",
             "PreToolUse",

@@ -121,6 +121,8 @@
 
 ### F5 · Cursor `hooks.json` 全部事件与字段
 
+> 注：2026-12-11 范围收缩后已不在支持范围内（仅保留作历史记录，见 `PLAN-muninn-v4.md §0.3`）。
+
 - **结论**：**确认**（且现行版本能力强于原计划预期）
 - **核实依据**：`https://cursor.com/docs/hooks.md`（重定向至 `https://docs.grok.com/build/agents-window/hooks.md`，明确说明配置位置仍为 `~/.cursor/hooks.json` 与 `<project>/.cursor/hooks.json`，schema `"version": 1`）。
 - **全部事件（21 个）**：
@@ -147,6 +149,8 @@
 ---
 
 ### F6 · Windsurf `hooks.json` 路径、事件、拒绝回显与注入能力
+
+> 注：2026-12-11 范围收缩后已不在支持范围内（仅保留作历史记录，见 `PLAN-muninn-v4.md §0.3`）。
 
 - **结论**：路径、事件与 exit 2 `stderr` 回显 **确认**；stdout 注入能力 **否认**；另存在**生态迁移**事实
 - **核实依据**：

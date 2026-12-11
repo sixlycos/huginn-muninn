@@ -37,52 +37,19 @@ impl InitOptions {
 
 pub fn detect_installed_ades(cwd: &Path, user_home: &Path) -> Vec<(&'static str, String)> {
     let mut found = Vec::new();
-    if cwd.join(".cursor").exists() || user_home.join(".cursor").exists() {
-        found.push((
-            "Cursor",
-            "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string(),
-        ));
-    }
-    if cwd.join(".windsurf").exists() || user_home.join(".codeium").exists() {
-        found.push((
-            "Windsurf",
-            "Editor LSP via `cm lsp` (see docs/ADE_SETUP.md)".to_string(),
-        ));
-    }
-    if cwd.join(".vscode").exists() || user_home.join(".vscode").exists() {
-        found.push((
-            "VS Code",
-            "Editor LSP via `cm init --vscode-lsp`".to_string(),
-        ));
-    }
-    if cwd.join(".zed").exists()
-        || user_home.join(".config/zed").exists()
-        || user_home.join("AppData/Roaming/Zed").exists()
-    {
-        found.push((
-            "Zed",
-            "Native STDIO LSP via `cm init --zed-lsp`".to_string(),
-        ));
-    }
-    if user_home.join(".claude").exists() {
+    if user_home.join(".claude").exists() || cwd.join(".claude").exists() {
         found.push((
             "Claude Code",
             "Opt-in Hook via `cm init --claude`".to_string(),
         ));
     }
-    if user_home.join(".codex").exists() {
+    if user_home.join(".codex").exists() || cwd.join(".codex").exists() {
         found.push(("Codex", "Opt-in Hook via `cm init --codex`".to_string()));
     }
-    if user_home.join(".gemini/config").exists() {
+    if user_home.join(".gemini/config").exists() || cwd.join(".agents").exists() {
         found.push((
             "Antigravity",
             "Opt-in Hook via `cm init --antigravity`".to_string(),
-        ));
-    }
-    if cwd.join(".aider.conf.yml").exists() || user_home.join(".aider.conf.yml").exists() {
-        found.push((
-            "Aider",
-            "CLI / Git timeline (`cm check`, `cm undo`)".to_string(),
         ));
     }
     found
@@ -160,9 +127,6 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
                     "Claude Code" => suggested_flags.push("--claude"),
                     "Codex" => suggested_flags.push("--codex"),
                     "Antigravity" => suggested_flags.push("--antigravity"),
-                    "Zed" => suggested_flags.push("--zed-lsp"),
-                    "VS Code" => suggested_flags.push("--vscode-lsp"),
-                    "Windsurf" => suggested_flags.push("--live-rules"),
                     _ => {}
                 }
             }
@@ -195,9 +159,6 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
         out.push("  cm init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
         out.push("  cm init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
         out.push("  cm init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
-        out.push(
-            "  See `docs/ADE_SETUP.md` for Cursor, Windsurf, Neovim, Aider & OpenCode.".to_string(),
-        );
         return Ok(out.join("\n"));
     }
 
@@ -461,16 +422,17 @@ mod tests {
 
         // 1. Default `cm init` MUST NOT create `.cm/` or modify `~/.claude/settings.json`!
         std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
+        std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
         std::fs::create_dir_all(home.path().join(".codeium/windsurf")).unwrap();
         let preview = run_init(ws.path(), home.path(), &InitOptions::default()).unwrap();
         assert!(preview.contains("Read-Only Preview (0 files modified)"));
         assert!(
-            preview.contains("Suggested copy-paste setup: cm init "),
-            "read-only preview must suggest a single copy-paste command: {preview}"
+            preview.contains("Suggested copy-paste setup: cm init --claude --codex --antigravity"),
+            "read-only preview must suggest ONLY the 3 supported harnesses: {preview}"
         );
-        assert!(preview.contains("--claude"));
-        assert!(preview.contains("--codex"));
-        assert!(preview.contains("--live-rules"));
+        assert!(!preview.contains("Cursor"));
+        assert!(!preview.contains("Windsurf"));
         assert!(!ws.path().join(".cm").exists());
         assert_eq!(
             std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
