@@ -248,43 +248,227 @@ disabled_rules = []
     }
 
     if opts.claude {
-        let p = install_harness_hook(user_home, "claude", &cm_bin)?;
-        out.push(format!(
-            "  • Registered Claude Code hooks in {}",
-            p.display()
-        ));
+        match install_harness_hook(user_home, "claude", &cm_bin)? {
+            InstallOutcome::Installed(p) => out.push(format!(
+                "  • Registered Claude Code hooks in {}",
+                p.display()
+            )),
+            InstallOutcome::Skipped(msg) => out.push(format!("  • Claude Code: {msg}")),
+        }
     }
     if opts.codex {
-        let p = install_harness_hook(user_home, "codex", &cm_bin)?;
-        out.push(format!("  • Registered Codex hooks in {}", p.display()));
+        match install_harness_hook(user_home, "codex", &cm_bin)? {
+            InstallOutcome::Installed(p) => {
+                out.push(format!("  • Registered Codex hooks in {}", p.display()))
+            }
+            InstallOutcome::Skipped(msg) => out.push(format!("  • Codex: {msg}")),
+        }
     }
     if opts.antigravity {
-        let p = install_harness_hook(user_home, "antigravity", &cm_bin)?;
-        out.push(format!(
-            "  • Registered Antigravity hooks in {}",
-            p.display()
-        ));
+        match install_harness_hook(user_home, "antigravity", &cm_bin)? {
+            InstallOutcome::Installed(p) => out.push(format!(
+                "  • Registered Antigravity hooks in {}",
+                p.display()
+            )),
+            InstallOutcome::Skipped(msg) => out.push(format!("  • Antigravity: {msg}")),
+        }
     }
 
     Ok(out.join("\n"))
 }
 
-fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result<PathBuf> {
+enum InstallOutcome {
+    Installed(PathBuf),
+    Skipped(String),
+}
+
+fn tokenize_command(cmd: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quote: Option<char> = None;
+    for ch in cmd.chars() {
+        match in_quote {
+            Some(q) if ch == q => {
+                in_quote = None;
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => {
+                in_quote = Some(ch);
+            }
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn is_cm_or_muninn_bin(exe: &str) -> bool {
+    let base = exe
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(exe)
+        .to_ascii_lowercase();
+    matches!(base.as_str(), "cm" | "cm.exe" | "muninn" | "muninn.exe")
+}
+
+fn harness_matches_arg(arg: &str, harness: &str) -> bool {
+    let low = arg.to_ascii_lowercase();
+    match harness {
+        "antigravity" => matches!(low.as_str(), "antigravity" | "agy"),
+        "claude" => matches!(low.as_str(), "claude" | "claude-code"),
+        "codex" => low == "codex",
+        other => low == other,
+    }
+}
+
+fn is_cm_or_muninn_hook_handler(handler: &Value, harness: &str) -> bool {
+    let Some(obj) = handler.as_object() else {
+        return false;
+    };
+    let Some(cmd) = obj.get("command").and_then(Value::as_str) else {
+        return false;
+    };
+    let mut tokens = tokenize_command(cmd);
+    if let Some(args) = obj.get("args").and_then(Value::as_array) {
+        for a in args {
+            if let Some(s) = a.as_str() {
+                tokens.push(s.to_string());
+            }
+        }
+    }
+    if tokens.is_empty() || !is_cm_or_muninn_bin(&tokens[0]) {
+        return false;
+    }
+    tokens
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("hook") && harness_matches_arg(&w[1], harness))
+}
+
+fn value_invokes_cm_hook(val: &Value, harness: &str) -> bool {
+    match val {
+        Value::Object(map) => {
+            if is_cm_or_muninn_hook_handler(val, harness) {
+                return true;
+            }
+            map.values().any(|v| value_invokes_cm_hook(v, harness))
+        }
+        Value::Array(arr) => arr.iter().any(|v| value_invokes_cm_hook(v, harness)),
+        _ => false,
+    }
+}
+
+fn find_agy_installed_group(root: &Value) -> Option<String> {
+    let map = root.as_object()?;
+    for (group_name, group_val) in map {
+        if value_invokes_cm_hook(group_val, "antigravity") {
+            return Some(group_name.clone());
+        }
+    }
+    None
+}
+
+fn claude_or_codex_already_installed(root: &Value, harness: &str) -> bool {
+    root.get("hooks")
+        .is_some_and(|h| value_invokes_cm_hook(h, harness))
+}
+
+fn append_event_hook(root: &mut Value, event: &str, entry: Value) {
+    if !root.is_object() {
+        *root = json!({});
+    }
+    if !root.get("hooks").is_some_and(Value::is_object) {
+        root["hooks"] = json!({});
+    }
+    let hooks_obj = root["hooks"].as_object_mut().expect("hooks object");
+    let arr = hooks_obj
+        .entry(event.to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(list) = arr.as_array_mut() {
+        list.push(entry);
+    } else {
+        *arr = Value::Array(vec![entry]);
+    }
+}
+
+fn strip_cm_from_legacy_agy_hooks_group(group: &mut Value) -> bool {
+    let Some(events_map) = group.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    let mut empty_events = Vec::new();
+    for (ev_name, ev_val) in events_map.iter_mut() {
+        let Some(arr) = ev_val.as_array_mut() else {
+            continue;
+        };
+        let orig_len = arr.len();
+        for item in arr.iter_mut() {
+            if let Some(sub_hooks) = item.get_mut("hooks").and_then(Value::as_array_mut) {
+                let sub_before = sub_hooks.len();
+                sub_hooks.retain(|h| !is_cm_or_muninn_hook_handler(h, "antigravity"));
+                if sub_hooks.len() != sub_before {
+                    changed = true;
+                }
+            }
+        }
+        arr.retain(|item| {
+            if is_cm_or_muninn_hook_handler(item, "antigravity") {
+                return false;
+            }
+            if let Some(sub_hooks) = item.get("hooks").and_then(Value::as_array) {
+                return !sub_hooks.is_empty();
+            }
+            true
+        });
+        if arr.len() != orig_len {
+            changed = true;
+        }
+        if arr.is_empty() {
+            empty_events.push(ev_name.clone());
+        }
+    }
+    for k in empty_events {
+        events_map.remove(&k);
+    }
+    changed
+}
+
+fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result<InstallOutcome> {
     let cfg_path = match harness {
         "claude" => user_home.join(".claude").join("settings.json"),
         "codex" => user_home.join(".codex").join("hooks.json"),
         "antigravity" => user_home.join(".gemini").join("config").join("hooks.json"),
         _ => anyhow::bail!("Unsupported harness `{harness}`"),
     };
-    if let Some(parent) = cfg_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = backup_file_once(&cfg_path)?;
 
     let mut root: Value = fs::read_to_string(&cfg_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| json!({}));
+
+    if harness == "antigravity" {
+        if let Some(group) = find_agy_installed_group(&root) {
+            return Ok(InstallOutcome::Skipped(format!(
+                "Already installed under group \"{group}\"; skipped"
+            )));
+        }
+    } else if claude_or_codex_already_installed(&root, harness) {
+        return Ok(InstallOutcome::Skipped(format!(
+            "Already installed in {}; skipped",
+            cfg_path.display()
+        )));
+    }
+
+    if let Some(parent) = cfg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = backup_file_once(&cfg_path)?;
 
     let cmd_for = |ev: &str| format!("\"{cm_bin}\" hook {harness} --event {ev}");
 
@@ -301,29 +485,67 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
             "Stop": [{ "type": "command", "command": cmd_for("Stop"), "timeout": 10 }]
         });
     } else if harness == "claude" {
-        root["hooks"]["SessionStart"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }]);
-        root["hooks"]["UserPromptSubmit"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
-        root["hooks"]["PreToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
-        root["hooks"]["PostToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
-        root["hooks"]["PostToolUseFailure"] = json!([{ "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": cmd_for("PostToolUseFailure") }] }]);
-        root["hooks"]["Stop"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+        append_event_hook(
+            &mut root,
+            "SessionStart",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "UserPromptSubmit",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "PreToolUse",
+            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "PostToolUse",
+            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "PostToolUseFailure",
+            json!({ "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": cmd_for("PostToolUseFailure") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "Stop",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }),
+        );
     } else {
-        root["hooks"]["SessionStart"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }]);
-        root["hooks"]["UserPromptSubmit"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }]);
-        root["hooks"]["PreToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }]);
-        root["hooks"]["PostToolUse"] = json!([{ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }]);
-        root["hooks"]["Stop"] =
-            json!([{ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }]);
+        append_event_hook(
+            &mut root,
+            "SessionStart",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "UserPromptSubmit",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "PreToolUse",
+            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "PostToolUse",
+            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }),
+        );
+        append_event_hook(
+            &mut root,
+            "Stop",
+            json!({ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }),
+        );
     }
 
     fs::write(&cfg_path, serde_json::to_string_pretty(&root)?)
         .with_context(|| format!("Failed writing {}", cfg_path.display()))?;
-    Ok(cfg_path)
+    Ok(InstallOutcome::Installed(cfg_path))
 }
 
 pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
@@ -353,6 +575,65 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
             fs::copy(&bak, &file)?;
             let _ = fs::remove_file(&bak);
             actions.push(format!("Restored {} from .cm.bak backup", file.display()));
+            if flag == "--antigravity" {
+                if let Ok(raw) = fs::read_to_string(&file) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(map) = val.as_object() {
+                            for (gname, gval) in map {
+                                if gname != "orca-status"
+                                    && gname != "muninn"
+                                    && gname != "hooks"
+                                    && value_invokes_cm_hook(gval, "antigravity")
+                                {
+                                    actions.push(format!(
+                                        "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `cm init`.",
+                                        file.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if flag == "--antigravity" && file.is_file() {
+            if let Ok(raw) = fs::read_to_string(&file) {
+                if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+                    let mut modified = false;
+                    if let Some(map) = root.as_object_mut() {
+                        if map.remove("muninn").is_some() {
+                            modified = true;
+                            actions.push(format!(
+                                "Removed `muninn` hook group from {}",
+                                file.display()
+                            ));
+                        }
+                        if let Some(legacy_hooks) = map.get_mut("hooks") {
+                            if strip_cm_from_legacy_agy_hooks_group(legacy_hooks) {
+                                modified = true;
+                                if legacy_hooks.as_object().is_some_and(|m| m.is_empty()) {
+                                    map.remove("hooks");
+                                }
+                                actions.push(format!(
+                                    "Removed legacy v3.1 `hooks` cm entries from {}",
+                                    file.display()
+                                ));
+                            }
+                        }
+                        for (gname, gval) in map.iter() {
+                            if gname != "orca-status" && value_invokes_cm_hook(gval, "antigravity")
+                            {
+                                actions.push(format!(
+                                    "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `cm init`.",
+                                    file.display()
+                                ));
+                            }
+                        }
+                    }
+                    if modified {
+                        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
+                    }
+                }
+            }
         } else if flag == "--git-hook" && file.is_file() {
             if let Ok(txt) = fs::read_to_string(&file) {
                 if txt.contains("cm audit-privacy") {
@@ -489,5 +770,169 @@ mod tests {
         // Uninstall restores original hooks.json byte-for-byte
         run_uninstall(ws.path(), Some(home.path()), &["--antigravity".to_string()]).unwrap();
         assert_eq!(std::fs::read_to_string(&hooks_file).unwrap(), before_str);
+    }
+
+    #[test]
+    fn phase4_6_duplicate_install_guard_and_uninstall_cleanup() {
+        let ws = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+
+        // 1. AGY: existing `poteto-guard` calling cm.exe + `orca-status` -> init MUST skip without modifying file!
+        let agy_dir = home.path().join(".gemini/config");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let agy_hooks = agy_dir.join("hooks.json");
+        let agy_existing = serde_json::json!({
+            "orca-status": {
+                "PreInvocation": [{ "type": "command", "command": "orca-pre-inv", "timeout": 30 }],
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "orca-pre-tool", "timeout": 30 }] }]
+            },
+            "poteto-guard": {
+                "enabled": true,
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{ "type": "command", "command": "C:/Users/dev/.local/bin/cm.exe hook antigravity --event PreToolUse", "timeout": 10 }]
+                }]
+            }
+        });
+        let agy_before_str = serde_json::to_string_pretty(&agy_existing).unwrap();
+        std::fs::write(&agy_hooks, &agy_before_str).unwrap();
+
+        let agy_out = run_init(
+            ws.path(),
+            home.path(),
+            &InitOptions {
+                antigravity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            agy_out.contains("Already installed under group \"poteto-guard\"; skipped"),
+            "expected duplicate-install skip message, got: {agy_out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&agy_hooks).unwrap(),
+            agy_before_str,
+            "AGY hooks.json must stay byte-for-byte identical when skipped"
+        );
+        assert!(
+            !agy_dir.join("hooks.json.cm.bak").exists(),
+            "must not create backup when skipping"
+        );
+
+        // 2. AGY uninstall --all (no .bak): removes `muninn` + legacy v3.1.0 `hooks` cm group,
+        //    preserves `orca-status` byte-for-byte, and only warns (does NOT delete) `poteto-guard`!
+        let agy_upgrade_state = serde_json::json!({
+            "orca-status": agy_existing["orca-status"].clone(),
+            "poteto-guard": agy_existing["poteto-guard"].clone(),
+            "muninn": {
+                "enabled": true,
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"/usr/local/bin/cm\" hook antigravity --event PreToolUse", "timeout": 10 }] }]
+            },
+            "hooks": {
+                "PreInvocation": [{ "hooks": [{ "type": "command", "command": "\"/usr/local/bin/cm\" hook antigravity --event PreInvocation" }] }],
+                "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "\"/usr/local/bin/cm\" hook antigravity --event PreToolUse" }] }]
+            }
+        });
+        let orca_before_json = serde_json::to_string(&agy_upgrade_state["orca-status"]).unwrap();
+        std::fs::write(
+            &agy_hooks,
+            serde_json::to_string_pretty(&agy_upgrade_state).unwrap(),
+        )
+        .unwrap();
+
+        let uninst_out =
+            run_uninstall(ws.path(), Some(home.path()), &["--all".to_string()]).unwrap();
+        let after_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+        assert!(
+            after_val.get("muninn").is_none(),
+            "`muninn` group must be removed"
+        );
+        assert!(
+            after_val.get("hooks").is_none(),
+            "legacy v3.1.0 `hooks` cm group must be removed"
+        );
+        assert_eq!(
+            serde_json::to_string(&after_val["orca-status"]).unwrap(),
+            orca_before_json,
+            "`orca-status` must remain byte-for-byte identical"
+        );
+        assert_eq!(
+            after_val["poteto-guard"], agy_existing["poteto-guard"],
+            "`poteto-guard` was not created by cm init and must NOT be deleted"
+        );
+        assert!(
+            uninst_out.contains("poteto-guard"),
+            "uninstall must inform user about untouched non-cm group `poteto-guard`: {uninst_out}"
+        );
+
+        // 3. Claude: already installed via split command + args -> init MUST skip without modifying!
+        let claude_dir = home.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let claude_file = claude_dir.join("settings.json");
+        let claude_before = serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": ".*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "C:/Users/dev/.local/bin/cm.exe",
+                        "args": ["hook", "claude"]
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&claude_file, &claude_before).unwrap();
+        let claude_out = run_init(
+            ws.path(),
+            home.path(),
+            &InitOptions {
+                claude: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            claude_out.contains("Already installed") && claude_out.contains("skipped"),
+            "Claude init must skip when already installed: {claude_out}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&claude_file).unwrap(),
+            claude_before
+        );
+
+        // 4. Codex: already installed -> init MUST skip without modifying!
+        let codex_dir = home.path().join(".codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let codex_file = codex_dir.join("hooks.json");
+        let codex_before = serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "C:/Users/dev/.local/bin/cm.exe hook codex"
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        std::fs::write(&codex_file, &codex_before).unwrap();
+        let codex_out = run_init(
+            ws.path(),
+            home.path(),
+            &InitOptions {
+                codex: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            codex_out.contains("Already installed") && codex_out.contains("skipped"),
+            "Codex init must skip when already installed: {codex_out}"
+        );
+        assert_eq!(std::fs::read_to_string(&codex_file).unwrap(), codex_before);
     }
 }
