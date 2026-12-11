@@ -13,21 +13,13 @@ pub struct InitOptions {
     pub claude: bool,
     pub codex: bool,
     pub antigravity: bool,
-    pub zed_lsp: bool,
-    pub vscode_lsp: bool,
     pub git_hook: bool,
     pub project_rules: bool,
 }
 
 impl InitOptions {
     pub fn is_read_only_preview(&self) -> bool {
-        !(self.claude
-            || self.codex
-            || self.antigravity
-            || self.zed_lsp
-            || self.vscode_lsp
-            || self.git_hook
-            || self.project_rules)
+        !(self.claude || self.codex || self.antigravity || self.git_hook || self.project_rules)
     }
 }
 
@@ -141,13 +133,6 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
                 .to_string(),
         );
         out.push("  cm init --git-hook        Install local `.git/hooks/pre-commit` privacy/secret check".to_string());
-        out.push(
-            "  cm init --zed-lsp         Configure `.zed/settings.json` to run `cm lsp`"
-                .to_string(),
-        );
-        out.push(
-            "  cm init --vscode-lsp      Write `.vscode/settings.json` for `cm lsp`".to_string(),
-        );
         out.push("  cm init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
         out.push("  cm init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
         out.push("  cm init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
@@ -206,45 +191,6 @@ disabled_rules = []
         } else {
             out.push("  • Skipped --git-hook (current directory has no `.git/hooks`)".to_string());
         }
-    }
-
-    if opts.zed_lsp {
-        let zed_dir = cwd.join(".zed");
-        fs::create_dir_all(&zed_dir)?;
-        let zed_cfg = zed_dir.join("settings.json");
-        let _ = backup_file_once(&zed_cfg)?;
-        let mut root: Value = fs::read_to_string(&zed_cfg)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
-        root["lsp"]["cm-lsp"] = json!({
-            "binary": {
-                "path": cm_bin,
-                "arguments": ["lsp"]
-            }
-        });
-        fs::write(&zed_cfg, serde_json::to_string_pretty(&root)?)?;
-        out.push(format!(
-            "  • Configured Zed STDIO LSP in {}",
-            zed_cfg.display()
-        ));
-    }
-
-    if opts.vscode_lsp {
-        let vsc_dir = cwd.join(".vscode");
-        fs::create_dir_all(&vsc_dir)?;
-        let vsc_cfg = vsc_dir.join("settings.json");
-        let _ = backup_file_once(&vsc_cfg)?;
-        let mut root: Value = fs::read_to_string(&vsc_cfg)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| json!({}));
-        root["cm.lsp.path"] = json!(cm_bin);
-        fs::write(&vsc_cfg, serde_json::to_string_pretty(&root)?)?;
-        out.push(format!(
-            "  • Wrote `cm.lsp.path` in {} (pair with `adapters/vscode-cm-lsp`)",
-            vsc_cfg.display()
-        ));
     }
 
     if opts.claude {

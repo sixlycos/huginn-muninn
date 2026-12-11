@@ -13,7 +13,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
-cm-lsp = { path = "../cm-lsp" }
 cm-polyglot = { path = "../cm-polyglot" }
 cm-protocol = { path = "../cm-protocol" }
 cm-rules = { path = "../cm-rules" }

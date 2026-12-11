@@ -149,7 +149,6 @@ dependencies = [
  "anyhow",
  "blake3",
  "chrono",
- "cm-lsp",
  "cm-polyglot",
  "cm-protocol",
  "cm-rules",
@@ -161,20 +160,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
-]
-
-[[package]]
-name = "cm-lsp"
-version = "3.1.1"
-dependencies = [
- "anyhow",
- "cm-polyglot",
- "cm-protocol",
- "cm-rules",
- "cm-timeline",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]

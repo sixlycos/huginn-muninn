@@ -5,7 +5,6 @@ members = [
     "crates/cm-polyglot",
     "crates/cm-rules",
     "crates/cm-timeline",
-    "crates/cm-lsp",
     "crates/cm-web",
     "crates/cm-cli",
     "crates/muninn-recorder",
@@ -25,7 +24,6 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 crc32fast = "1.4"
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 globset = "0.4"
-notify = "6.1"
 postcard = { version = "1", features = ["use-std"] }
 regex = "1.11"
 serde = { version = "1.0", features = ["derive"] }

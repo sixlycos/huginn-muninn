@@ -53,11 +53,10 @@ USAGE:
   cm <command> [options]
 
 SETUP & UNIVERSAL EDITOR INTEGRATION:
-  cm init                      Read-only repo & ADE auto-sensing preview (modifies 0 files)
-  cm init [--claude|--codex|--antigravity|--zed-lsp|--vscode-lsp|--git-hook|--project-rules]
+  cm init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
+  cm init [--claude|--codex|--antigravity|--git-hook|--project-rules]
   cm uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
-  cm lsp                       Start host-bound STDIO Language Server (exits on editor close)
-  cm doctor                    Verify local Git, browser (CDP), rules, and environment health
+  cm doctor                    Verify local Git, rules, and environment health
 
 DAILY DEVELOPMENT & INSTANT UNDO:
   cm brief [paths...]          Polyglot sub-project map, exports, proven callers & branch handoff
@@ -279,8 +278,6 @@ fn run() -> Result<i32> {
                 claude: rest.iter().any(|a| a == "--claude"),
                 codex: rest.iter().any(|a| a == "--codex"),
                 antigravity: rest.iter().any(|a| a == "--antigravity"),
-                zed_lsp: rest.iter().any(|a| a == "--zed-lsp"),
-                vscode_lsp: rest.iter().any(|a| a == "--vscode-lsp"),
                 git_hook: rest.iter().any(|a| a == "--git-hook"),
                 project_rules: rest.iter().any(|a| a == "--project-rules"),
             };
@@ -292,15 +289,6 @@ fn run() -> Result<i32> {
         "uninstall" => {
             let msg = run_uninstall(&ws_root, Some(&user_home), rest)?;
             println!("{msg}");
-            Ok(0)
-        }
-
-        "lsp" => {
-            let stdin = io::stdin();
-            let stdout = io::stdout();
-            let mut reader = stdin.lock();
-            let mut writer = stdout.lock();
-            cm_lsp::serve_lsp(&mut reader, &mut writer, Some(&cm_home))?;
             Ok(0)
         }
 
@@ -875,7 +863,7 @@ fn run() -> Result<i32> {
                     let gdir = cm_home.join("grammars");
                     fs::create_dir_all(&gdir)?;
                     println!(
-                        "Prepared local grammar plugin directory `{}` for `{name}`.\nNote: `cm` hooks and `cm lsp` never make background network calls; place prebuilt `tree-sitter-{name}` shared library in `{}` or use `.cm/rules.toml` regex rules immediately.",
+                        "Prepared local grammar plugin directory `{}` for `{name}`.\nNote: `cm` hooks never make background network calls; place prebuilt `tree-sitter-{name}` shared library in `{}` or use `.cm/rules.toml` regex rules immediately.",
                         gdir.display(),
                         gdir.display()
                     );
