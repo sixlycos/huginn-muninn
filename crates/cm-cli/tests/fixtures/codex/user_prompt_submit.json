@@ -1,0 +1,10 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000003",
+  "turn_id": "00000000-0000-4000-8000-000000000088",
+  "transcript_path": null,
+  "cwd": "/workspace/demo-repo",
+  "hook_event_name": "UserPromptSubmit",
+  "model": "gpt-5.4",
+  "permission_mode": "bypassPermissions",
+  "prompt": "Read src/hello.ts, add a trailing comment using apply_patch, then run a failing command."
+}

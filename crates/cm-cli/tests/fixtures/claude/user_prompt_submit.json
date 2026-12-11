@@ -1,0 +1,9 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000002",
+  "transcript_path": "/home/dev/.claude/projects/demo-repo/00000000-0000-4000-8000-000000000002.jsonl",
+  "cwd": "/workspace/demo-repo",
+  "prompt_id": "00000000-0000-4000-8000-000000000099",
+  "permission_mode": "bypassPermissions",
+  "hook_event_name": "UserPromptSubmit",
+  "prompt": "Read src/hello.ts, add a trailing comment, then run a failing command."
+}

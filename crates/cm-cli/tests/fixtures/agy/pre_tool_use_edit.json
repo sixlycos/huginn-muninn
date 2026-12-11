@@ -1,0 +1,23 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001",
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/workspace/demo-repo",
+  "hookEventName": "PreToolUse",
+  "lastUserInput": "Read src/hello.ts, edit it, and run a failing command.",
+  "modelName": "gemini-4-neon-medium",
+  "rootConversationId": "00000000-0000-4000-8000-000000000001",
+  "stepIdx": 4,
+  "toolCall": {
+    "args": {
+      "Path": "/workspace/demo-repo/src/hello.ts",
+      "Replacement": "export function greet(name: string): string {\n  return `hello ${name}`;\n}\n// captured-agy",
+      "Target": "export function greet(name: string): string {\n  return `hello ${name}`;\n}"
+    },
+    "id": "call_2364022122540478753",
+    "name": "edit_file"
+  },
+  "transcriptPath": "/home/dev/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/demo-repo"
+  ]
+}

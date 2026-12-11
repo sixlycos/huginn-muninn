@@ -1,0 +1,25 @@
+{
+  "artifactDirectoryPath": "/home/dev/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001",
+  "conversationId": "00000000-0000-4000-8000-000000000001",
+  "cwd": "/workspace/demo-repo",
+  "error": "",
+  "hookEventName": "PostToolUse",
+  "lastUserInput": "Read src/hello.ts, edit it, and run a failing command.",
+  "modelName": "gemini-4-neon-medium",
+  "result": "Command exited with code 1.\n\nNo output from the command.",
+  "rootConversationId": "00000000-0000-4000-8000-000000000001",
+  "stepIdx": 6,
+  "toolCall": {
+    "args": {
+      "CommandLine": "node -e 'process.exit(3)'",
+      "WaitMsBeforeAsync": 5000,
+      "toolSummary": "Run node exit command"
+    },
+    "id": "call_10569081333276831954",
+    "name": "run_command"
+  },
+  "transcriptPath": "/home/dev/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl",
+  "workspacePaths": [
+    "/workspace/demo-repo"
+  ]
+}

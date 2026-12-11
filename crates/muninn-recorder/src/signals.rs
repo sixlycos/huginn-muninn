@@ -341,6 +341,21 @@ pub fn parse_claude_exit_code(error_text: &str) -> Option<i32> {
     cap[1].parse::<i32>().ok()
 }
 
+/// Parse deterministic exit code + output tail from AGY CLI `PostToolUse(run_command)` `result`
+/// field (live capture v1.5.28 format: `"Command exited with code N.\n\n..."`).
+pub fn parse_agy_command_result(result_text: &str) -> Option<(i32, &str)> {
+    static AGY_EXIT_RE: OnceLock<Regex> = OnceLock::new();
+    let re = AGY_EXIT_RE
+        .get_or_init(|| Regex::new(r"(?i)^command\s+exited\s+with\s+code\s+(-?\d+)\.?$").unwrap());
+    let (first_line, rest) = match result_text.split_once('\n') {
+        Some((l, r)) => (l.trim(), r.trim()),
+        None => (result_text.trim(), ""),
+    };
+    let cap = re.captures(first_line)?;
+    let code = cap[1].parse::<i32>().ok()?;
+    Some((code, rest))
+}
+
 /// Remove failures older than 24 h or whose mentioned source files changed on disk.
 pub fn prune_stale_failures(repo: &GitRepoPaths, ledger: &mut FailuresLedger, now_ts: i64) -> bool {
     let before = ledger.entries.len();

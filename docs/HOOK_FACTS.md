@@ -198,3 +198,25 @@
 | **跨套 hook 去重（2.1）** | 所有写账本、撞墙计数与"拒绝一次"操作统一按 `(harness, session_id, tool_use_id)` 去重（缺失 `tool_use_id` 时退化为 `(session_id, event, args_hash, 2s)`）。 | 防止 Devin Desktop 自动读取 `~/.claude/settings.json` 或多套 hook 触发导致重复记账与二次拒绝。 |
 | **真实抓包门禁（S1'）** | Cursor、Windsurf、Devin 的测试夹具必须来自**真实抓包**（脱敏）；阶段 4 若抓不到真实 payload 则触发停车点 S1'。 | 规避 Cursor 文档重定向至 `docs.grok.com`、Windsurf 依赖 Wayback 存档可能与现行版本漂移的风险。 |
 | **AGY `toolCall` 根因修复（1.0）** | 将统一事件解析（`cm-protocol::NormalizedEvent`）最小版提前至阶段 1.0，使 `hook.rs` 与 `local_safety.rs` 共享唯一入口，并修掉 AGY `SessionStart` 误输出 `terminationBehavior`（1.3）。 | 1.0 夹具须包含 AGY 官方文档样例与本机脱敏真实抓包。 |
+
+---
+
+## 阶段 4.1 无头真机抓包与"拒绝一次"端到端验证记录（2026-12-11）
+
+### 1. 文档 vs 真机差异清单
+
+| Harness & 版本 | 实测项目级配置路径 | 已捕获真实事件 | 文档与真机差异 |
+|---|---|---|---|
+| **Antigravity CLI (`agy 1.5.28`)** | `<repo>/.agents/hooks.json`（顶层命名 key，与 `~/.gemini/config/hooks.json` 顺序合并） | `SessionStart`、`PreInvocation`、`PreToolUse`（`read_file` / `edit_file` / `run_command`）、`PostToolUse`、`Stop`（共 12 条完整样本，已脱敏落盘 `crates/cm-cli/tests/fixtures/agy/`） | **重大差异**：内置文档 `hooks.md` 称 `PostToolUse` 不包含原始工具输出、失败时填 `"error": "exit status N"`；但真机 `agy 1.5.28` 的 `PostToolUse(run_command)` 在命令非零退出时 **`"error": ""` 为空字符串**，反而完整携带了 **`"result": "Command exited with code N.\n\n<output>"`**（且所有 `PostToolUse` 均携带 `result` 及 `rootConversationId` 字段）。已据此新增 `parse_agy_command_result()` 解析 `result` 首行退出码并附红→绿单测。 |
+| **Claude Code (`2.1.322`)** | `<repo>/.claude/settings.json` | `SessionStart`、`UserPromptSubmit`（已脱敏落盘 `crates/cm-cli/tests/fixtures/claude/`） | 真机 `UserPromptSubmit` 含 `prompt_id` 与 `permission_mode: "bypassPermissions"`。工具调用阶段受本机登录态过期阻塞（`Failed to authenticate: this login reached its time limit...`），待负责人重新登录后补齐 `PreToolUse` / `PostToolUse` / `PostToolUseFailure` 与拒绝一次真机验证。 |
+| **OpenAI Codex (`codex-cli 0.145.0`)** | `<repo>/.codex/hooks.json`（搭配 `--dangerously-bypass-hook-trust --ephemeral` 无需修改 `~/.codex/hooks.json` 或复制 `auth.json`） | `SessionStart`、`UserPromptSubmit`（已脱敏落盘 `crates/cm-cli/tests/fixtures/codex/`） | 证实 Codex 支持项目级 `.codex/hooks.json` 与 `--dangerously-bypass-hook-trust`；`--ephemeral` 下 `transcript_path` 为 `null`，`UserPromptSubmit` 带 `turn_id` 与 `model`。工具调用阶段受自定义 relay 地址 TLS 握手失败阻塞，待网络/代理恢复后补齐 `apply_patch` 与拒绝一次真机验证。 |
+
+### 2. "拒绝一次"端到端真机验证结果（`agy -p`）
+
+- **测试条件**：先用 v4 二进制模拟前序会话写入 `src/hello.ts`，随后施加外部改动（新增 2 行注释与常量 `TIMEOUT_MS = 4200`），再在无头 `-p` 模式运行 `agy --dangerously-skip-permissions -p="Edit src/hello.ts so greet returns 'hi ' + name..."`。
+- **实测链路（真实模型 `gemini-4-neon-medium`，`AGY_EXIT=0`）**：
+  1. `SessionStart` 注入黑匣子（无 `terminationBehavior`，严格 protojson 生效）：`[Muninn Workspace State]\n- Ext src/hello.ts L1-3: // KEEP_EXTERNAL_COMMENT...`
+  2. 模型先 `read_file` → 首次调用 `edit_file` → `PreToolUse` 返回 `{"decision":"deny","reason":"[cm] File changed outside any agent ..."}`（**未中止 `-p` 无头任务**）。
+  3. 模型收到拒绝理由后**立即重新调用 `read_file`**，随后**二次调用 `edit_file`** → `PreToolUse` 放行（`{"decision":"allow"}`）→ 写入成功。
+  4. 终态 `src/hello.ts` 完成 `hello` → `hi` 修改，且 L1-L3 外部改动完整保留，无循环、无放弃，`Stop` 正常结束（`terminationReason: "NO_TOOL_CALL"`）。
+- **结论**：AGY CLI 非交互 `-p` 模式下 `PreToolUse` 返回 `{"decision":"deny"}` 不会触发整轮报错退出，模型能正确重读并保留外部改动，无需降级能力表。

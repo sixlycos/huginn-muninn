@@ -27,7 +27,8 @@ use muninn_recorder::ledger::{
 };
 use muninn_recorder::signals::{
     build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
-    evaluate_pre_edit_guard, parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
+    evaluate_pre_edit_guard, parse_agy_command_result, parse_claude_exit_code,
+    record_shell_failure, PreEditGuardOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -373,7 +374,27 @@ pub fn handle_hook_command_full(
                             clear_shell_failure_on_success(&repo, &cmd);
                         }
                         HarnessKind::Antigravity => {
-                            if let Some(err_text) = ev.error.as_deref() {
+                            let agy_failure: Option<(i32, String)> =
+                                if let Some(err_text) = ev.error.as_deref() {
+                                    Some((1, err_text.to_string()))
+                                } else if let Some((code, body)) =
+                                    ev.tool_response.as_str().and_then(parse_agy_command_result)
+                                {
+                                    if code != 0 {
+                                        let detail = if body.is_empty() {
+                                            format!("Command exited with code {code}.")
+                                        } else {
+                                            body.to_string()
+                                        };
+                                        Some((code, detail))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+
+                            if let Some((exit_code, err_text)) = agy_failure {
                                 let is_dup = check_and_record_dedupe(
                                     &repo,
                                     ev.harness.as_str(),
@@ -390,8 +411,8 @@ pub fn handle_hook_command_full(
                                         ev.harness.as_str(),
                                         &session_key,
                                         &cmd,
-                                        1,
-                                        err_text,
+                                        exit_code,
+                                        &err_text,
                                         now_ts,
                                     ) {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
@@ -2106,6 +2127,149 @@ mod tests {
         assert!(
             ctx.contains("and 6 more caller break(s)"),
             "expected 'and 6 more caller break(s)' for 10 total callers, got: {ctx}"
+        );
+    }
+
+    #[test]
+    fn phase4_1_agy_real_capture_fixtures_and_run_command_result_exit_code() {
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+        let cm_home = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        let hello = ws.path().join("src/hello.ts");
+        fs::write(
+            &hello,
+            "export function greet(name: string): string {\n  return `hello ${name}`;\n}\n",
+        )
+        .unwrap();
+
+        let ws_str = ws.path().to_string_lossy().replace('\\', "/");
+        let load_fixture = |raw: &str| raw.replace("/workspace/demo-repo", &ws_str);
+
+        // Verify real captured SessionStart fixtures for AGY, Claude, Codex
+        let agy_ss = load_fixture(include_str!("../tests/fixtures/agy/session_start.json"));
+        let r_agy_ss = handle_hook_command(
+            "antigravity",
+            "SessionStart",
+            agy_ss.as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_agy_ss, json!({}));
+
+        let claude_ss = load_fixture(include_str!("../tests/fixtures/claude/session_start.json"));
+        let claude_ups = load_fixture(include_str!(
+            "../tests/fixtures/claude/user_prompt_submit.json"
+        ));
+        assert_eq!(
+            handle_hook_command(
+                "claude",
+                "SessionStart",
+                claude_ss.as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+        assert_eq!(
+            handle_hook_command(
+                "claude",
+                "UserPromptSubmit",
+                claude_ups.as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+
+        let codex_ss = load_fixture(include_str!("../tests/fixtures/codex/session_start.json"));
+        let codex_ups = load_fixture(include_str!(
+            "../tests/fixtures/codex/user_prompt_submit.json"
+        ));
+        assert_eq!(
+            handle_hook_command(
+                "codex",
+                "SessionStart",
+                codex_ss.as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+        assert_eq!(
+            handle_hook_command(
+                "codex",
+                "UserPromptSubmit",
+                codex_ups.as_bytes(),
+                ws.path(),
+                cm_home.path()
+            ),
+            json!({})
+        );
+
+        // Real AGY PreToolUse + PostToolUse edit fixtures record write in muninn ledger
+        let agy_pre = load_fixture(include_str!("../tests/fixtures/agy/pre_tool_use_edit.json"));
+        let agy_post = load_fixture(include_str!(
+            "../tests/fixtures/agy/post_tool_use_edit.json"
+        ));
+        let r_pre = handle_hook_command(
+            "antigravity",
+            "PreToolUse",
+            agy_pre.as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(r_pre, json!({ "decision": "allow" }));
+        let _ = handle_hook_command(
+            "antigravity",
+            "PostToolUse",
+            agy_post.as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
+        let writes = muninn_recorder::ledger::WritesLedger::load(&repo);
+        assert!(
+            writes.entries.contains_key("src/hello.ts"),
+            "real AGY edit fixture must record src/hello.ts in writes.json"
+        );
+
+        // Real AGY PostToolUse(run_command) non-zero exit has `error: ""` and `result: "Command exited with code 1..."`!
+        let agy_cmd_fail = load_fixture(include_str!(
+            "../tests/fixtures/agy/post_tool_use_run_command_fail.json"
+        ));
+        let _ = handle_hook_command(
+            "antigravity",
+            "PostToolUse",
+            agy_cmd_fail.as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let failures = muninn_recorder::ledger::FailuresLedger::load(&repo);
+        assert_eq!(
+            failures.entries.len(),
+            1,
+            "AGY PostToolUse(run_command) with empty error and `Command exited with code 1.` in result must record shell failure"
+        );
+        let rec = failures.entries.values().next().unwrap();
+        assert_eq!(rec.exit_code, 1);
+
+        // Subsequent AGY PostToolUse(run_command) with `Command exited with code 0.` clears failure
+        let agy_cmd_ok = agy_cmd_fail
+            .replace("Command exited with code 1.", "Command exited with code 0.")
+            .replace("call_10569081333276831954", "call_10569081333276831955");
+        let _ = handle_hook_command(
+            "antigravity",
+            "PostToolUse",
+            agy_cmd_ok.as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert!(
+            muninn_recorder::ledger::FailuresLedger::load(&repo)
+                .entries
+                .is_empty(),
+            "AGY PostToolUse(run_command) with code 0 must clear recorded shell failure"
         );
     }
 }
