@@ -4,9 +4,14 @@ All notable changes to Huginn & Muninn (`cm`) are documented in this file.
 
 ## [3.1.1] - 2026-12-11
 
-Bug-fix release addressing verified hook protocol, cross-tool handoff, caller-break detection, and telemetry accuracy issues.
+Bug-fix release addressing verified hook protocol, cross-tool handoff, caller-break detection, auto-checkpoint safety, and telemetry accuracy issues.
+
+> **Upgrade notes**: Antigravity hooks now actually run (previously no-op); each AI edit adds about 0.3–0.9 s on a 5k-file repo on Windows; large untracked files (>1 MB) are no longer snapshotted by hook auto-checkpoints.
 
 ### Fixed
+- **Hook auto-checkpoint large untracked file guard (`cm-protocol`, `cm-timeline`, `cm-cli`)**:
+  - Hook-triggered pre-edit snapshots (`create_auto_checkpoint`) now skip untracked files larger than 1 MB (staging tracked changes via `git add -u` and filtered untracked files via `git add --pathspec-from-file=- --pathspec-file-nul`) so unignored local dumps, archives, or secrets are not written into `.git/objects` / `refs/cm/checkpoints`. Tracked files (regardless of size) and explicit `cm checkpoint` remain unchanged.
+  - Skipped paths are recorded in `.git/cm/timeline.json` (`skipped_large_untracked`), preserved untouched on disk during `cm undo` / `cm redo`, and surfaced in `cm undo` output.
 - **Unified hook payload normalization & Antigravity `toolCall` support (`cm-protocol`, `cm-rules`, `cm-cli`)**:
   - Added `cm_protocol::NormalizedEvent` and single entrypoint `normalize(harness, explicit_event, payload)` consumed by both `cm-cli` (`hook.rs`) and `cm-rules` (`local_safety.rs`), eliminating divergent payload parsing.
   - Fixed Antigravity (`antigravity`) hook payloads (`toolCall.{id, name, args}`, `conversationId`, `workspacePaths`, `error`) so `write_file` / `edit_file` edits now create pre-edit checkpoints, record write-ledger entries, and run post-edit checks.

@@ -2,8 +2,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
@@ -11,6 +12,7 @@ use cm_protocol::CheckpointEntry;
 use serde::{Deserialize, Serialize};
 
 const MAX_CHECKPOINTS: usize = 50;
+pub const AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES: u64 = 1_048_576; // 1 MiB
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TimelineState {
@@ -58,12 +60,51 @@ fn save_state(git_dir: &Path, state: &TimelineState) -> Result<()> {
     Ok(())
 }
 
+struct CaptureResult {
+    tree_oid: String,
+    changed: Vec<String>,
+    untracked: Vec<String>,
+    skipped_large_untracked: Vec<String>,
+}
+
+fn parse_porcelain_z_status(raw: &[u8]) -> (Vec<String>, Vec<String>) {
+    let mut changed = Vec::new();
+    let mut untracked = Vec::new();
+    let mut parts = raw.split(|&b| b == 0);
+    while let Some(entry) = parts.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0] as char;
+        let y = entry[1] as char;
+        let rel = String::from_utf8_lossy(&entry[3..]).to_string();
+        if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
+            // `-z` outputs a second NUL-terminated original path for renames/copies.
+            let _ = parts.next();
+        }
+        if x == '?' && y == '?' {
+            untracked.push(rel);
+        } else {
+            changed.push(rel);
+        }
+    }
+    (changed, untracked)
+}
+
+fn parse_nul_paths(raw: &[u8]) -> HashSet<String> {
+    raw.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).to_string())
+        .collect()
+}
+
 fn capture_working_tree_commit(
     repo_top: &Path,
     git_dir: &Path,
     seq: u64,
     label: &str,
-) -> Result<(String, Vec<String>, Vec<String>)> {
+    max_untracked_bytes: Option<u64>,
+) -> Result<CaptureResult> {
     let cm_dir = git_dir.join("cm");
     fs::create_dir_all(&cm_dir)?;
     let temp_index = cm_dir.join("temp.index");
@@ -74,51 +115,117 @@ fn capture_working_tree_commit(
         let _ = fs::remove_file(&temp_index);
     }
 
-    // Collect human-readable summary of dirty & untracked files
+    // Collect human-readable summary of dirty & untracked files (NUL-delimited for raw UTF-8 paths)
     let status_out = Command::new("git")
         .args([
             "-C",
             &repo_top.to_string_lossy(),
             "status",
             "--porcelain",
+            "-z",
             "-uall",
         ])
         .output()?;
-    let mut changed = Vec::new();
-    let mut untracked = Vec::new();
-    for line in String::from_utf8_lossy(&status_out.stdout).lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let code = &line[..2];
-        let rel = line[3..].trim().trim_matches('"').to_string();
-        if code == "??" {
-            untracked.push(rel);
-        } else {
-            changed.push(rel);
-        }
-    }
+    let (changed, all_untracked) = parse_porcelain_z_status(&status_out.stdout);
 
-    // Stage everything into isolated `temp.index` (respects .gitignore, never touches user's real index!)
-    let add_out = Command::new("git")
-        .args([
-            "-C",
-            &repo_top.to_string_lossy(),
-            "-c",
-            "core.autocrlf=false",
-            "-c",
-            "core.safecrlf=false",
-            "add",
-            "-A",
-        ])
-        .env("GIT_INDEX_FILE", &temp_index)
-        .output()
-        .context("git add -A into shadow index failed")?;
-    if !add_out.status.success() {
-        bail!(
-            "git shadow index stage failed: {}",
-            String::from_utf8_lossy(&add_out.stderr)
-        );
+    let (staged_untracked, skipped_large_untracked) = if let Some(limit) = max_untracked_bytes {
+        let mut small = Vec::new();
+        let mut skipped = Vec::new();
+        for rel in all_untracked {
+            let full = repo_top.join(&rel);
+            let is_large = fs::metadata(&full)
+                .map(|m| m.is_file() && m.len() > limit)
+                .unwrap_or(false);
+            if is_large {
+                skipped.push(rel);
+            } else {
+                small.push(rel);
+            }
+        }
+        (small, skipped)
+    } else {
+        (all_untracked, Vec::new())
+    };
+
+    // Stage into isolated `temp.index` (respects .gitignore, never touches user's real index!)
+    if max_untracked_bytes.is_some() {
+        // 1. Stage all tracked file modifications/deletions regardless of file size
+        let upd_out = Command::new("git")
+            .args([
+                "-C",
+                &repo_top.to_string_lossy(),
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "add",
+                "-u",
+            ])
+            .env("GIT_INDEX_FILE", &temp_index)
+            .output()
+            .context("git add -u into shadow index failed")?;
+        if !upd_out.status.success() {
+            bail!(
+                "git shadow index update failed: {}",
+                String::from_utf8_lossy(&upd_out.stderr)
+            );
+        }
+
+        // 2. Stage only untracked files <= size limit via `--pathspec-from-file=- --pathspec-file-nul`
+        if !staged_untracked.is_empty() {
+            let mut child = Command::new("git")
+                .args([
+                    "-C",
+                    &repo_top.to_string_lossy(),
+                    "-c",
+                    "core.autocrlf=false",
+                    "-c",
+                    "core.safecrlf=false",
+                    "add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ])
+                .env("GIT_INDEX_FILE", &temp_index)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("spawning git add --pathspec-from-file failed")?;
+            if let Some(mut stdin) = child.stdin.take() {
+                for rel in &staged_untracked {
+                    stdin.write_all(rel.as_bytes())?;
+                    stdin.write_all(&[0])?;
+                }
+            }
+            let add_out = child.wait_with_output()?;
+            if !add_out.status.success() {
+                bail!(
+                    "git shadow index untracked stage failed: {}",
+                    String::from_utf8_lossy(&add_out.stderr)
+                );
+            }
+        }
+    } else {
+        let add_out = Command::new("git")
+            .args([
+                "-C",
+                &repo_top.to_string_lossy(),
+                "-c",
+                "core.autocrlf=false",
+                "-c",
+                "core.safecrlf=false",
+                "add",
+                "-A",
+            ])
+            .env("GIT_INDEX_FILE", &temp_index)
+            .output()
+            .context("git add -A into shadow index failed")?;
+        if !add_out.status.success() {
+            bail!(
+                "git shadow index stage failed: {}",
+                String::from_utf8_lossy(&add_out.stderr)
+            );
+        }
     }
 
     let tree_out = Command::new("git")
@@ -165,11 +272,20 @@ fn capture_working_tree_commit(
             .output();
     }
 
-    Ok((tree_oid, changed, untracked))
+    Ok(CaptureResult {
+        tree_oid,
+        changed,
+        untracked: staged_untracked,
+        skipped_large_untracked,
+    })
 }
 
-/// Create a zero-copy shadow-index working-tree snapshot. Skips creating duplicate consecutive trees.
-pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option<CheckpointEntry>> {
+fn create_checkpoint_internal(
+    cwd: &Path,
+    source: &str,
+    label: &str,
+    max_untracked_bytes: Option<u64>,
+) -> Result<Option<CheckpointEntry>> {
     let Some((repo_top, git_dir)) = resolve_git_toplevel_and_gitdir(cwd) else {
         return Ok(None);
     };
@@ -177,11 +293,13 @@ pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option
     state.next_seq += 1;
     let seq = state.next_seq;
 
-    let (tree_oid, changed, untracked) =
-        capture_working_tree_commit(&repo_top, &git_dir, seq, label)?;
+    let captured =
+        capture_working_tree_commit(&repo_top, &git_dir, seq, label, max_untracked_bytes)?;
 
     if let Some(last) = state.checkpoints.last() {
-        if last.tree_oid == tree_oid {
+        if last.tree_oid == captured.tree_oid
+            && last.skipped_large_untracked == captured.skipped_large_untracked
+        {
             return Ok(Some(last.clone()));
         }
     }
@@ -189,12 +307,13 @@ pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option
     let entry = CheckpointEntry {
         id: format!("cp-{seq}"),
         seq,
-        tree_oid,
+        tree_oid: captured.tree_oid,
         created_at: Utc::now().timestamp(),
         source: source.to_string(),
         label: label.to_string(),
-        changed_files: changed,
-        untracked_files: untracked,
+        changed_files: captured.changed,
+        untracked_files: captured.untracked,
+        skipped_large_untracked: captured.skipped_large_untracked,
     };
     state.checkpoints.push(entry.clone());
     // Any new forward checkpoint clears stale redo history
@@ -219,28 +338,50 @@ pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option
     Ok(Some(entry))
 }
 
+/// Create an explicit shadow-index working-tree snapshot (captures all non-ignored files).
+pub fn create_checkpoint(cwd: &Path, source: &str, label: &str) -> Result<Option<CheckpointEntry>> {
+    create_checkpoint_internal(cwd, source, label, None)
+}
+
+/// Create an automatic pre-edit hook snapshot. Skips untracked files larger than 1 MB so
+/// unignored dumps/archives/secrets do not bloat `.git/objects`, while keeping tracked files intact.
+pub fn create_auto_checkpoint(
+    cwd: &Path,
+    source: &str,
+    label: &str,
+) -> Result<Option<CheckpointEntry>> {
+    create_checkpoint_internal(
+        cwd,
+        source,
+        label,
+        Some(AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES),
+    )
+}
+
 pub fn list_checkpoints(cwd: &Path) -> Result<TimelineState> {
     let (_, git_dir) =
         resolve_git_toplevel_and_gitdir(cwd).context("Not inside a Git repository")?;
     Ok(load_state(&git_dir))
 }
 
-fn restore_working_tree_to_oid(repo_top: &Path, git_dir: &Path, tree_oid: &str) -> Result<()> {
+fn restore_working_tree_to_oid(
+    repo_top: &Path,
+    git_dir: &Path,
+    tree_oid: &str,
+    preserve_untracked: &HashSet<String>,
+) -> Result<()> {
     // 1. List all non-ignored files currently in working tree
     let cur_ls = Command::new("git")
         .args([
             "-C",
             &repo_top.to_string_lossy(),
             "ls-files",
+            "-z",
             "-co",
             "--exclude-standard",
         ])
         .output()?;
-    let current_files: HashSet<String> = String::from_utf8_lossy(&cur_ls.stdout)
-        .lines()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let current_files = parse_nul_paths(&cur_ls.stdout);
 
     // 2. List all files inside target `tree_oid`
     let tgt_ls = Command::new("git")
@@ -248,6 +389,7 @@ fn restore_working_tree_to_oid(repo_top: &Path, git_dir: &Path, tree_oid: &str) 
             "-C",
             &repo_top.to_string_lossy(),
             "ls-tree",
+            "-z",
             "-r",
             "--name-only",
             tree_oid,
@@ -259,11 +401,7 @@ fn restore_working_tree_to_oid(repo_top: &Path, git_dir: &Path, tree_oid: &str) 
             tree_oid
         );
     }
-    let target_files: HashSet<String> = String::from_utf8_lossy(&tgt_ls.stdout)
-        .lines()
-        .map(|s| s.trim().trim_matches('"').to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let target_files = parse_nul_paths(&tgt_ls.stdout);
 
     // 3. Checkout target tree files into working directory via temporary index (leaves user's real staging index clean!)
     let temp_restore_idx = git_dir.join("cm").join("restore.index");
@@ -300,8 +438,11 @@ fn restore_working_tree_to_oid(repo_top: &Path, git_dir: &Path, tree_oid: &str) 
     }
     let _ = fs::remove_file(&temp_restore_idx);
 
-    // 4. Remove files that were created AFTER the target snapshot
+    // 4. Remove files that were created AFTER the target snapshot, EXCEPT skipped large untracked files
     for extra in current_files.difference(&target_files) {
+        if preserve_untracked.contains(extra) {
+            continue;
+        }
         let p = repo_top.join(extra);
         if p.is_file() {
             let _ = fs::remove_file(&p);
@@ -320,14 +461,9 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         bail!("No checkpoints recorded yet in this repository.");
     }
 
-    // Snapshot current live working tree first so `cm redo` can ALWAYS recover 100% of hand-written code!
-    state.next_seq += 1;
-    let redo_seq = state.next_seq;
-    let (cur_tree, cur_chg, cur_untracked) =
-        capture_working_tree_commit(&repo_top, &git_dir, redo_seq, "pre-undo-live-state")?;
-
-    // Pick target checkpoint: if latest checkpoint equals current tree and no explicit id given, step back one more!
-    let target_idx =
+    // Decide whether the pre-undo redo snapshot should apply the >1 MB untracked filter:
+    // keep manual `cli` checkpoints full-tree, while auto-checkpoints never bloat `.git/objects` on undo.
+    let tentative_idx =
         match target_id_or_steps {
             Some(arg) if arg.starts_with("cp-") => state
                 .checkpoints
@@ -336,36 +472,74 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
                 .with_context(|| format!("Checkpoint `{arg}` not found"))?,
             Some(num_str) => {
                 let steps: usize = num_str.parse().unwrap_or(1).max(1);
-                let mut idx = state.checkpoints.len().saturating_sub(steps);
-                if steps == 1 && state.checkpoints[idx].tree_oid == cur_tree && idx > 0 {
-                    idx -= 1;
-                }
-                idx
+                state.checkpoints.len().saturating_sub(steps)
             }
-            None => {
-                let last_idx = state.checkpoints.len() - 1;
-                if state.checkpoints[last_idx].tree_oid == cur_tree && last_idx > 0 {
-                    last_idx - 1
-                } else {
-                    last_idx
-                }
-            }
+            None => state.checkpoints.len() - 1,
         };
+    let redo_limit = if state.checkpoints[tentative_idx].source == "cli"
+        && state.checkpoints[tentative_idx]
+            .skipped_large_untracked
+            .is_empty()
+    {
+        None
+    } else {
+        Some(AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES)
+    };
 
-    let target = state.checkpoints[target_idx].clone();
+    // Snapshot current live working tree first so `cm redo` can ALWAYS recover 100% of hand-written code!
+    state.next_seq += 1;
+    let redo_seq = state.next_seq;
+    let cur = capture_working_tree_commit(
+        &repo_top,
+        &git_dir,
+        redo_seq,
+        "pre-undo-live-state",
+        redo_limit,
+    )?;
+
+    // Pick target checkpoint: if latest checkpoint equals current tree and no explicit id given, step back one more!
+    let target_idx = match target_id_or_steps {
+        Some(arg) if arg.starts_with("cp-") => tentative_idx,
+        Some(num_str) => {
+            let steps: usize = num_str.parse().unwrap_or(1).max(1);
+            let mut idx = tentative_idx;
+            if steps == 1 && state.checkpoints[idx].tree_oid == cur.tree_oid && idx > 0 {
+                idx -= 1;
+            }
+            idx
+        }
+        None => {
+            let last_idx = state.checkpoints.len() - 1;
+            if state.checkpoints[last_idx].tree_oid == cur.tree_oid && last_idx > 0 {
+                last_idx - 1
+            } else {
+                last_idx
+            }
+        }
+    };
+
+    let mut target = state.checkpoints[target_idx].clone();
+
+    let mut preserve: HashSet<String> = target.skipped_large_untracked.iter().cloned().collect();
+    for p in &cur.skipped_large_untracked {
+        if preserve.insert(p.clone()) {
+            target.skipped_large_untracked.push(p.clone());
+        }
+    }
 
     state.redo_stack.push(CheckpointEntry {
         id: format!("redo-{redo_seq}"),
         seq: redo_seq,
-        tree_oid: cur_tree,
+        tree_oid: cur.tree_oid,
         created_at: Utc::now().timestamp(),
         source: "auto-redo-guard".to_string(),
         label: "Working state before `cm undo`".to_string(),
-        changed_files: cur_chg,
-        untracked_files: cur_untracked,
+        changed_files: cur.changed,
+        untracked_files: cur.untracked,
+        skipped_large_untracked: cur.skipped_large_untracked,
     });
 
-    restore_working_tree_to_oid(&repo_top, &git_dir, &target.tree_oid)?;
+    restore_working_tree_to_oid(&repo_top, &git_dir, &target.tree_oid, &preserve)?;
     save_state(&git_dir, &state)?;
     Ok(target)
 }
@@ -378,7 +552,8 @@ pub fn redo(cwd: &Path) -> Result<CheckpointEntry> {
         .redo_stack
         .pop()
         .context("Nothing to redo (`redo` stack is empty).")?;
-    restore_working_tree_to_oid(&repo_top, &git_dir, &entry.tree_oid)?;
+    let preserve: HashSet<String> = entry.skipped_large_untracked.iter().cloned().collect();
+    restore_working_tree_to_oid(&repo_top, &git_dir, &entry.tree_oid, &preserve)?;
     save_state(&git_dir, &state)?;
     Ok(entry)
 }

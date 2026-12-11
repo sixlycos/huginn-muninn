@@ -454,6 +454,8 @@ pub struct CheckpointEntry {
     pub label: String,
     pub changed_files: Vec<String>,
     pub untracked_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_large_untracked: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

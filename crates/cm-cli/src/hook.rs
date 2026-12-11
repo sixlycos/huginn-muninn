@@ -16,7 +16,7 @@ use cm_rules::candidates::{observe_human_edit_for_candidate, record_ai_file_snap
 use cm_rules::config::load_effective_rules;
 use cm_rules::local_safety::evaluate_local_safety;
 use cm_rules::matcher::check_file;
-use cm_timeline::checkpoints::{create_checkpoint, resolve_git_toplevel_and_gitdir};
+use cm_timeline::checkpoints::{create_auto_checkpoint, resolve_git_toplevel_and_gitdir};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -291,7 +291,7 @@ pub fn handle_hook_command(
                     .iter()
                     .find_map(|p| p.parent().filter(|d| d.exists()).map(Path::to_path_buf))
                     .unwrap_or_else(|| cwd.clone());
-                let _ = create_checkpoint(&snap_dir, "pre-ai-edit", &ev.tool_name);
+                let _ = create_auto_checkpoint(&snap_dir, "pre-ai-edit", &ev.tool_name);
             }
 
             GateVerdict::allow().format_pre_tool_response(ev.harness)
@@ -1330,6 +1330,64 @@ mod tests {
         assert!(
             ledger.contains("src/moved.ts"),
             "ledger missing src/moved.ts"
+        );
+    }
+
+    #[test]
+    fn pre_tool_use_auto_checkpoint_skips_large_untracked_files() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        let app_path = ws.path().join("app.ts");
+        fs::write(&app_path, "export const x = 1;\n").unwrap();
+        Command::new("git")
+            .args(["add", "app.ts"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        Command::new("git")
+            .args(["commit", "-m", "add app"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+
+        // Write >1 MB untracked dump + 10 KB untracked note
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut big = Vec::with_capacity(1_500_000);
+        for _ in 0..1_500_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            big.push((seed & 0xff) as u8);
+        }
+        fs::write(ws.path().join("untracked_dump.bin"), &big).unwrap();
+        fs::write(ws.path().join("small.txt"), "a".repeat(10 * 1024)).unwrap();
+
+        let pre = json!({
+            "conversationId": "conv-large-skip",
+            "workspacePaths": [ws.path().to_string_lossy()],
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "id": "tc-1",
+                "name": "edit_file",
+                "args": { "Path": app_path.to_string_lossy() }
+            }
+        });
+        let resp = handle_hook_command(
+            "antigravity",
+            "PreToolUse",
+            pre.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(resp, json!({ "decision": "allow" }));
+
+        let timeline_raw = fs::read_to_string(ws.path().join(".git/cm/timeline.json")).unwrap();
+        assert!(
+            timeline_raw.contains("\"skipped_large_untracked\"")
+                && timeline_raw.contains("untracked_dump.bin"),
+            "hook PreToolUse must record skipped_large_untracked in timeline.json: {timeline_raw}"
         );
     }
 }

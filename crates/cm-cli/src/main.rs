@@ -317,6 +317,18 @@ fn run() -> Result<i32> {
                 "Restored {} ({}) — live uncommitted edits saved onto `cm redo` stack.",
                 cp.id, cp.label
             );
+            if !cp.skipped_large_untracked.is_empty() {
+                println!(
+                    "Note: {} untracked file(s) (>1 MB) were not in this snapshot and were left untouched:",
+                    cp.skipped_large_untracked.len()
+                );
+                for f in cp.skipped_large_untracked.iter().take(10) {
+                    println!("  • {f}");
+                }
+                if cp.skipped_large_untracked.len() > 10 {
+                    println!("  … and {} more", cp.skipped_large_untracked.len() - 10);
+                }
+            }
             Ok(0)
         }
 
