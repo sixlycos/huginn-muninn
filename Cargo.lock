@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-cli"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-polyglot"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -485,7 +485,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-protocol"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-recorder"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-rules"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "muninn-timeline"
-version = "3.1.1"
+version = "4.0.0"
 dependencies = [
  "anyhow",
  "blake3",

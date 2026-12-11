@@ -6,7 +6,7 @@ const CLEAN_STATUS: WorktreeStatusPayload = {
   ok: true,
   seq: 1,
   schema_version: 1,
-  version: '3.1.1',
+  version: '4.0.0',
   updated_at: 1765450000,
   workspace_path: '/workspace/demo-repo',
   is_git_repo: true,
@@ -99,12 +99,12 @@ test('renders external changes, open failures, recent denials, and sibling workt
   await view.unmount()
 })
 
-test('renders graceful degradation callout when cm binary is missing', async () => {
+test('renders graceful degradation callout when muninn binary is missing', async () => {
   const missingStatus: WorktreeStatusPayload = {
     ...CLEAN_STATUS,
     ok: false,
     cm_missing: true,
-    error: '未找到本机 `cm` / `muninn` 可执行文件。'
+    error: '未找到本机 `muninn`（或兼容别名 `cm`）可执行文件。'
   }
 
   const host = mockHost({
@@ -115,7 +115,7 @@ test('renders graceful degradation callout when cm binary is missing', async () 
 
   const view = await mount(panel, { host })
   assert.equal(view.errors.length, 0)
-  assert.ok(view.find({ text: /未检测到 cm \/ muninn CLI/ }))
+  assert.ok(view.find({ text: /未检测到 muninn CLI/ }))
   assert.ok(view.find({ text: /重新检测/ }))
   await view.unmount()
 })

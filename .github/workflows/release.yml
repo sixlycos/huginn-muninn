@@ -3,7 +3,7 @@ name: Release Prebuilt Binaries
 on:
   push:
     tags:
-      - "v3.*"
+      - "v4.*"
 
 permissions:
   contents: write
@@ -16,16 +16,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            asset: cm-linux-x86_64
+            asset: muninn-linux-x86_64
           - os: macos-latest
             target: aarch64-apple-darwin
-            asset: cm-macos-arm64
+            asset: muninn-macos-arm64
           - os: macos-latest
             target: x86_64-apple-darwin
-            asset: cm-macos-x86_64
+            asset: muninn-macos-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            asset: cm-windows-x86_64.exe
+            asset: muninn-windows-x86_64.exe
 
     runs-on: ${{ matrix.os }}
 
@@ -39,16 +39,16 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --bin muninn --target ${{ matrix.target }}
 
       - name: Package asset & SHA-256 checksum
         shell: bash
         run: |
           mkdir -p dist
-          if [ -f "target/${{ matrix.target }}/release/cm.exe" ]; then
-            cp "target/${{ matrix.target }}/release/cm.exe" "dist/${{ matrix.asset }}"
+          if [ -f "target/${{ matrix.target }}/release/muninn.exe" ]; then
+            cp "target/${{ matrix.target }}/release/muninn.exe" "dist/${{ matrix.asset }}"
           else
-            cp "target/${{ matrix.target }}/release/cm" "dist/${{ matrix.asset }}"
+            cp "target/${{ matrix.target }}/release/muninn" "dist/${{ matrix.asset }}"
             chmod +x "dist/${{ matrix.asset }}"
           fi
           cd dist

@@ -1,9 +1,9 @@
-# `cm status --json` 输出 Schema（v1）
+# `muninn status --json` 输出 Schema（v1）
 
 命令：
 
 ```bash
-cm status --json [--path <worktree>]
+muninn status --json [--path <worktree>]
 ```
 
 - **只读保证**：仅读取 `<git-dir>/muninn/`（以及同仓兄弟 worktree 的 `<common-git-dir>/worktrees/*/muninn/writes.json`）与当前工作区文件，**绝不写入或修改任何账本、送达状态或 Git 对象**，适合 Orca 侧边栏等只读面板周期刷新。
@@ -16,7 +16,7 @@ cm status --json [--path <worktree>]
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `schema_version` | `number` | 固定为 `1`（后续不兼容变更递增） |
-| `version` | `string` | 当前 `cm` 二进制版本号 |
+| `version` | `string` | 当前 `muninn` 二进制版本号 |
 | `updated_at` | `number` | 生成时间戳（Unix 秒） |
 | `workspace_path` | `string` | 规范化后的目标工作区根目录（`/` 分隔） |
 | `is_git_repo` | `boolean` | 目标路径是否位于 Git 仓库 / worktree 内 |
@@ -100,7 +100,7 @@ cm status --json [--path <worktree>]
 ```json
 {
   "schema_version": 1,
-  "version": "3.1.1",
+  "version": "4.0.0",
   "updated_at": 1765450050,
   "workspace_path": "/workspace/demo-repo",
   "is_git_repo": true,

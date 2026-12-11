@@ -10,10 +10,10 @@ members = [
 ]
 
 [workspace.package]
-version = "3.1.1"
+version = "4.0.0"
 edition = "2021"
 license = "MIT"
-description = "cm (Huginn & Muninn) — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot import-proven caller checks, and lossless undo/redo for Claude Code, Codex, Antigravity, and Orca"
+description = "muninn (Huginn & Muninn) — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot import-proven caller checks, and lossless undo/redo for Claude Code, Codex, Antigravity, and Orca"
 
 [workspace.dependencies]
 anyhow = "1.0"

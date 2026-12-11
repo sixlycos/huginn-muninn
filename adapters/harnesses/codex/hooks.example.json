@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook codex --event SessionStart"
+            "command": "muninn hook codex --event SessionStart"
           }
         ]
       }
@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook codex --event UserPromptSubmit"
+            "command": "muninn hook codex --event UserPromptSubmit"
           }
         ]
       }
@@ -26,7 +26,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook codex --event PreToolUse"
+            "command": "muninn hook codex --event PreToolUse"
           }
         ]
       }
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook codex --event PostToolUse"
+            "command": "muninn hook codex --event PostToolUse"
           }
         ]
       }
@@ -47,7 +47,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook codex --event Stop"
+            "command": "muninn hook codex --event Stop"
           }
         ]
       }

@@ -41,19 +41,24 @@ jobs:
       - name: Run pure-Rust workspace unit & integration tests
         run: cargo test --workspace
 
-      - name: Build single-binary `cm` release executable
+      - name: Build single-binary `muninn` (and `cm` alias) release executables
         run: cargo build --release
 
-      - name: Verify `cm init` read-only default & CLI smoke checks
+      - name: Verify `muninn init` read-only default, CLI smoke checks & `cm` alias notice
         shell: bash
         run: |
-          BIN="./target/release/cm"
-          if [ -f "./target/release/cm.exe" ]; then
-            BIN="./target/release/cm.exe"
+          BIN="./target/release/muninn"
+          ALIAS_BIN="./target/release/cm"
+          if [ -f "./target/release/muninn.exe" ]; then
+            BIN="./target/release/muninn.exe"
+            ALIAS_BIN="./target/release/cm.exe"
           fi
           "$BIN" --version
           "$BIN" doctor
           "$BIN" init
           "$BIN" lang list
           "$BIN" status --json
+          "$ALIAS_BIN" --version 2>alias.stderr.txt
+          grep -F "cm is renamed to muninn; this alias will be removed in v4.1" alias.stderr.txt
+          rm -f alias.stderr.txt
           git diff --exit-code

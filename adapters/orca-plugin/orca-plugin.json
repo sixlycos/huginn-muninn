@@ -3,7 +3,7 @@
   "id": "muninn-panel",
   "name": "雾尼 Muninn",
   "version": "4.0.0",
-  "description": "只读展示当前 worktree 的真实状态：外部改动、未清除失败命令、最近改前拦截记录、同仓兄弟 worktree 并行编辑提醒与新会话黑匣子预览（数据直接来自 `cm status --json`）。",
+  "description": "只读展示当前 worktree 的真实状态：外部改动、未清除失败命令、最近改前拦截记录、同仓兄弟 worktree 并行编辑提醒与新会话黑匣子预览（数据直接来自 `muninn status --json`）。",
   "engines": {
     "orca": ">=1.4.259"
   },

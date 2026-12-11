@@ -1,4 +1,4 @@
-// 雾尼 Muninn 只读 Orca 侧边栏面板（数据源：`cm status --json`）
+// 雾尼 Muninn 只读 Orca 侧边栏面板（数据源：`muninn status --json`）
 import {
   atom,
   Badge,
@@ -98,9 +98,9 @@ export default function MuninnPanel() {
     return (
       <Box padding="md">
         <Stack gap="sm">
-          <Callout tone="warning" title="未检测到 cm / muninn CLI" icon="warning">
+          <Callout tone="warning" title="未检测到 muninn CLI" icon="warning">
             {status?.error ??
-              '本机未找到 cm / muninn 可执行文件。安装后将其放入 ~/.local/bin 或 PATH，点击下方按钮重新检测。'}
+              '本机未找到 muninn（或兼容别名 cm）可执行文件。安装后将其放入 ~/.local/bin 或 PATH，点击下方按钮重新检测。'}
           </Callout>
           <Button icon="refresh" onPress={() => void refreshStatus(true)} disabled={refreshing}>
             重新检测
@@ -114,7 +114,7 @@ export default function MuninnPanel() {
     return (
       <Box padding="md">
         <Stack gap="sm">
-          <Callout tone="danger" title="cm status 执行失败" icon="error">
+          <Callout tone="danger" title="muninn status 执行失败" icon="error">
             {status.error ?? '未知错误'}
           </Callout>
           <Button icon="refresh" onPress={() => void refreshStatus(true)} disabled={refreshing}>

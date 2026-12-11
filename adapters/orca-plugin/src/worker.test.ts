@@ -3,16 +3,25 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import { fetchWorktreeStatus, formatStatusBarSummary, resolveCmExe } from './worker'
 
-test('resolveCmExe finds binary via env override or ~/.local/bin without touching Python', () => {
+test('resolveCmExe prefers muninn binary over legacy cm without touching Python', () => {
   const winHome = 'C:\\Users\\dev'
-  const expected = path.join(winHome, '.local', 'bin', 'cm.exe')
-  const found = resolveCmExe({
+  const muninnExe = path.join(winHome, '.local', 'bin', 'muninn.exe')
+  const cmExe = path.join(winHome, '.local', 'bin', 'cm.exe')
+  const foundPreferred = resolveCmExe({
     env: {},
     homeDir: winHome,
     platform: 'win32',
-    existsSync: (p) => p === expected
+    existsSync: (p) => p === muninnExe || p === cmExe
   })
-  assert.equal(found, expected)
+  assert.equal(foundPreferred, muninnExe)
+
+  const foundFallback = resolveCmExe({
+    env: {},
+    homeDir: winHome,
+    platform: 'win32',
+    existsSync: (p) => p === cmExe
+  })
+  assert.equal(foundFallback, cmExe)
 
   const missing = resolveCmExe({
     env: {},
@@ -23,20 +32,20 @@ test('resolveCmExe finds binary via env override or ~/.local/bin without touchin
   assert.equal(missing, null)
 })
 
-test('fetchWorktreeStatus degrades cleanly when cm binary is missing', async () => {
+test('fetchWorktreeStatus degrades cleanly when muninn binary is missing', async () => {
   const res = await fetchWorktreeStatus('/workspace/demo', { cmExe: null })
   assert.equal(res.ok, false)
   assert.equal(res.cm_missing, true)
-  assert.ok((res.error ?? '').includes('cm'))
+  assert.ok((res.error ?? '').includes('muninn'))
   const bar = formatStatusBarSummary(res)
   assert.equal(bar.tone, 'warning')
   assert.ok(bar.text.includes('未安装'))
 })
 
-test('fetchWorktreeStatus parses real cm status --json output with external changes', async () => {
+test('fetchWorktreeStatus parses real muninn status --json output with external changes', async () => {
   const raw = JSON.stringify({
     schema_version: 1,
-    version: '3.1.1',
+    version: '4.0.0',
     updated_at: 1765450050,
     workspace_path: '/workspace/demo',
     is_git_repo: true,
@@ -60,7 +69,7 @@ test('fetchWorktreeStatus parses real cm status --json output with external chan
   })
 
   const res = await fetchWorktreeStatus('/workspace/demo', {
-    cmExe: '/usr/local/bin/cm',
+    cmExe: '/usr/local/bin/muninn',
     runner: async (_exe, args) => {
       assert.deepEqual(args, ['status', '--json', '--path', '/workspace/demo'])
       return { code: 0, stdout: raw, stderr: '' }

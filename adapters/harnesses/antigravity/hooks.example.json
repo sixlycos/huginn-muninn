@@ -4,14 +4,14 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "cm hook antigravity --event SessionStart",
+        "command": "muninn hook antigravity --event SessionStart",
         "timeout": 10
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "cm hook antigravity --event PreInvocation",
+        "command": "muninn hook antigravity --event PreInvocation",
         "timeout": 10
       }
     ],
@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook antigravity --event PreToolUse",
+            "command": "muninn hook antigravity --event PreToolUse",
             "timeout": 10
           }
         ]
@@ -33,7 +33,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cm hook antigravity --event PostToolUse",
+            "command": "muninn hook antigravity --event PostToolUse",
             "timeout": 10
           }
         ]
@@ -42,7 +42,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "cm hook antigravity --event Stop",
+        "command": "muninn hook antigravity --event Stop",
         "timeout": 10
       }
     ]

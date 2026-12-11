@@ -1,4 +1,4 @@
-// Muninn Read-Only Orca Plugin Worker — thin shell over `cm status --json [--path <worktree>]`
+// Muninn Read-Only Orca Plugin Worker — thin shell over `muninn status --json [--path <worktree>]`
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -121,7 +121,7 @@ export async function fetchWorktreeStatus(
     return emptyStatusPayload(workspacePath, {
       ok: false,
       cm_missing: true,
-      error: '未找到本机 `cm` / `muninn` 可执行文件。请先安装并加入 PATH 或 ~/.local/bin。'
+      error: '未找到本机 `muninn`（或兼容别名 `cm`）可执行文件。请先安装并加入 PATH 或 ~/.local/bin。'
     })
   }
 
@@ -144,7 +144,7 @@ export async function fetchWorktreeStatus(
   if (res.code !== 0) {
     return emptyStatusPayload(workspacePath, {
       ok: false,
-      error: res.stderr.trim() || `cm status 返回退出码 ${res.code}`
+      error: res.stderr.trim() || `muninn status 返回退出码 ${res.code}`
     })
   }
 
@@ -158,7 +158,7 @@ export async function fetchWorktreeStatus(
   } catch (err) {
     return emptyStatusPayload(workspacePath, {
       ok: false,
-      error: `解析 cm status --json 输出失败：${String(err)}`
+      error: `解析 muninn status --json 输出失败：${String(err)}`
     })
   }
 }
@@ -233,7 +233,7 @@ export function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('muninn.refresh', async () => {
     const st = await refresh(true)
-    if (st.cm_missing) return st.error ?? '未找到 cm 可执行文件'
+    if (st.cm_missing) return st.error ?? '未找到 muninn 可执行文件'
     if (!st.ok) return `刷新失败：${st.error ?? '未知错误'}`
     return `已刷新：外部改动 ${st.external_changes.length}，未清除失败 ${st.open_failures.length}，兄弟 worktree 并行 ${st.sibling_worktrees.length}`
   })
