@@ -478,13 +478,8 @@ fn extract_ast_exports_and_calls(
     let is_py_top =
         lang == BuiltinLang::Python && node.parent().map(|p| p.kind() == "module").unwrap_or(false);
     let is_go_top = lang == BuiltinLang::Go && kind == "function_declaration";
-    let is_c_java_fn = matches!(
-        lang,
-        BuiltinLang::C | BuiltinLang::Cpp | BuiltinLang::Java | BuiltinLang::CSharp
-    ) && matches!(kind, "function_definition" | "method_declaration");
 
-    let exported =
-        parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top || is_c_java_fn;
+    let exported = parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top;
 
     if exported
         && matches!(
@@ -733,31 +728,6 @@ fn extract_resolved_imports(
                 }
             }
         }
-        BuiltinLang::C | BuiltinLang::Cpp => {
-            let inc_re = Regex::new(r#"(?m)^\s*#\s*include\s+"([^"]+)""#).unwrap();
-            let fn_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
-            for cap in inc_re.captures_iter(code) {
-                let spec = &cap[1];
-                if let Some(target_path) =
-                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
-                {
-                    // Header exports become directly callable in C/C++ translation unit
-                    if let Ok(hdr_src) = fs::read_to_string(ws_root.join(&target_path)) {
-                        for fcap in fn_re.captures_iter(&hdr_src) {
-                            let fn_name = &fcap[1];
-                            bindings.insert(
-                                fn_name.to_string(),
-                                ImportBinding {
-                                    target_path: target_path.clone(),
-                                    exported_name: fn_name.to_string(),
-                                },
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        BuiltinLang::Java | BuiltinLang::CSharp => {}
     }
 
     bindings

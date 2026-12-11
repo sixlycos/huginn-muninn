@@ -14,10 +14,6 @@ pub enum BuiltinLang {
     Python,
     Rust,
     Go,
-    Java,
-    C,
-    Cpp,
-    CSharp,
 }
 
 impl BuiltinLang {
@@ -35,10 +31,6 @@ impl BuiltinLang {
             "py" | "pyi" => Some(Self::Python),
             "rs" => Some(Self::Rust),
             "go" => Some(Self::Go),
-            "java" => Some(Self::Java),
-            "c" | "h" => Some(Self::C),
-            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
-            "cs" => Some(Self::CSharp),
             _ => None,
         }
     }
@@ -52,10 +44,6 @@ impl BuiltinLang {
             Self::Python => "python",
             Self::Rust => "rust",
             Self::Go => "go",
-            Self::Java => "java",
-            Self::C => "c",
-            Self::Cpp => "cpp",
-            Self::CSharp => "csharp",
         }
     }
 
@@ -86,10 +74,6 @@ impl BuiltinLang {
             Self::Python => matches!(f.as_str(), "python" | "py"),
             Self::Rust => matches!(f.as_str(), "rust" | "rs"),
             Self::Go => matches!(f.as_str(), "go" | "golang"),
-            Self::Java => f == "java",
-            Self::C => matches!(f.as_str(), "c" | "c/cpp"),
-            Self::Cpp => matches!(f.as_str(), "cpp" | "c++" | "c/cpp"),
-            Self::CSharp => matches!(f.as_str(), "csharp" | "c#" | "cs"),
         }
     }
 
@@ -100,15 +84,11 @@ impl BuiltinLang {
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
-            Self::Java => tree_sitter_java::LANGUAGE.into(),
-            Self::C => tree_sitter_c::LANGUAGE.into(),
-            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
         }
     }
 }
 
-/// Detect 30+ extended languages for polyglot workspace telemetry (zero background network!).
+/// Detect extended languages (including C/C++/Java/C#, loadable via local grammar plugin dir).
 pub fn detect_extended_language(path: &Path) -> Option<&'static str> {
     let ext = path
         .extension()
@@ -116,6 +96,10 @@ pub fn detect_extended_language(path: &Path) -> Option<&'static str> {
         .unwrap_or("")
         .to_ascii_lowercase();
     match ext.as_str() {
+        "c" | "h" => Some("c"),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some("cpp"),
+        "java" => Some("java"),
+        "cs" => Some("csharp"),
         "kt" | "kts" => Some("kotlin"),
         "swift" => Some("swift"),
         "dart" => Some("dart"),

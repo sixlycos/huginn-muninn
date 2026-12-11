@@ -695,12 +695,10 @@ fn run() -> Result<i32> {
                     );
                 }
                 _ => {
-                    println!(
-                        "Built-in static Tree-sitter languages (100% zero-config, zero-download):"
-                    );
-                    println!("  typescript, tsx, javascript, vue/svelte/astro (<script>), python, rust, go, java, c, cpp, csharp");
-                    println!("\nAuto-sensed extended languages (30+):");
-                    println!("  kotlin, swift, dart, ruby, php, zig, solidity, lua, elixir, scala, haskell, ocaml, gleam, nim, clojure, erlang, r, julia, sql, graphql, protobuf, toml, yaml, dockerfile, terraform, nix, powershell, shell, css, scss, html");
+                    println!("Built-in static Tree-sitter languages (zero-config, zero-download):");
+                    println!("  typescript, tsx, javascript, vue/svelte/astro (<script>), python, go, rust");
+                    println!("\nExtended / plugin-directory languages (`cm lang add <name>` -> ~/.cm/grammars):");
+                    println!("  c, cpp, java, csharp, kotlin, swift, dart, ruby, php, zig, solidity, lua, elixir, scala, haskell, ocaml, gleam, nim, clojure, erlang, r, julia, sql, graphql, protobuf, toml, yaml, dockerfile, terraform, nix, powershell, shell, css, scss, html");
                 }
             }
             Ok(0)

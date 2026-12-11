@@ -367,7 +367,6 @@ fn is_import_node_kind(lang: BuiltinLang, kind: &str) -> bool {
         }
         BuiltinLang::Go => kind == "import_declaration",
         BuiltinLang::Rust => kind == "use_declaration",
-        _ => false,
     }
 }
 
@@ -543,10 +542,6 @@ fn extract_canonical_import_items(
                 }
             }
             out.push(format!("rs:{}", code_strs.join(" ")));
-        }
-        _ => {
-            let toks = collect_tokens(node, src, lang);
-            out.push(render_token_list(&toks));
         }
     }
 }

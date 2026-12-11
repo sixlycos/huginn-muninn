@@ -331,33 +331,5 @@ pub fn resolve_import_target(
             }
             None
         }
-        BuiltinLang::C | BuiltinLang::Cpp => {
-            for base in [
-                caller_dir.to_path_buf(),
-                zone_root.join("include"),
-                zone_root.join("src"),
-            ] {
-                let cand = normalize_lexically(&base.join(spec));
-                if let Some(rel) = to_ws_rel(ws_root, &cand) {
-                    return Some(rel);
-                }
-            }
-            None
-        }
-        BuiltinLang::Java => {
-            let rel_java = format!("{}.java", spec.replace('.', "/"));
-            for base in [
-                zone_root.join("src/main/java"),
-                zone_root.join("src"),
-                zone_root,
-            ] {
-                let cand = base.join(&rel_java);
-                if let Some(rel) = to_ws_rel(ws_root, &cand) {
-                    return Some(rel);
-                }
-            }
-            None
-        }
-        BuiltinLang::CSharp => None,
     }
 }
