@@ -13,14 +13,11 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
 use cm_polyglot::autosense::scan_workspace_topology;
 use cm_polyglot::graph::PolyglotGraph;
 use cm_polyglot::index_cache::build_or_refresh_full_index;
 use cm_polyglot::languages::BuiltinLang;
-use cm_protocol::{
-    resolve_cm_home, resolve_user_home, CallerBreak, DeliveryReport, DiagSeverity, DiagnosticItem,
-};
+use cm_protocol::{resolve_cm_home, resolve_user_home, CallerBreak, DiagSeverity, DiagnosticItem};
 use cm_rules::candidates::{approve_candidate, dismiss_candidate, list_pending_candidates};
 use cm_rules::config::load_effective_rules;
 use cm_rules::matcher::check_file;
@@ -59,7 +56,6 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm redo                      Restore working tree state saved before `cm undo`
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
-  cm ship [-m \"commit msg\"] [--dry-run] [--fast]   (Local commit only — NEVER touches `git push`)
 
 RULES, LANGUAGES & CROSS-ADE HANDOFF:
   cm rules <list|candidates|approve|dismiss|stats>
@@ -804,125 +800,6 @@ fn run() -> Result<i32> {
                 }
             }
             Ok(0)
-        }
-
-        "ship" => {
-            let dry_run = rest.iter().any(|a| a == "--dry-run");
-            let fast = rest.iter().any(|a| a == "--fast");
-            let mut commit_msg: Option<String> = None;
-            let mut i = 0;
-            while i < rest.len() {
-                if (rest[i] == "-m" || rest[i] == "--message") && i + 1 < rest.len() {
-                    commit_msg = Some(rest[i + 1].clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-
-            let chk = execute_checks(
-                &ws_root,
-                git_repo.as_ref().map(|r| r.git_dir.as_path()),
-                &cm_home,
-                &[],
-                fast,
-            );
-            let head_before = Command::new("git")
-                .args([
-                    "-C",
-                    &ws_root.to_string_lossy(),
-                    "rev-parse",
-                    "--short",
-                    "HEAD",
-                ])
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-
-            let mut commit_after: Option<String> = None;
-            if chk.ok && !dry_run {
-                if let Some(msg) = &commit_msg {
-                    if !chk.touched_files.is_empty() {
-                        let mut add_cmd = Command::new("git");
-                        add_cmd.args(["-C", &ws_root.to_string_lossy(), "add", "--"]);
-                        for f in &chk.touched_files {
-                            add_cmd.arg(f);
-                        }
-                        let add_out = add_cmd.output()?;
-                        if !add_out.status.success() {
-                            bail!(
-                                "git add failed: {}",
-                                String::from_utf8_lossy(&add_out.stderr)
-                            );
-                        }
-                        let c_out = Command::new("git")
-                            .args(["-C", &ws_root.to_string_lossy(), "commit", "-m", msg])
-                            .output()?;
-                        if !c_out.status.success() {
-                            bail!(
-                                "git commit failed: {}",
-                                String::from_utf8_lossy(&c_out.stderr)
-                            );
-                        }
-                        commit_after = Command::new("git")
-                            .args([
-                                "-C",
-                                &ws_root.to_string_lossy(),
-                                "rev-parse",
-                                "--short",
-                                "HEAD",
-                            ])
-                            .output()
-                            .ok()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-                    }
-                }
-            }
-
-            let now = Utc::now().timestamp();
-            let rep_id = format!(
-                "ship-{}",
-                &blake3::hash(format!("{}:{now}", ws_root.display()).as_bytes()).to_hex()[..10]
-            );
-            let visual_html = ws_root
-                .join(".cm/ui/compare.html")
-                .is_file()
-                .then(|| ".cm/ui/compare.html".to_string());
-
-            let report = DeliveryReport {
-                report_id: rep_id.clone(),
-                created_at: now,
-                repo_root: ws_root.to_string_lossy().replace('\\', "/"),
-                git_head_before: head_before,
-                git_commit_after: commit_after.clone(),
-                touched_files: chk.touched_files.clone(),
-                diagnostics_count: chk.diagnostics.len(),
-                caller_breaks: chk.caller_breaks.clone(),
-                checks_passed: chk.ok,
-                check_summary: if chk.zone_summaries.is_empty() {
-                    format!("{} file(s) verified", chk.touched_files.len())
-                } else {
-                    chk.zone_summaries.join("; ")
-                },
-                visual_html,
-            };
-
-            let rep_dir = ws_root.join(".cm").join("reports");
-            fs::create_dir_all(&rep_dir)?;
-            let rep_file = rep_dir.join(format!("{rep_id}.json"));
-            fs::write(&rep_file, serde_json::to_string_pretty(&report)?)?;
-
-            println!(
-                "cm ship: {} | report: {}{}",
-                if chk.ok { "READY" } else { "BLOCKED" },
-                rep_file.display(),
-                commit_after
-                    .as_deref()
-                    .map(|c| format!(" | local commit: {c} (push stays yours)"))
-                    .unwrap_or_default()
-            );
-            Ok(if chk.ok { 0 } else { 1 })
         }
 
         "audit-privacy" => {

@@ -638,21 +638,6 @@ pub struct CheckpointEntry {
     pub skipped_large_untracked: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeliveryReport {
-    pub report_id: String,
-    pub created_at: i64,
-    pub repo_root: String,
-    pub git_head_before: String,
-    pub git_commit_after: Option<String>,
-    pub touched_files: Vec<String>,
-    pub diagnostics_count: usize,
-    pub caller_breaks: Vec<CallerBreak>,
-    pub checks_passed: bool,
-    pub check_summary: String,
-    pub visual_html: Option<String>,
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
