@@ -1,4 +1,4 @@
-name: CI (macOS / Windows / Linux)
+name: CI (Windows · macOS · Linux)
 
 on:
   push:
@@ -12,7 +12,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.12"]
 
     runs-on: ${{ matrix.os }}
 
@@ -20,38 +19,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
-      - name: Run v3 Rust native core unit & integration tests
+      - name: Run pure-Rust workspace unit & integration tests
         run: cargo test --workspace
 
-      - name: Run privacy audit & standalone core parity gate
+      - name: Build single-binary `cm` release executable
+        run: cargo build --release
+
+      - name: Verify `cm init` read-only default & `cm audit-privacy` gate
+        shell: bash
         run: |
-          python -X utf8 scripts/privacy_audit.py
-          python -X utf8 scripts/sync_standalone.py --check
-
-      - name: Run Muninn 22-suite test harness
-        run: python -X utf8 packages/muninn/bin/run_tests.py
-
-      - name: Run Huginn 7-suite self-test
-        run: python -X utf8 packages/huginn/scripts/cm_selftest.py
-
-      - name: Dry-run modular installer (both / huginn / muninn), uninstaller & doctor
-        run: |
-          python -X utf8 scripts/install.py --component both --apply --dry-run --json
-          python -X utf8 scripts/install.py --component huginn --apply --dry-run --json
-          python -X utf8 scripts/install.py --component muninn --apply --dry-run --json
-          python -X utf8 scripts/install.py --uninstall --component both --dry-run --json
-          python -X utf8 scripts/install.py --doctor
-
-      - name: Run reproducible benchmark smoke check
-        run: python -X utf8 scripts/benchmark.py --cards 40
+          BIN="./target/release/cm"
+          if [ -f "./target/release/cm.exe" ]; then
+            BIN="./target/release/cm.exe"
+          fi
+          "$BIN" --version
+          "$BIN" doctor
+          "$BIN" init
+          "$BIN" lang list
+          "$BIN" audit-privacy
+          git diff --exit-code

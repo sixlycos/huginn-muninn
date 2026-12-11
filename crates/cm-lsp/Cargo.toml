@@ -1,0 +1,17 @@
+[package]
+name = "cm-lsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cm-polyglot = { path = "../cm-polyglot" }
+cm-protocol = { path = "../cm-protocol" }
+cm-rules = { path = "../cm-rules" }
+cm-timeline = { path = "../cm-timeline" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

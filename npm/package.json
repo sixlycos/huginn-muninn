@@ -1,0 +1,16 @@
+{
+  "name": "@sixlycos/cm",
+  "version": "3.1.0",
+  "description": "cm (Huginn & Muninn) — Universal polyglot code checks, instant undo timeline, LSP diagnostics, and zero-dependency dev tools for any AI coding environment",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sixlycos/huginn-muninn.git"
+  },
+  "bin": {
+    "cm": "./bin/cm.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

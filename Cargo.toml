@@ -1,36 +1,45 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/raven-protocol",
-    "crates/raven-sandbox",
-    "crates/raven-spinal",
-    "crates/raven-gravity",
-    "crates/raven-cli",
+    "crates/cm-protocol",
+    "crates/cm-polyglot",
+    "crates/cm-rules",
+    "crates/cm-timeline",
+    "crates/cm-lsp",
+    "crates/cm-web",
+    "crates/cm-cli",
 ]
 
 [workspace.package]
-version = "3.0.0"
+version = "3.1.0"
 edition = "2021"
 license = "MIT"
-description = "Huginn & Muninn v3 — Single-binary instant code checks, isolated sandboxes, and zero-MCP auto-learned rules for AI coding agents"
+description = "cm (Huginn & Muninn) — Universal polyglot code checks, instant undo timeline, LSP diagnostics, and zero-dependency dev tools for any AI coding environment"
 
 [workspace.dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 blake3 = "1.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 globset = "0.4"
 notify = "6.1"
 regex = "1.11"
-rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 tempfile = "3.13"
 toml = "0.8"
 tree-sitter = "0.25"
+tree-sitter-c = "0.24.2"
+tree-sitter-c-sharp = "0.24.0"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
 tree-sitter-python = "0.25.0"
 tree-sitter-rust = "0.24.2"
 tree-sitter-typescript = "0.23.2"
+tungstenite = "0.24"
+ureq = "2.10"
 
 [profile.release]
 opt-level = 3

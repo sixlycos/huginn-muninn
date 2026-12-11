@@ -1,18 +1,13 @@
 {
-  "muninn": {
-    "enabled": true,
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness antigravity",
-        "timeout": 10
-      }
-    ],
+  "hooks": {
     "PreInvocation": [
       {
-        "type": "command",
-        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness antigravity",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cm hook antigravity --event PreInvocation"
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -21,8 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness antigravity",
-            "timeout": 10
+            "command": "cm hook antigravity --event PreToolUse"
           }
         ]
       }
@@ -33,17 +27,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness antigravity",
-            "timeout": 10
+            "command": "cm hook antigravity --event PostToolUse"
           }
         ]
       }
     ],
     "Stop": [
       {
-        "type": "command",
-        "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness antigravity",
-        "timeout": 10
+        "hooks": [
+          {
+            "type": "command",
+            "command": "cm hook antigravity --event Stop"
+          }
+        ]
       }
     ]
   }

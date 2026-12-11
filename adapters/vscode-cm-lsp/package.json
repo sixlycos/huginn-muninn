@@ -1,0 +1,30 @@
+{
+  "name": "vscode-cm-lsp",
+  "displayName": "cm Polyglot Instant Check (LSP)",
+  "description": "Lightweight STDIO bridge for `cm lsp` — real-time cross-file caller break & TOML rule diagnostics in VS Code, Cursor, and Windsurf.",
+  "version": "3.1.0",
+  "publisher": "sixlycos",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "cm LSP",
+      "properties": {
+        "cm.lsp.path": {
+          "type": "string",
+          "default": "cm",
+          "description": "Path to the `cm` binary."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

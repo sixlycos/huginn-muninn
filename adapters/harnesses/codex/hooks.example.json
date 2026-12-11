@@ -1,47 +1,33 @@
 {
   "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness codex",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness codex",
-            "timeout": 10
+            "command": "cm hook codex --event UserPromptSubmit"
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness codex",
-            "timeout": 10
+            "command": "cm hook codex --event PreToolUse"
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness codex",
-            "timeout": 10
+            "command": "cm hook codex --event PostToolUse"
           }
         ]
       }
@@ -51,8 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness codex",
-            "timeout": 10
+            "command": "cm hook codex --event Stop"
           }
         ]
       }

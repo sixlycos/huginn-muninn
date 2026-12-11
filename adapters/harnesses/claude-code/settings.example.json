@@ -1,59 +1,33 @@
 {
   "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_session_start.py\" --harness claude",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_pre_invocation.py\" --harness claude",
-            "timeout": 10
+            "command": "cm hook claude --event UserPromptSubmit"
           }
         ]
       }
     ],
     "PreToolUse": [
       {
-        "matcher": "*",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_guard.py\" --harness claude",
-            "timeout": 10
+            "command": "cm hook claude --event PreToolUse"
           }
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "*",
+        "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
-    "PostToolUseFailure": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_post_tool.py\" --harness claude --failure",
-            "timeout": 10
+            "command": "cm hook claude --event PostToolUse"
           }
         ]
       }
@@ -63,21 +37,10 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"<PYTHON>\" -X utf8 \"<MUNINN_BIN>/muninn_stop.py\" --harness claude",
-            "timeout": 10
+            "command": "cm hook claude --event Stop"
           }
         ]
       }
     ]
-  },
-  "mcpServers": {
-    "muninn": {
-      "command": "<PYTHON>",
-      "args": ["-X", "utf8", "<MUNINN_BIN>/muninn_mcp.py"],
-      "env": {
-        "PYTHONUTF8": "1",
-        "MUNINN_MEMORY_ROOT": "<MEMORY_ROOT>"
-      }
-    }
   }
 }

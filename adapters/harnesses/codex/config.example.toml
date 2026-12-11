@@ -1,9 +1,0 @@
-# Example OpenAI Codex ~/.codex/config.toml snippet for Muninn MCP
-
-[mcp_servers.muninn]
-command = "<PYTHON>"
-args = ["-X", "utf8", "<MUNINN_BIN>/muninn_mcp.py"]
-
-[mcp_servers.muninn.env]
-PYTHONUTF8 = "1"
-MUNINN_MEMORY_ROOT = "<MEMORY_ROOT>"

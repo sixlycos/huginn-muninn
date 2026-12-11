@@ -96,12 +96,18 @@ const WATCH_FILES = [
 ]
 
 export function resolveRavenExe(platform: NodeJS.Platform = process.platform): string | null {
+  if (process.env.CM_EXE?.trim() && fs.existsSync(process.env.CM_EXE.trim())) {
+    return process.env.CM_EXE.trim()
+  }
   if (process.env.RAVEN_EXE?.trim() && fs.existsSync(process.env.RAVEN_EXE.trim())) {
     return process.env.RAVEN_EXE.trim()
   }
-  const binName = platform === 'win32' ? 'rvn.exe' : 'rvn'
-  const cand = path.join(os.homedir(), '.local', 'bin', binName)
-  return fs.existsSync(cand) ? cand : null
+  const names = platform === 'win32' ? ['cm.exe', 'rvn.exe'] : ['cm', 'rvn']
+  for (const binName of names) {
+    const cand = path.join(os.homedir(), '.local', 'bin', binName)
+    if (fs.existsSync(cand)) return cand
+  }
+  return null
 }
 
 export function resolvePythonExe(platform: NodeJS.Platform = process.platform): string {

@@ -1,46 +1,51 @@
-# AGENTS.md — Installation & Operations Guide for AI Agents
+# AGENTS.md — Non-Interactive Guide for AI Coding Agents
 
-When a user asks you (**OpenAI Codex**, **Claude Code**, **Google Antigravity**, or **Orca**) to install, verify, or uninstall **Huginn & Muninn**, follow these exact, non-interactive steps.
+When a developer asks **Cursor**, **Windsurf**, **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Zed**, **Aider**, or **OpenCode** to set up, use, or remove **Huginn & Muninn (`cm` v3.1)**, follow these exact commands.
 
-## 1. Choose Native v3 (Rust) or Pure-Python Fallback
-
-- **If `cargo` is installed** *(recommended — builds the `<6 ms` native `rvn` / `cm` v3 binary with `1 ms` `tree-sitter` instant edit checks and `0` resident MCP overhead)*:
-  ```bash
-  cargo build --release
-  ```
-  Copy `target/release/rvn` (or `target\release\rvn.exe` on Windows) to `~/.local/bin/rvn` and `~/.local/bin/cm` (`.exe` on Windows).
-- **Python interpreter rule** (for `scripts/install.py` and `cm ui` / `cm server` helpers):
-  - **macOS / Linux**: `python3 -X utf8`
-  - **Windows**: `python -X utf8` (avoids the Microsoft Store `python3` stub)
-  - **Zero pip installs**: standard library only (`Python >= 3.10`).
-
-## 2. Modular Installer (`both`, `huginn`, or `muninn`)
-
-1. **Preview first (`--dry-run --json`)**:
-   ```bash
-   python3 -X utf8 scripts/install.py --component both --apply --dry-run --json
-   ```
-2. **Apply & verify (`--apply --verify --json`)**:
-   ```bash
-   python3 -X utf8 scripts/install.py --component both --apply --verify --json
-   ```
-   - Optional flags: `--only claude`, `--only codex`, `--only antigravity`, `--no-hooks`, `--register-repo /abs/path/to/repo`.
-
-## 3. Everyday Plain Commands
+## 1. Build or Verify the Single `cm` Binary (`0` Python · `0` MCP · `0` Daemon)
 
 ```bash
-cm brief [paths...]              # Tech stack, exported symbols, callers, and recent git edits
-cm sandbox start [name]          # Disposable worktree copy (shared node_modules/.venv)
-cm check [files...]              # Fast AST rules + affected unit/type checks
-cm ship -m "feat: ..."           # Run checks, save .raven/reports/*.json, and commit touched files
-rvn rules list | sync | stats    # Inspect or sync auto-learned AST code rules
-rvn notes find <query>           # Search project notes from CLI (0 resident MCP needed)
+cargo build --release
+# Install `target/release/cm` (`target\release\cm.exe` on Windows) onto PATH (e.g., `~/.local/bin/cm`)
+cm doctor
 ```
 
-## 4. Clean One-Command Rollback / Uninstall
+## 2. Strictly Opt-In Initialization (`cm init`)
+
+1. **Always preview first (`0` files modified)**:
+   ```bash
+   cm init
+   ```
+   Prints auto-sensed monorepo sub-projects, built-in & extended languages, and detected ADEs.
+2. **Enable ONLY what the user explicitly asked for**:
+   ```bash
+   cm init --project-rules   # Starter `.cm/rules.toml` in repo
+   cm init --git-hook        # Local `.git/hooks/pre-commit` secret/privacy check
+   cm init --zed-lsp         # `.zed/settings.json` for `cm lsp`
+   cm init --vscode-lsp      # `.vscode/settings.json` (`cm.lsp.path`)
+   cm init --claude          # `~/.claude/settings.json` (creates `.cm.bak` backup)
+   cm init --codex           # `~/.codex/hooks.json` (creates `.cm.bak` backup)
+   cm init --antigravity     # `~/.gemini/config/hooks.json` (creates `.cm.bak` backup)
+   ```
+   See [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) for Cursor, Windsurf, Neovim, Aider, and OpenCode.
+
+## 3. Everyday Commands
 
 ```bash
-rvn rollback --tag pre-raven-v3
-# Or via the installer:
-python3 -X utf8 scripts/install.py --uninstall --component both --json
+cm brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & branch handoff
+cm check [files...] [--fast]     # TOML code rules + 0%-false-positive caller checks + sub-project checks
+cm undo [steps|cp-id]            # <5 ms revert (saves live uncommitted edits onto `cm redo` stack)
+cm redo                          # Restore working tree state saved before `cm undo`
+cm sandbox start [name]          # Isolated worktree copy (shared node_modules/.venv/target)
+cm server [/route] [--ui]        # Reuse/spawn dev server (404/500 fast-fail) + native CDP screenshots
+cm ui /route [--before|--after]  # Dual-viewport (390x844 + 1440x900) PNG + <512 KB HTML diff via local Chrome/Edge CDP
+cm ship -m "feat: ..."           # Verify, record `.cm/reports/*.json`, and create a local commit (NEVER runs `git push`)
+cm handoff "note..."             # <20-line branch handoff note in `.git/cm/handoff.md` (untracked, clears on branch change)
+cm rules list | candidates       # View active rules or pending candidates (nothing activates without `cm rules approve <id>`)
+```
+
+## 4. Clean One-Command Uninstall
+
+```bash
+cm uninstall --all
 ```

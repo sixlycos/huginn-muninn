@@ -1,0 +1,258 @@
+#![forbid(unsafe_code)]
+
+use std::ops::Range;
+use std::path::Path;
+
+use tree_sitter::{Language, Node, Parser};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuiltinLang {
+    TypeScript,
+    Tsx,
+    JavaScript,
+    WebSfc, // .vue, .svelte, .astro (<script> extracted with exact line preservation)
+    Python,
+    Rust,
+    Go,
+    Java,
+    C,
+    Cpp,
+    CSharp,
+}
+
+impl BuiltinLang {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match ext.as_str() {
+            "ts" | "mts" | "cts" => Some(Self::TypeScript),
+            "tsx" | "jsx" => Some(Self::Tsx),
+            "js" | "mjs" | "cjs" => Some(Self::JavaScript),
+            "vue" | "svelte" | "astro" => Some(Self::WebSfc),
+            "py" | "pyi" => Some(Self::Python),
+            "rs" => Some(Self::Rust),
+            "go" => Some(Self::Go),
+            "java" => Some(Self::Java),
+            "c" | "h" => Some(Self::C),
+            "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" => Some(Self::Cpp),
+            "cs" => Some(Self::CSharp),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::TypeScript => "typescript",
+            Self::Tsx => "tsx",
+            Self::JavaScript => "javascript",
+            Self::WebSfc => "sfc",
+            Self::Python => "python",
+            Self::Rust => "rust",
+            Self::Go => "go",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::CSharp => "csharp",
+        }
+    }
+
+    pub fn matches_filter(&self, filter: &str) -> bool {
+        let f = filter.trim().to_ascii_lowercase();
+        if f.is_empty() || f == "*" || f == "any" {
+            return true;
+        }
+        match self {
+            Self::TypeScript => matches!(f.as_str(), "typescript" | "ts" | "ts/js" | "js/ts"),
+            Self::Tsx => matches!(f.as_str(), "tsx" | "typescript" | "ts" | "javascript" | "js" | "ts/js" | "js/ts"),
+            Self::JavaScript => matches!(f.as_str(), "javascript" | "js" | "ts/js" | "js/ts"),
+            Self::WebSfc => matches!(f.as_str(), "sfc" | "vue" | "svelte" | "astro" | "typescript" | "ts" | "javascript" | "js" | "ts/js"),
+            Self::Python => matches!(f.as_str(), "python" | "py"),
+            Self::Rust => matches!(f.as_str(), "rust" | "rs"),
+            Self::Go => matches!(f.as_str(), "go" | "golang"),
+            Self::Java => f == "java",
+            Self::C => matches!(f.as_str(), "c" | "c/cpp"),
+            Self::Cpp => matches!(f.as_str(), "cpp" | "c++" | "c/cpp"),
+            Self::CSharp => matches!(f.as_str(), "csharp" | "c#" | "cs"),
+        }
+    }
+
+    pub fn ts_language(&self) -> Language {
+        match self {
+            Self::TypeScript | Self::WebSfc => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Self::Tsx | Self::JavaScript => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Self::Python => tree_sitter_python::LANGUAGE.into(),
+            Self::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Self::Go => tree_sitter_go::LANGUAGE.into(),
+            Self::Java => tree_sitter_java::LANGUAGE.into(),
+            Self::C => tree_sitter_c::LANGUAGE.into(),
+            Self::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Self::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+        }
+    }
+}
+
+/// Detect 30+ extended languages for polyglot workspace telemetry (zero background network!).
+pub fn detect_extended_language(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "kt" | "kts" => Some("kotlin"),
+        "swift" => Some("swift"),
+        "dart" => Some("dart"),
+        "rb" => Some("ruby"),
+        "php" => Some("php"),
+        "zig" => Some("zig"),
+        "sol" => Some("solidity"),
+        "lua" => Some("lua"),
+        "ex" | "exs" => Some("elixir"),
+        "scala" | "sc" => Some("scala"),
+        "hs" => Some("haskell"),
+        "ml" | "mli" => Some("ocaml"),
+        "gleam" => Some("gleam"),
+        "nim" => Some("nim"),
+        "clj" | "cljs" => Some("clojure"),
+        "erl" | "hrl" => Some("erlang"),
+        "r" => Some("r"),
+        "jl" => Some("julia"),
+        "pl" | "pm" => Some("perl"),
+        "groovy" => Some("groovy"),
+        "sh" | "bash" | "zsh" => Some("bash"),
+        "ps1" | "psm1" => Some("powershell"),
+        "sql" => Some("sql"),
+        "proto" => Some("protobuf"),
+        "graphql" | "gql" => Some("graphql"),
+        "tf" | "hcl" => Some("hcl"),
+        "nix" => Some("nix"),
+        "wgsl" => Some("wgsl"),
+        "objc" | "mm" => Some("objective-c"),
+        "f90" | "f95" => Some("fortran"),
+        _ => None,
+    }
+}
+
+/// Mask everything outside `<script...>` ... `</script>` with spaces while preserving `\n` / `\r`,
+/// so Vue / Svelte / Astro components parse cleanly with exact 1-based line numbers!
+pub fn extract_sfc_script_preserving_lines(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = vec![b' '; bytes.len()];
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            out[i] = b;
+        }
+    }
+
+    let lower = source.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel_open) = lower[search_from..].find("<script") {
+        let open_start = search_from + rel_open;
+        let Some(rel_gt) = lower[open_start..].find('>') else {
+            break;
+        };
+        let body_start = open_start + rel_gt + 1;
+        let Some(rel_close) = lower[body_start..].find("</script>") else {
+            break;
+        };
+        let body_end = body_start + rel_close;
+        out[body_start..body_end].copy_from_slice(&bytes[body_start..body_end]);
+        search_from = body_end + "</script>".len();
+    }
+
+    String::from_utf8(out).unwrap_or_default()
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedSource {
+    pub lang: Option<BuiltinLang>,
+    pub effective_code: String,
+    pub comment_masked_code: String,
+    pub syntax_ok: bool,
+    pub syntax_error_line: Option<usize>,
+}
+
+fn collect_comments_and_errors(
+    node: Node<'_>,
+    comments: &mut Vec<Range<usize>>,
+    first_err: &mut Option<usize>,
+) {
+    if (node.is_error() || node.is_missing()) && first_err.is_none() {
+        *first_err = Some(node.start_position().row + 1);
+    }
+    let kind = node.kind();
+    if kind.contains("comment") {
+        comments.push(node.byte_range());
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_comments_and_errors(child, comments, first_err);
+    }
+}
+
+pub fn parse_and_mask(path: &Path, raw_source: &str) -> ParsedSource {
+    let Some(lang) = BuiltinLang::from_path(path) else {
+        return ParsedSource {
+            lang: None,
+            effective_code: raw_source.to_string(),
+            comment_masked_code: raw_source.to_string(),
+            syntax_ok: true,
+            syntax_error_line: None,
+        };
+    };
+
+    let effective_code = if lang == BuiltinLang::WebSfc {
+        extract_sfc_script_preserving_lines(raw_source)
+    } else {
+        raw_source.to_string()
+    };
+
+    let mut parser = Parser::new();
+    let ts_lang = lang.ts_language();
+    if parser.set_language(&ts_lang).is_err() {
+        return ParsedSource {
+            lang: Some(lang),
+            comment_masked_code: effective_code.clone(),
+            effective_code,
+            syntax_ok: true,
+            syntax_error_line: None,
+        };
+    }
+
+    let Some(tree) = parser.parse(&effective_code, None) else {
+        return ParsedSource {
+            lang: Some(lang),
+            comment_masked_code: effective_code.clone(),
+            effective_code,
+            syntax_ok: true,
+            syntax_error_line: None,
+        };
+    };
+
+    let root = tree.root_node();
+    let mut comments = Vec::new();
+    let mut first_err = None;
+    collect_comments_and_errors(root, &mut comments, &mut first_err);
+
+    let mut masked = effective_code.as_bytes().to_vec();
+    for r in comments {
+        let end = r.end.min(masked.len());
+        for b in &mut masked[r.start..end] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
+    }
+
+    ParsedSource {
+        lang: Some(lang),
+        effective_code,
+        comment_masked_code: String::from_utf8(masked).unwrap_or_else(|_| raw_source.to_string()),
+        syntax_ok: !root.has_error(),
+        syntax_error_line: first_err,
+    }
+}

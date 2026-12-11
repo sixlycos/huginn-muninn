@@ -1,0 +1,28 @@
+[package]
+name = "cm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "cm"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+cm-lsp = { path = "../cm-lsp" }
+cm-polyglot = { path = "../cm-polyglot" }
+cm-protocol = { path = "../cm-protocol" }
+cm-rules = { path = "../cm-rules" }
+cm-timeline = { path = "../cm-timeline" }
+cm-web = { path = "../cm-web" }
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

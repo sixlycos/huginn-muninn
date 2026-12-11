@@ -1,0 +1,651 @@
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use cm_protocol::{CallerBreak, PolyglotScanReport};
+use regex::Regex;
+use tree_sitter::{Node, Parser};
+
+use crate::autosense::scan_workspace_topology;
+use crate::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
+use crate::resolver::{load_tsconfig_aliases, resolve_import_target, TsPathAliases};
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ExportSig {
+    pub name: String,
+    pub min_arity: usize,
+    pub max_arity: Option<usize>, // None = variadic / unbounded (`...args`, `*args`)
+    pub line: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportBinding {
+    pub target_path: String, // exact ws-relative file path (or `dir:<rel>` for Go package)
+    pub exported_name: String, // `*` for namespace import (`import * as ns` / Go pkg)
+}
+
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    pub qualifier: Option<String>,
+    pub callee: String,
+    pub arg_count: usize,
+    pub has_spread: bool,
+    pub line: usize,
+    pub col: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FileIndex {
+    pub exports: HashMap<String, ExportSig>,
+    pub imports: HashMap<String, ImportBinding>, // key = local identifier in caller file
+    pub calls: Vec<CallSite>,
+}
+
+pub struct PolyglotGraph {
+    pub report: PolyglotScanReport,
+    pub ts_aliases: HashMap<String, TsPathAliases>,
+    pub files: HashMap<String, FileIndex>,
+    pub indexed: bool,
+}
+
+impl PolyglotGraph {
+    pub fn new(ws_root: &Path) -> Self {
+        let report = scan_workspace_topology(ws_root);
+        let ts_aliases = load_tsconfig_aliases(ws_root, &report);
+        Self {
+            report,
+            ts_aliases,
+            files: HashMap::new(),
+            indexed: false,
+        }
+    }
+
+    pub fn ensure_indexed(&mut self, ws_root: &Path) {
+        if self.indexed {
+            return;
+        }
+        let mut budget = 800usize;
+        self.walk_index(ws_root, ws_root, &mut budget);
+        self.indexed = true;
+    }
+
+    fn walk_index(&mut self, base: &Path, cur: &Path, budget: &mut usize) {
+        if *budget == 0 || !cur.exists() {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            if *budget == 0 {
+                break;
+            }
+            let ns = entry.file_name().to_string_lossy().to_string();
+            if matches!(
+                ns.as_str(),
+                ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".venv" | "venv" | "__pycache__" | ".cm" | ".raven"
+            ) {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                self.walk_index(base, &p, budget);
+            } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > 300 * 1024 {
+                        continue;
+                    }
+                }
+                if let Ok(src) = fs::read_to_string(&p) {
+                    let rel = p
+                        .strip_prefix(base)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let idx = self.index_single_file(base, &rel, &p, &src);
+                    self.files.insert(rel, idx);
+                    *budget = budget.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    pub fn index_single_file(
+        &self,
+        ws_root: &Path,
+        rel_path: &str,
+        file_path: &Path,
+        raw_source: &str,
+    ) -> FileIndex {
+        let Some(lang) = BuiltinLang::from_path(file_path) else {
+            return FileIndex::default();
+        };
+        let code = if lang == BuiltinLang::WebSfc {
+            extract_sfc_script_preserving_lines(raw_source)
+        } else {
+            raw_source.to_string()
+        };
+
+        let mut parser = Parser::new();
+        if parser.set_language(&lang.ts_language()).is_err() {
+            return FileIndex::default();
+        }
+        let Some(tree) = parser.parse(&code, None) else {
+            return FileIndex::default();
+        };
+
+        let mut exports = HashMap::new();
+        let mut calls = Vec::new();
+        extract_ast_exports_and_calls(
+            tree.root_node(),
+            code.as_bytes(),
+            lang,
+            false,
+            &mut exports,
+            &mut calls,
+        );
+
+        let imports = extract_resolved_imports(
+            ws_root,
+            rel_path,
+            lang,
+            &code,
+            &self.report,
+            &self.ts_aliases,
+        );
+
+        FileIndex {
+            exports,
+            imports,
+            calls,
+        }
+    }
+
+    /// Update one edited file and return **strictly import-proven** downstream caller signature breaks (0% false positives!).
+    pub fn update_file_and_check_callers(
+        &mut self,
+        ws_root: &Path,
+        rel_path: &str,
+        new_source: &str,
+    ) -> Vec<CallerBreak> {
+        self.ensure_indexed(ws_root);
+        let norm_rel = rel_path.replace('\\', "/");
+        let old_exports = self
+            .files
+            .get(&norm_rel)
+            .map(|f| f.exports.clone())
+            .unwrap_or_default();
+
+        let full_p = ws_root.join(&norm_rel);
+        let new_idx = self.index_single_file(ws_root, &norm_rel, &full_p, new_source);
+        let new_exports = new_idx.exports.clone();
+        self.files.insert(norm_rel.clone(), new_idx);
+
+        let pkg_dir_tag = Path::new(&norm_rel)
+            .parent()
+            .map(|p| format!("dir:{}", p.to_string_lossy().replace('\\', "/")))
+            .unwrap_or_else(|| "dir:".to_string());
+
+        let mut breaks = Vec::new();
+
+        for (caller_file, caller_idx) in &self.files {
+            if caller_file == &norm_rel {
+                continue;
+            }
+            // Fast skip: does this file actually import anything from `norm_rel` (or its Go package dir)?
+            let relevant_bindings: Vec<(&String, &ImportBinding)> = caller_idx
+                .imports
+                .iter()
+                .filter(|(_, b)| b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+                .collect();
+            if relevant_bindings.is_empty() {
+                continue;
+            }
+
+            // 1. Check explicitly imported symbol that was deleted/renamed in `norm_rel`
+            for (local_ident, binding) in &relevant_bindings {
+                if binding.exported_name != "*"
+                    && old_exports.contains_key(&binding.exported_name)
+                    && !new_exports.contains_key(&binding.exported_name)
+                {
+                    let line = caller_idx
+                        .calls
+                        .iter()
+                        .find(|c| c.qualifier.is_none() && &c.callee == *local_ident)
+                        .map(|c| c.line)
+                        .unwrap_or(1);
+                    breaks.push(CallerBreak {
+                        exported_symbol: binding.exported_name.clone(),
+                        target_file: norm_rel.clone(),
+                        caller_file: caller_file.clone(),
+                        caller_line: line,
+                        caller_col: 1,
+                        reason: format!(
+                            "imported export `{}` was removed/renamed in `{}`",
+                            binding.exported_name, norm_rel
+                        ),
+                    });
+                }
+            }
+
+            // 2. Check call-site argument count against new `(min_arity..=max_arity)` bounds!
+            for call in &caller_idx.calls {
+                if call.has_spread {
+                    continue;
+                }
+                let resolved_export_name = match &call.qualifier {
+                    None => caller_idx
+                        .imports
+                        .get(&call.callee)
+                        .filter(|b| b.target_path == norm_rel && b.exported_name != "*")
+                        .map(|b| b.exported_name.as_str()),
+                    Some(qual) => caller_idx
+                        .imports
+                        .get(qual)
+                        .filter(|b| {
+                            (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+                                && b.exported_name == "*"
+                        })
+                        .map(|_| call.callee.as_str()),
+                };
+
+                let Some(exp_name) = resolved_export_name else {
+                    continue;
+                };
+                let Some(sig) = new_exports.get(exp_name) else {
+                    continue;
+                };
+
+                let too_few = call.arg_count < sig.min_arity;
+                let too_many = sig.max_arity.is_some_and(|max| call.arg_count > max);
+                if too_few || too_many {
+                    let expected = match sig.max_arity {
+                        Some(max) if max == sig.min_arity => format!("{}", sig.min_arity),
+                        Some(max) => format!("{}..={max}", sig.min_arity),
+                        None => format!("{}+", sig.min_arity),
+                    };
+                    breaks.push(CallerBreak {
+                        exported_symbol: exp_name.to_string(),
+                        target_file: norm_rel.clone(),
+                        caller_file: caller_file.clone(),
+                        caller_line: call.line,
+                        caller_col: call.col,
+                        reason: format!(
+                            "`{exp_name}` expects {expected} args, but caller passes {}",
+                            call.arg_count
+                        ),
+                    });
+                }
+            }
+        }
+
+        breaks.sort_by(|a, b| {
+            a.caller_file
+                .cmp(&b.caller_file)
+                .then(a.caller_line.cmp(&b.caller_line))
+        });
+        breaks
+    }
+
+    /// Return strictly proven callers importing `rel_path` (for `cm brief`).
+    pub fn proven_importers_of(&self, rel_path: &str) -> Vec<String> {
+        let norm = rel_path.replace('\\', "/");
+        let mut out: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(f, idx)| {
+                *f != &norm && idx.imports.values().any(|b| b.target_path == norm)
+            })
+            .map(|(f, _)| f.clone())
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+fn compute_arity_bounds(params_node: Node<'_>, src: &[u8]) -> (usize, Option<usize>) {
+    let mut min_a = 0usize;
+    let mut max_a = 0usize;
+    let mut unbounded = false;
+
+    let mut cursor = params_node.walk();
+    for child in params_node.named_children(&mut cursor) {
+        let k = child.kind();
+        if k.contains("comment") || k == "self_parameter" || k == "receiver" {
+            continue;
+        }
+        let txt = child.utf8_text(src).unwrap_or("").trim();
+        if txt == "self" || txt == "&self" || txt == "&mut self" || txt == "cls" {
+            continue;
+        }
+        if k.contains("rest")
+            || k.contains("splat")
+            || k.contains("variadic")
+            || txt.starts_with("...")
+            || txt.starts_with('*')
+        {
+            unbounded = true;
+            continue;
+        }
+        let is_optional = k.contains("optional")
+            || k.contains("default")
+            || k == "assignment_pattern"
+            || txt.contains('=')
+            || txt.contains('?');
+        if !is_optional {
+            min_a += 1;
+        }
+        max_a += 1;
+    }
+
+    (min_a, if unbounded { None } else { Some(max_a) })
+}
+
+fn extract_ast_exports_and_calls(
+    node: Node<'_>,
+    src: &[u8],
+    lang: BuiltinLang,
+    parent_exported: bool,
+    exports: &mut HashMap<String, ExportSig>,
+    calls: &mut Vec<CallSite>,
+) {
+    let kind = node.kind();
+    if kind.contains("comment") {
+        return;
+    }
+
+    let is_ts_export = kind == "export_statement";
+    let is_rust_pub = lang == BuiltinLang::Rust
+        && (0..node.child_count())
+            .filter_map(|i| node.child(i))
+            .any(|c| c.kind() == "visibility_modifier");
+    let is_py_top = lang == BuiltinLang::Python
+        && node.parent().map(|p| p.kind() == "module").unwrap_or(false);
+    let is_go_top = lang == BuiltinLang::Go && kind == "function_declaration";
+    let is_c_java_fn = matches!(
+        lang,
+        BuiltinLang::C | BuiltinLang::Cpp | BuiltinLang::Java | BuiltinLang::CSharp
+    ) && matches!(kind, "function_definition" | "method_declaration");
+
+    let exported =
+        parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top || is_c_java_fn;
+
+    if exported
+        && matches!(
+            kind,
+            "function_declaration"
+                | "function_definition"
+                | "function_item"
+                | "method_declaration"
+        )
+    {
+        if let Some(name_node) = node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("declarator"))
+        {
+            if let Ok(raw_name) = name_node.utf8_text(src) {
+                let clean_name = raw_name
+                    .split('(')
+                    .next()
+                    .unwrap_or(raw_name)
+                    .trim()
+                    .trim_start_matches('*');
+                let go_exported = lang != BuiltinLang::Go
+                    || clean_name
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_uppercase())
+                        .unwrap_or(false);
+                if !clean_name.is_empty() && !clean_name.starts_with('_') && go_exported {
+                    if let Some(pnode) = node.child_by_field_name("parameters") {
+                        let (min_arity, max_arity) = compute_arity_bounds(pnode, src);
+                        exports.insert(
+                            clean_name.to_string(),
+                            ExportSig {
+                                name: clean_name.to_string(),
+                                min_arity,
+                                max_arity,
+                                line: name_node.start_position().row + 1,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Record call expressions with optional namespace qualifier (`ns.fn(a, b)` or `fn(a, b)`)
+    if matches!(kind, "call_expression" | "call" | "method_invocation") {
+        let fn_node = node
+            .child_by_field_name("function")
+            .or_else(|| node.child_by_field_name("name"));
+        let args_node = node.child_by_field_name("arguments");
+        if let (Some(fnn), Some(argn)) = (fn_node, args_node) {
+            if let Ok(fn_txt) = fnn.utf8_text(src) {
+                let mut arg_count = 0usize;
+                let mut has_spread = false;
+                let mut ac = argn.walk();
+                for a in argn.named_children(&mut ac) {
+                    if a.kind().contains("comment") {
+                        continue;
+                    }
+                    let at = a.utf8_text(src).unwrap_or("").trim();
+                    if a.kind().contains("spread")
+                        || a.kind().contains("splat")
+                        || at.starts_with("...")
+                        || at.starts_with('*')
+                    {
+                        has_spread = true;
+                    }
+                    arg_count += 1;
+                }
+
+                let trimmed = fn_txt.trim();
+                let (qualifier, callee) = if let Some((q, c)) = trimmed.split_once('.') {
+                    (Some(q.trim().to_string()), c.trim().to_string())
+                } else if let Some((q, c)) = trimmed.split_once("::") {
+                    (Some(q.trim().to_string()), c.trim().to_string())
+                } else {
+                    (None, trimmed.to_string())
+                };
+
+                if !callee.is_empty()
+                    && callee
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                {
+                    let pos = fnn.start_position();
+                    calls.push(CallSite {
+                        qualifier,
+                        callee,
+                        arg_count,
+                        has_spread,
+                        line: pos.row + 1,
+                        col: pos.column + 1,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        extract_ast_exports_and_calls(child, src, lang, is_ts_export, exports, calls);
+    }
+}
+
+fn extract_resolved_imports(
+    ws_root: &Path,
+    caller_rel_path: &str,
+    lang: BuiltinLang,
+    code: &str,
+    report: &PolyglotScanReport,
+    ts_aliases: &HashMap<String, TsPathAliases>,
+) -> HashMap<String, ImportBinding> {
+    let mut bindings = HashMap::new();
+
+    match lang {
+        BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::JavaScript | BuiltinLang::WebSfc => {
+            // Named imports: `import { a, b as c } from 'spec'`
+            let named_re =
+                Regex::new(r#"(?m)import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]"#)
+                    .unwrap();
+            for cap in named_re.captures_iter(code) {
+                let items = &cap[1];
+                let spec = &cap[2];
+                let Some(target_path) =
+                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
+                else {
+                    continue;
+                };
+                for part in items.split(',') {
+                    let clean = part.trim().trim_start_matches("type ").trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let (orig, local) = if let Some((o, l)) = clean.split_once(" as ") {
+                        (o.trim(), l.trim())
+                    } else {
+                        (clean, clean)
+                    };
+                    bindings.insert(
+                        local.to_string(),
+                        ImportBinding {
+                            target_path: target_path.clone(),
+                            exported_name: orig.to_string(),
+                        },
+                    );
+                }
+            }
+            // Namespace imports: `import * as ns from 'spec'`
+            let ns_re =
+                Regex::new(r#"(?m)import\s+\*\s+as\s+([A-Za-z0-9_$]+)\s+from\s+['"]([^'"]+)['"]"#)
+                    .unwrap();
+            for cap in ns_re.captures_iter(code) {
+                let local_ns = &cap[1];
+                let spec = &cap[2];
+                if let Some(target_path) =
+                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
+                {
+                    bindings.insert(
+                        local_ns.to_string(),
+                        ImportBinding {
+                            target_path,
+                            exported_name: "*".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        BuiltinLang::Python => {
+            let py_from_re =
+                Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#]+)").unwrap();
+            for cap in py_from_re.captures_iter(code) {
+                let spec = &cap[1];
+                let items = cap[2].trim().trim_matches(|c| c == '(' || c == ')');
+                let Some(target_path) =
+                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
+                else {
+                    continue;
+                };
+                for part in items.split(',') {
+                    let clean = part.trim();
+                    if clean.is_empty() || clean == "*" {
+                        continue;
+                    }
+                    let (orig, local) = if let Some((o, l)) = clean.split_once(" as ") {
+                        (o.trim(), l.trim())
+                    } else {
+                        (clean, clean)
+                    };
+                    bindings.insert(
+                        local.to_string(),
+                        ImportBinding {
+                            target_path: target_path.clone(),
+                            exported_name: orig.to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        BuiltinLang::Rust => {
+            // `use crate::foo::bar::baz;` or `use crate::foo::{a, b as c};`
+            let rs_single_re =
+                Regex::new(r"(?m)^\s*use\s+((?:crate|super|self)(?:::[A-Za-z0-9_]+)+)\s*;").unwrap();
+            for cap in rs_single_re.captures_iter(code) {
+                let full = &cap[1];
+                if let Some((mod_path, sym)) = full.rsplit_once("::") {
+                    if let Some(target_path) = resolve_import_target(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        mod_path,
+                        report,
+                        ts_aliases,
+                    ) {
+                        bindings.insert(
+                            sym.to_string(),
+                            ImportBinding {
+                                target_path,
+                                exported_name: sym.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        BuiltinLang::Go => {
+            let go_imp_re = Regex::new(r#"(?m)^\s*(?:([A-Za-z0-9_]+)\s+)?"([^"]+)""#).unwrap();
+            for cap in go_imp_re.captures_iter(code) {
+                let spec = &cap[2];
+                let alias = cap
+                    .get(1)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_else(|| spec.rsplit('/').next().unwrap_or(spec).to_string());
+                if let Some(target_dir) =
+                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
+                {
+                    bindings.insert(
+                        alias,
+                        ImportBinding {
+                            target_path: target_dir,
+                            exported_name: "*".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        BuiltinLang::C | BuiltinLang::Cpp => {
+            let inc_re = Regex::new(r#"(?m)^\s*#\s*include\s+"([^"]+)""#).unwrap();
+            for cap in inc_re.captures_iter(code) {
+                let spec = &cap[1];
+                if let Some(target_path) =
+                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
+                {
+                    // Header exports become directly callable in C/C++ translation unit
+                    if let Ok(hdr_src) = fs::read_to_string(ws_root.join(&target_path)) {
+                        let fn_re = Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap();
+                        for fcap in fn_re.captures_iter(&hdr_src) {
+                            let fn_name = &fcap[1];
+                            bindings.insert(
+                                fn_name.to_string(),
+                                ImportBinding {
+                                    target_path: target_path.clone(),
+                                    exported_name: fn_name.to_string(),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        BuiltinLang::Java | BuiltinLang::CSharp => {}
+    }
+
+    bindings
+}

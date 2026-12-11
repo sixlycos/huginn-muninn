@@ -19,6 +19,9 @@ memory/
 **/*.db-wal
 **/*.db-shm
 .raven/
+.cm/ui/
+.cm/reports/
+*.cm.bak
 /target/
 *.pdb
 
