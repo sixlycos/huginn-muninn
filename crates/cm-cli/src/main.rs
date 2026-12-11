@@ -25,9 +25,6 @@ use cm_rules::candidates::{approve_candidate, dismiss_candidate, list_pending_ca
 use cm_rules::config::load_effective_rules;
 use cm_rules::matcher::check_file;
 use cm_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
-use cm_timeline::sandbox::{
-    abort_sandbox, apply_sandbox, diff_sandbox, list_sandboxes, start_sandbox,
-};
 use muninn_recorder::git_store::discover_git_repo;
 use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
 use serde_json::json;
@@ -62,7 +59,6 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm redo                      Restore working tree state saved before `cm undo`
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
-  cm sandbox <start|list|diff|apply|abort> [name|id]
   cm ship [-m \"commit msg\"] [--dry-run] [--fast]   (Local commit only — NEVER touches `git push`)
 
 RULES, LANGUAGES & CROSS-ADE HANDOFF:
@@ -439,67 +435,6 @@ fn run() -> Result<i32> {
                     cp.changed_files.len(),
                     cp.untracked_files.len()
                 );
-            }
-            Ok(0)
-        }
-
-        "sandbox" | "tx" => {
-            let action = rest.first().map(String::as_str).unwrap_or("list");
-            match action {
-                "start" => {
-                    let name = rest.get(1).map(String::as_str).unwrap_or("trial");
-                    let mf = start_sandbox(&ws_root, name, &cm_home)?;
-                    println!("Started sandbox `{}` at {}", mf.id, mf.sandbox_path);
-                }
-                "list" => {
-                    let list = list_sandboxes(&cm_home)?;
-                    if list.is_empty() {
-                        println!("No active sandboxes.");
-                    } else {
-                        for m in list {
-                            println!("  • {} -> {}", m.id, m.sandbox_path);
-                        }
-                    }
-                }
-                "diff" => {
-                    let id = rest.get(1).context("Usage: cm sandbox diff <id>")?;
-                    let d = diff_sandbox(id, &cm_home)?;
-                    println!(
-                        "Sandbox `{}`: +{} added, ~{} modified, -{} deleted",
-                        d.id,
-                        d.added.len(),
-                        d.modified.len(),
-                        d.deleted.len()
-                    );
-                    for f in &d.added {
-                        println!("  + {f}");
-                    }
-                    for f in &d.modified {
-                        println!("  ~ {f}");
-                    }
-                    for f in &d.deleted {
-                        println!("  - {f}");
-                    }
-                }
-                "apply" => {
-                    let id = rest.get(1).context("Usage: cm sandbox apply <id>")?;
-                    let d = apply_sandbox(id, &cm_home)?;
-                    println!(
-                        "Applied sandbox `{}` (+{}, ~{}, -{}) and cleaned up.",
-                        d.id,
-                        d.added.len(),
-                        d.modified.len(),
-                        d.deleted.len()
-                    );
-                }
-                "abort" => {
-                    let id = rest.get(1).context("Usage: cm sandbox abort <id>")?;
-                    abort_sandbox(id, &cm_home)?;
-                    println!("Aborted and removed sandbox `{id}`.");
-                }
-                other => bail!(
-                    "Unknown sandbox subcommand `{other}` (expected start|list|diff|apply|abort)"
-                ),
             }
             Ok(0)
         }

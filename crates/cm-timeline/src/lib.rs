@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 pub mod checkpoints;
-pub mod sandbox;
 
 #[cfg(test)]
 mod tests {
