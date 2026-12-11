@@ -22,9 +22,7 @@ use cm_protocol::{
 use cm_rules::candidates::{approve_candidate, dismiss_candidate, list_pending_candidates};
 use cm_rules::config::load_effective_rules;
 use cm_rules::matcher::check_file;
-use cm_timeline::checkpoints::{
-    create_checkpoint, list_checkpoints, redo, resolve_git_toplevel_and_gitdir, undo,
-};
+use cm_timeline::checkpoints::{create_checkpoint, list_checkpoints, redo, undo};
 use cm_timeline::sandbox::{
     abort_sandbox, apply_sandbox, diff_sandbox, list_sandboxes, start_sandbox,
 };
@@ -32,6 +30,8 @@ use cm_web::cdp_ui::{capture_ui_dual_viewport, discover_local_chromium};
 use cm_web::server::{
     is_port_open, kill_process_tree, probe_http, spawn_dev_command, wait_server_ready_fast_fail,
 };
+use muninn_recorder::git_store::discover_git_repo;
+use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
 use serde_json::json;
 
 use crate::handoff::{
@@ -251,8 +251,10 @@ fn run() -> Result<i32> {
     }
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let ws_root = resolve_git_toplevel_and_gitdir(&cwd)
-        .map(|(top, _)| top)
+    let git_repo = discover_git_repo(&cwd);
+    let ws_root = git_repo
+        .as_ref()
+        .map(|r| r.repo_top.clone())
         .unwrap_or_else(|| cwd.clone());
     let cm_home = resolve_cm_home();
     let user_home = resolve_user_home();
@@ -312,29 +314,77 @@ fn run() -> Result<i32> {
 
         "undo" => {
             let target = rest.first().map(String::as_str);
-            let cp = undo(&ws_root, target)?;
-            println!(
-                "Restored {} ({}) — live uncommitted edits saved onto `cm redo` stack.",
-                cp.id, cp.label
-            );
-            if !cp.skipped_large_untracked.is_empty() {
-                println!(
-                    "Note: {} untracked file(s) (>1 MB) were not in this snapshot and were left untouched:",
-                    cp.skipped_large_untracked.len()
-                );
-                for f in cp.skipped_large_untracked.iter().take(10) {
-                    println!("  • {f}");
+            let explicit_cp = target.is_some_and(|t| t.starts_with("cp-"));
+            let mut handled_per_file = false;
+            if !explicit_cp {
+                if let Some(repo) = git_repo.as_ref() {
+                    let per_file = UndoLedger::load(repo);
+                    let timeline_latest = list_checkpoints(&ws_root)
+                        .ok()
+                        .and_then(|st| st.checkpoints.last().map(|c| c.created_at))
+                        .unwrap_or(i64::MIN);
+                    if let Some(last_edit) = per_file.undo_stack.last() {
+                        if last_edit.created_at >= timeline_latest {
+                            let steps = target
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .max(1);
+                            let batch = undo_file_edit(repo, steps)?;
+                            let paths: Vec<&str> =
+                                batch.files.iter().map(|f| f.rel_path.as_str()).collect();
+                            println!(
+                                "Restored {} ({}: {}) — live edits saved onto `cm redo` stack.",
+                                batch.id,
+                                batch.label,
+                                paths.join(", ")
+                            );
+                            handled_per_file = true;
+                        }
+                    }
                 }
-                if cp.skipped_large_untracked.len() > 10 {
-                    println!("  … and {} more", cp.skipped_large_untracked.len() - 10);
+            }
+            if !handled_per_file {
+                let cp = undo(&ws_root, target)?;
+                println!(
+                    "Restored {} ({}) — live uncommitted edits saved onto `cm redo` stack.",
+                    cp.id, cp.label
+                );
+                if !cp.skipped_large_untracked.is_empty() {
+                    println!(
+                        "Note: {} untracked file(s) (>1 MB) were not in this snapshot and were left untouched:",
+                        cp.skipped_large_untracked.len()
+                    );
+                    for f in cp.skipped_large_untracked.iter().take(10) {
+                        println!("  • {f}");
+                    }
+                    if cp.skipped_large_untracked.len() > 10 {
+                        println!("  … and {} more", cp.skipped_large_untracked.len() - 10);
+                    }
                 }
             }
             Ok(0)
         }
 
         "redo" => {
-            let entry = redo(&ws_root)?;
-            println!("Redone to {} ({}).", entry.id, entry.label);
+            let mut handled_per_file = false;
+            if let Some(repo) = git_repo.as_ref() {
+                let per_file = UndoLedger::load(repo);
+                let timeline_latest = list_checkpoints(&ws_root)
+                    .ok()
+                    .and_then(|st| st.redo_stack.last().map(|c| c.created_at))
+                    .unwrap_or(i64::MIN);
+                if let Some(last_redo) = per_file.redo_stack.last() {
+                    if last_redo.created_at >= timeline_latest {
+                        let batch = redo_file_edit(repo)?;
+                        println!("Redone to {} ({}).", batch.id, batch.label);
+                        handled_per_file = true;
+                    }
+                }
+            }
+            if !handled_per_file {
+                let entry = redo(&ws_root)?;
+                println!("Redone to {} ({}).", entry.id, entry.label);
+            }
             Ok(0)
         }
 
@@ -357,9 +407,30 @@ fn run() -> Result<i32> {
         }
 
         "timeline" | "history" => {
+            if let Some(repo) = git_repo.as_ref() {
+                let per_file = UndoLedger::load(repo);
+                if !per_file.undo_stack.is_empty() || !per_file.redo_stack.is_empty() {
+                    println!(
+                        "Per-file edit snapshots — {} undo, {} redo:",
+                        per_file.undo_stack.len(),
+                        per_file.redo_stack.len()
+                    );
+                    for b in per_file.undo_stack.iter().rev().take(15) {
+                        let files: Vec<&str> =
+                            b.files.iter().map(|f| f.rel_path.as_str()).collect();
+                        println!(
+                            "  • {:<8} {:<12} {} ({})",
+                            b.id,
+                            b.source,
+                            b.label,
+                            files.join(", ")
+                        );
+                    }
+                }
+            }
             let st = list_checkpoints(&ws_root)?;
             println!(
-                "cm Timeline — {} checkpoint(s), {} redo state(s):",
+                "Whole-tree checkpoints — {} checkpoint(s), {} redo state(s):",
                 st.checkpoints.len(),
                 st.redo_stack.len()
             );

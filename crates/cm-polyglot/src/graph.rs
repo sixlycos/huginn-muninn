@@ -43,6 +43,51 @@ pub struct FileIndex {
     pub calls: Vec<CallSite>,
 }
 
+/// Fast single-file Tree-sitter export signature comparison (0 directory walks!).
+/// Returns `true` when `old_source` and `new_source` expose the exact same exported symbol
+/// names and `(min_arity, max_arity)` bounds, so this edit cannot break downstream callers.
+pub fn exports_signatures_unchanged(file_path: &Path, old_source: &str, new_source: &str) -> bool {
+    let Some(lang) = BuiltinLang::from_path(file_path) else {
+        return true;
+    };
+    let old_exports = parse_exports_only(lang, old_source);
+    let new_exports = parse_exports_only(lang, new_source);
+    if old_exports.len() != new_exports.len() {
+        return false;
+    }
+    old_exports.iter().all(|(name, old_sig)| {
+        new_exports.get(name).is_some_and(|new_sig| {
+            old_sig.min_arity == new_sig.min_arity && old_sig.max_arity == new_sig.max_arity
+        })
+    })
+}
+
+fn parse_exports_only(lang: BuiltinLang, raw_source: &str) -> HashMap<String, ExportSig> {
+    let code = if lang == BuiltinLang::WebSfc {
+        extract_sfc_script_preserving_lines(raw_source)
+    } else {
+        raw_source.to_string()
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.ts_language()).is_err() {
+        return HashMap::new();
+    }
+    let Some(tree) = parser.parse(&code, None) else {
+        return HashMap::new();
+    };
+    let mut exports = HashMap::new();
+    let mut calls = Vec::new();
+    extract_ast_exports_and_calls(
+        tree.root_node(),
+        code.as_bytes(),
+        lang,
+        false,
+        &mut exports,
+        &mut calls,
+    );
+    exports
+}
+
 pub struct PolyglotGraph {
     pub report: PolyglotScanReport,
     pub ts_aliases: HashMap<String, TsPathAliases>,

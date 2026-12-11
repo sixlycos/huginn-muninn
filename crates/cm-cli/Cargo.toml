@@ -19,6 +19,7 @@ cm-protocol = { path = "../cm-protocol" }
 cm-rules = { path = "../cm-rules" }
 cm-timeline = { path = "../cm-timeline" }
 cm-web = { path = "../cm-web" }
+muninn-recorder = { path = "../muninn-recorder" }
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

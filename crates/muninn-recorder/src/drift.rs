@@ -1,0 +1,785 @@
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+
+use cm_polyglot::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
+use serde::{Deserialize, Serialize};
+use tree_sitter::{Node, Parser};
+
+use crate::git_store::{read_blob, read_head_and_branch, read_head_file_blob, GitRepoPaths};
+use crate::ledger::{WriteEntry, WritesLedger};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hunk {
+    /// Content anchor: `blake3(normalized hunk tokens)` for overwrite tracking independent of line shifts.
+    pub anchor: String,
+    /// 1-based inclusive line numbers in current disk file (display-only).
+    pub start_line: usize,
+    pub end_line: usize,
+    /// Up to 2 verbatim lines immediately above the hunk.
+    pub context_before: Vec<String>,
+    /// Up to 2 verbatim lines immediately below the hunk.
+    pub context_after: Vec<String>,
+    /// Concise first changed line (trimmed, <= 120 chars) for human/agent prompts.
+    pub first_line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Drift {
+    None,
+    GitOp,
+    FormatOnly,
+    ImportReorder,
+    External(Vec<Hunk>),
+}
+
+/// Classify the difference between `disk` and the last AI-written `ledger_entry` in strict order:
+/// 1. `disk == agent_blob` -> `Drift::None`
+/// 2. Current `HEAD != ledger_entry.head_oid` and `disk == HEAD:path` (exact or LF-normalized) ->
+///    `Drift::GitOp` (and removes stale ledger entry from `writes.json`)
+/// 3. LF-only difference (`\r\n` <-> `\n`) -> `Drift::FormatOnly`
+/// 4. Tree-sitter syntax parse error (half-written file) -> fall back to line diff (`External`), NEVER `FormatOnly`
+/// 5. Tree-sitter token sequence (ignoring whitespace; comments preserved as tokens) equal -> `Drift::FormatOnly`
+/// 6. Non-import tokens equal and canonical import items multiset equal -> `Drift::ImportReorder`
+/// 7. Otherwise -> `Drift::External(Vec<Hunk>)` with content anchor + ±2 context lines + 1-based line range.
+pub fn classify_drift(
+    rel_path: &str,
+    disk: &[u8],
+    ledger_entry: &WriteEntry,
+    repo: &GitRepoPaths,
+) -> Drift {
+    let norm_rel = rel_path.replace('\\', "/");
+
+    let Some(agent_bytes) = read_blob(repo, &ledger_entry.agent_blob_oid).ok().flatten() else {
+        return Drift::None;
+    };
+
+    // 1. Exact byte match
+    if disk == agent_bytes.as_slice() {
+        return Drift::None;
+    }
+
+    // 2. Git operation (branch switch / pull / reset / commit + checkout):
+    //    HEAD or branch changed AND disk matches HEAD:path (exact or LF-normalized for `core.autocrlf=true`).
+    let (cur_head, cur_branch) = read_head_and_branch(repo);
+    let head_changed = cur_head
+        .as_deref()
+        .is_some_and(|oid| !ledger_entry.head_oid.is_empty() && oid != ledger_entry.head_oid);
+    let branch_changed = !ledger_entry.branch.is_empty()
+        && !cur_branch.is_empty()
+        && cur_branch != ledger_entry.branch;
+    if head_changed || branch_changed {
+        if let Some(head_bytes) = read_head_file_blob(repo, &norm_rel) {
+            if bytes_equal_exact_or_lf(disk, &head_bytes) {
+                remove_gitop_ledger_entry(repo, &norm_rel, &ledger_entry.agent_blob_oid);
+                return Drift::GitOp;
+            }
+        }
+    }
+
+    // CRLF <-> LF line-ending-only change is never a real logic edit.
+    if normalize_lf(disk) == normalize_lf(&agent_bytes) {
+        return Drift::FormatOnly;
+    }
+
+    // Decode UTF-8 (binary files fall back to single-hunk External)
+    let (Ok(old_raw), Ok(new_raw)) = (std::str::from_utf8(&agent_bytes), std::str::from_utf8(disk))
+    else {
+        let h = Hunk {
+            anchor: blake3::hash(disk).to_hex().to_string(),
+            start_line: 1,
+            end_line: 1,
+            context_before: Vec::new(),
+            context_after: Vec::new(),
+            first_line: "<binary content changed>".to_string(),
+        };
+        return Drift::External(vec![h]);
+    };
+
+    // Steps 3, 4, 5: AST-aware classification for supported Tree-sitter languages
+    if let Some(lang) = BuiltinLang::from_path(Path::new(&norm_rel)) {
+        let old_code = prepare_ast_source(lang, old_raw);
+        let new_code = prepare_ast_source(lang, new_raw);
+
+        if let (Some(old_tree), Some(new_tree)) =
+            (parse_tree(lang, &old_code), parse_tree(lang, &new_code))
+        {
+            // Step 5: syntax error (half-written file) MUST NOT return FormatOnly or ImportReorder!
+            if !old_tree.root_node().has_error() && !new_tree.root_node().has_error() {
+                // Step 3: Tree-sitter token sequence (whitespace ignored, comments preserved)
+                let old_tokens = collect_tokens(old_tree.root_node(), old_code.as_bytes(), lang);
+                let new_tokens = collect_tokens(new_tree.root_node(), new_code.as_bytes(), lang);
+                if hash_tokens(&old_tokens) == hash_tokens(&new_tokens) {
+                    return Drift::FormatOnly;
+                }
+
+                // Step 4: Only import block changed and canonical import multiset is identical
+                if is_import_reorder_only(
+                    old_tree.root_node(),
+                    old_code.as_bytes(),
+                    new_tree.root_node(),
+                    new_code.as_bytes(),
+                    lang,
+                ) {
+                    return Drift::ImportReorder;
+                }
+            }
+        }
+    }
+
+    // Step 6: Line-level diff -> External(Vec<Hunk>)
+    let hunks = compute_line_hunks(old_raw, new_raw);
+    if hunks.is_empty() {
+        Drift::None
+    } else {
+        Drift::External(hunks)
+    }
+}
+
+fn remove_gitop_ledger_entry(repo: &GitRepoPaths, norm_rel: &str, expected_agent_blob: &str) {
+    let p = WritesLedger::path(repo);
+    if !p.is_file() {
+        return;
+    }
+    let mut ledger = WritesLedger::load(repo);
+    let matches = ledger
+        .entries
+        .get(norm_rel)
+        .is_some_and(|e| e.agent_blob_oid == expected_agent_blob);
+    if matches {
+        ledger.entries.remove(norm_rel);
+        let _ = ledger.save(repo);
+    }
+}
+
+fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            out.push(b'\n');
+            i += 2;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn bytes_equal_exact_or_lf(a: &[u8], b: &[u8]) -> bool {
+    a == b || normalize_lf(a) == normalize_lf(b)
+}
+
+fn prepare_ast_source(lang: BuiltinLang, raw: &str) -> String {
+    if lang == BuiltinLang::WebSfc {
+        extract_sfc_script_preserving_lines(raw)
+    } else {
+        raw.to_string()
+    }
+}
+
+fn parse_tree(lang: BuiltinLang, code: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = Parser::new();
+    parser.set_language(&lang.ts_language()).ok()?;
+    parser.parse(code, None)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AstToken {
+    Comment(String),
+    Code(String),
+}
+
+fn collect_tokens(root: Node, src: &[u8], lang: BuiltinLang) -> Vec<AstToken> {
+    let mut raw_tokens: Vec<(String, AstToken)> = Vec::new();
+    collect_leaf_tokens(root, src, lang, &mut raw_tokens);
+    normalize_formatting_tokens(raw_tokens, lang)
+}
+
+fn collect_leaf_tokens(
+    node: Node,
+    src: &[u8],
+    lang: BuiltinLang,
+    out: &mut Vec<(String, AstToken)>,
+) {
+    let kind = node.kind();
+
+    // Preserve comments as a dedicated token class (never discarded as whitespace!)
+    if kind.contains("comment") {
+        if let Ok(txt) = node.utf8_text(src) {
+            let norm = txt.lines().map(str::trim).collect::<Vec<_>>().join("\n");
+            if !norm.is_empty() {
+                out.push((kind.to_string(), AstToken::Comment(norm)));
+            }
+        }
+        return;
+    }
+
+    // Normalize simple plain string quote style (`'foo'` <-> `"foo"`) in JS/TS/Python (Prettier/Black),
+    // while keeping Go/Rust char/string tokens strictly untouched.
+    if matches!(
+        lang,
+        BuiltinLang::TypeScript
+            | BuiltinLang::Tsx
+            | BuiltinLang::JavaScript
+            | BuiltinLang::WebSfc
+            | BuiltinLang::Python
+    ) && kind == "string"
+    {
+        if let Ok(txt) = node.utf8_text(src) {
+            if let Some(norm) = normalize_simple_quotes(txt) {
+                out.push(("string".to_string(), AstToken::Code(norm)));
+                return;
+            }
+        }
+    }
+
+    if node.child_count() == 0 {
+        if let Ok(txt) = node.utf8_text(src) {
+            let trimmed = txt.trim();
+            if !trimmed.is_empty() {
+                out.push((kind.to_string(), AstToken::Code(trimmed.to_string())));
+            }
+        }
+        return;
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_leaf_tokens(child, src, lang, out);
+    }
+}
+
+fn normalize_simple_quotes(txt: &str) -> Option<String> {
+    if txt.len() < 2 {
+        return None;
+    }
+    let bytes = txt.as_bytes();
+    let first = bytes[0];
+    let last = *bytes.last()?;
+    if (first == b'\'' && last == b'\'') || (first == b'"' && last == b'"') {
+        let inner = &txt[1..txt.len() - 1];
+        // Only normalize simple strings with no escapes or embedded quotes/newlines
+        if !inner.contains('\\')
+            && !inner.contains('\'')
+            && !inner.contains('"')
+            && !inner.contains('\n')
+        {
+            return Some(format!("\"{inner}\""));
+        }
+    }
+    None
+}
+
+/// Remove semantically inert formatting-only tokens (specifically trailing commas before `)`/`]`/`}`,
+/// preserving single-element Python tuples like `(x,)`).
+fn normalize_formatting_tokens(raw: Vec<(String, AstToken)>, lang: BuiltinLang) -> Vec<AstToken> {
+    let mut out = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (_, ref tok) = raw[i];
+        if matches!(tok, AstToken::Code(s) if s == ",") {
+            if let Some((_, AstToken::Code(next))) = raw.get(i + 1) {
+                if matches!(next.as_str(), ")" | "]" | "}") {
+                    // Guard Python 1-element tuple `(x,)`: keep comma if preceded by `( <expr> , )`
+                    let is_python_singleton_tuple = lang == BuiltinLang::Python
+                        && next == ")"
+                        && i >= 2
+                        && matches!(&raw[i - 2].1, AstToken::Code(prev2) if prev2 == "(");
+                    if !is_python_singleton_tuple {
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tok.clone());
+    }
+    out
+}
+
+fn hash_tokens(tokens: &[AstToken]) -> blake3::Hash {
+    let mut hasher = blake3::Hasher::new();
+    for t in tokens {
+        match t {
+            AstToken::Comment(s) => {
+                hasher.update(b"C:");
+                hasher.update(s.as_bytes());
+                hasher.update(&[0]);
+            }
+            AstToken::Code(s) => {
+                hasher.update(b"K:");
+                hasher.update(s.as_bytes());
+                hasher.update(&[0]);
+            }
+        }
+    }
+    hasher.finalize()
+}
+
+fn is_import_node_kind(lang: BuiltinLang, kind: &str) -> bool {
+    match lang {
+        BuiltinLang::TypeScript
+        | BuiltinLang::Tsx
+        | BuiltinLang::JavaScript
+        | BuiltinLang::WebSfc => kind == "import_statement",
+        BuiltinLang::Python => {
+            matches!(
+                kind,
+                "import_statement" | "import_from_statement" | "future_import_statement"
+            )
+        }
+        BuiltinLang::Go => kind == "import_declaration",
+        BuiltinLang::Rust => kind == "use_declaration",
+        _ => false,
+    }
+}
+
+fn is_import_reorder_only(
+    old_root: Node,
+    old_src: &[u8],
+    new_root: Node,
+    new_src: &[u8],
+    lang: BuiltinLang,
+) -> bool {
+    let (old_imports, old_rest) = partition_imports_and_rest(old_root, old_src, lang);
+    let (new_imports, new_rest) = partition_imports_and_rest(new_root, new_src, lang);
+
+    if old_imports.is_empty() || new_imports.is_empty() {
+        return false;
+    }
+    if hash_tokens(&old_rest) != hash_tokens(&new_rest) {
+        return false;
+    }
+
+    let mut old_sorted = old_imports;
+    let mut new_sorted = new_imports;
+    old_sorted.sort();
+    new_sorted.sort();
+    old_sorted == new_sorted
+}
+
+fn partition_imports_and_rest(
+    root: Node,
+    src: &[u8],
+    lang: BuiltinLang,
+) -> (Vec<String>, Vec<AstToken>) {
+    let mut imports = Vec::new();
+    let mut rest_raw: Vec<(String, AstToken)> = Vec::new();
+
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if is_import_node_kind(lang, child.kind()) {
+            extract_canonical_import_items(child, src, lang, &mut imports);
+        } else {
+            collect_leaf_tokens(child, src, lang, &mut rest_raw);
+        }
+    }
+    let rest = normalize_formatting_tokens(rest_raw, lang);
+    (imports, rest)
+}
+
+/// Extract canonical, order-invariant per-import item strings so reordering import lines OR
+/// reordering specifiers within the same module (`from x import b, a` <-> `from x import a, b`,
+/// `import { b, a } from './x'`, `use std::{io, fs}`, Go `import ("os"; "fmt")`) match, while
+/// moving a symbol between different modules does NOT match.
+fn extract_canonical_import_items(
+    node: Node,
+    src: &[u8],
+    lang: BuiltinLang,
+    out: &mut Vec<String>,
+) {
+    match lang {
+        BuiltinLang::Go => {
+            // Collect every `import_spec` regardless of grouped vs single-line import block
+            let mut specs = Vec::new();
+            collect_nodes_by_kind(node, "import_spec", &mut specs);
+            for sp in specs {
+                let toks = collect_tokens(sp, src, lang);
+                out.push(format!("go:{}", render_token_list(&toks)));
+            }
+        }
+        BuiltinLang::Python => {
+            if node.kind() == "import_from_statement" {
+                // Separate module prefix (before `import` keyword) from imported names (after `import`)
+                let toks = collect_tokens(node, src, lang);
+                let code_strs: Vec<&str> = toks
+                    .iter()
+                    .filter_map(|t| match t {
+                        AstToken::Code(s) => Some(s.as_str()),
+                        AstToken::Comment(_) => None,
+                    })
+                    .collect();
+                if let Some(imp_pos) = code_strs.iter().position(|&s| s == "import") {
+                    let prefix = code_strs[..imp_pos].join(" ");
+                    let names_slice = &code_strs[imp_pos + 1..];
+                    let items = split_comma_items(names_slice, "(", ")");
+                    for item in items {
+                        out.push(format!("pyfrom:{prefix}|{item}"));
+                    }
+                    return;
+                }
+            } else if node.kind() == "import_statement" {
+                let toks = collect_tokens(node, src, lang);
+                let code_strs: Vec<&str> = toks
+                    .iter()
+                    .filter_map(|t| match t {
+                        AstToken::Code(s) => Some(s.as_str()),
+                        AstToken::Comment(_) => None,
+                    })
+                    .collect();
+                if code_strs.first() == Some(&"import") {
+                    for item in split_comma_items(&code_strs[1..], "(", ")") {
+                        out.push(format!("pyimp:{item}"));
+                    }
+                    return;
+                }
+            }
+            let toks = collect_tokens(node, src, lang);
+            out.push(format!("py:{}", render_token_list(&toks)));
+        }
+        BuiltinLang::TypeScript
+        | BuiltinLang::Tsx
+        | BuiltinLang::JavaScript
+        | BuiltinLang::WebSfc => {
+            let toks = collect_tokens(node, src, lang);
+            let mut code_strs: Vec<&str> = toks
+                .iter()
+                .filter_map(|t| match t {
+                    AstToken::Code(s) => Some(s.as_str()),
+                    AstToken::Comment(_) => None,
+                })
+                .collect();
+            if code_strs.last() == Some(&";") {
+                code_strs.pop();
+            }
+            if let Some(from_pos) = code_strs.iter().rposition(|&s| s == "from") {
+                let source_mod = code_strs[from_pos + 1..].join(" ");
+                let clause = &code_strs[1..from_pos];
+                // Split optional `{ a, b }` named bindings so specifier order inside `{}` is invariant
+                if let (Some(lb), Some(rb)) = (
+                    clause.iter().position(|&s| s == "{"),
+                    clause.iter().rposition(|&s| s == "}"),
+                ) {
+                    let before_brace = clause[..lb]
+                        .iter()
+                        .copied()
+                        .filter(|&s| s != ",")
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if !before_brace.is_empty() {
+                        out.push(format!("js:{source_mod}|def:{before_brace}"));
+                    }
+                    for item in split_comma_items(&clause[lb + 1..rb], "{", "}") {
+                        out.push(format!("js:{source_mod}|named:{item}"));
+                    }
+                    return;
+                }
+                out.push(format!("js:{source_mod}|{}", clause.join(" ")));
+                return;
+            }
+            out.push(format!("js:{}", code_strs.join(" ")));
+        }
+        BuiltinLang::Rust => {
+            let toks = collect_tokens(node, src, lang);
+            let mut code_strs: Vec<&str> = toks
+                .iter()
+                .filter_map(|t| match t {
+                    AstToken::Code(s) => Some(s.as_str()),
+                    AstToken::Comment(_) => None,
+                })
+                .collect();
+            if code_strs.last() == Some(&";") {
+                code_strs.pop();
+            }
+            // Flatten simple `use prefix::{A, B}` into sorted individual paths `prefix::A`, `prefix::B`
+            if let (Some(lb), Some(rb)) = (
+                code_strs.iter().position(|&s| s == "{"),
+                code_strs.iter().rposition(|&s| s == "}"),
+            ) {
+                let prefix = code_strs[..lb].join(" ");
+                let inner = &code_strs[lb + 1..rb];
+                if !inner.contains(&"{") {
+                    for item in split_comma_items(inner, "{", "}") {
+                        out.push(format!("rs:{prefix}{item}"));
+                    }
+                    return;
+                }
+            }
+            out.push(format!("rs:{}", code_strs.join(" ")));
+        }
+        _ => {
+            let toks = collect_tokens(node, src, lang);
+            out.push(render_token_list(&toks));
+        }
+    }
+}
+
+fn collect_nodes_by_kind<'a>(node: Node<'a>, target_kind: &str, out: &mut Vec<Node<'a>>) {
+    if node.kind() == target_kind {
+        out.push(node);
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_nodes_by_kind(child, target_kind, out);
+    }
+}
+
+fn split_comma_items(tokens: &[&str], open_wrap: &str, close_wrap: &str) -> Vec<String> {
+    let mut slice = tokens;
+    if slice.first() == Some(&open_wrap) && slice.last() == Some(&close_wrap) && slice.len() >= 2 {
+        slice = &slice[1..slice.len() - 1];
+    }
+    let mut items = Vec::new();
+    let mut cur: Vec<&str> = Vec::new();
+    for &t in slice {
+        if t == "," {
+            if !cur.is_empty() {
+                items.push(cur.join(" "));
+                cur.clear();
+            }
+        } else {
+            cur.push(t);
+        }
+    }
+    if !cur.is_empty() {
+        items.push(cur.join(" "));
+    }
+    items
+}
+
+fn render_token_list(tokens: &[AstToken]) -> String {
+    tokens
+        .iter()
+        .map(|t| match t {
+            AstToken::Comment(s) => format!("/*{s}*/"),
+            AstToken::Code(s) => s.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+// ============================================================================
+// Pure-Rust Line Diff -> Hunks with content anchor & ±2 lines of context
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp {
+    Equal(usize, usize), // (old_idx, new_idx)
+    Delete(usize),       // old_idx
+    Insert(usize),       // new_idx
+}
+
+fn split_lines_no_cr(s: &str) -> Vec<&str> {
+    s.lines().map(|l| l.trim_end_matches('\r')).collect()
+}
+
+fn compute_line_hunks(old_str: &str, new_str: &str) -> Vec<Hunk> {
+    let old_lines = split_lines_no_cr(old_str);
+    let new_lines = split_lines_no_cr(new_str);
+    let ops = diff_lines(&old_lines, &new_lines);
+
+    let mut hunks = Vec::new();
+    let mut i = 0;
+    while i < ops.len() {
+        if matches!(ops[i], DiffOp::Equal(_, _)) {
+            i += 1;
+            continue;
+        }
+        let start_op = i;
+        while i < ops.len() && !matches!(ops[i], DiffOp::Equal(_, _)) {
+            i += 1;
+        }
+        let group = &ops[start_op..i];
+
+        let mut deleted_texts = Vec::new();
+        let mut inserted_indices = Vec::new();
+        for op in group {
+            match *op {
+                DiffOp::Delete(oi) => deleted_texts.push(old_lines[oi]),
+                DiffOp::Insert(ni) => inserted_indices.push(ni),
+                DiffOp::Equal(_, _) => {}
+            }
+        }
+
+        // Determine 0-based anchor position in `new_lines`
+        let (new_start_0, new_end_0_excl) = if let (Some(&first_ni), Some(&last_ni)) =
+            (inserted_indices.first(), inserted_indices.last())
+        {
+            (first_ni, last_ni + 1)
+        } else {
+            // Pure deletion: locate insertion point in `new_lines` from neighboring Equal op
+            let anchor_ni = ops[..start_op]
+                .iter()
+                .rev()
+                .find_map(|op| match *op {
+                    DiffOp::Equal(_, ni) => Some(ni + 1),
+                    _ => None,
+                })
+                .unwrap_or(0)
+                .min(new_lines.len());
+            (anchor_ni, anchor_ni)
+        };
+
+        let ctx_before_start = new_start_0.saturating_sub(2);
+        let context_before: Vec<String> = new_lines[ctx_before_start..new_start_0]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let ctx_after_end = (new_end_0_excl + 2).min(new_lines.len());
+        let context_after: Vec<String> = new_lines[new_end_0_excl..ctx_after_end]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let (start_line, end_line) = if inserted_indices.is_empty() {
+            let l = (new_start_0 + 1).min(new_lines.len().max(1));
+            (l, l)
+        } else {
+            (new_start_0 + 1, new_end_0_excl)
+        };
+
+        let (anchor_source, first_line) = if !inserted_indices.is_empty() {
+            let added_lines: Vec<&str> = inserted_indices.iter().map(|&ni| new_lines[ni]).collect();
+            let first = added_lines
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .copied()
+                .unwrap_or(added_lines[0]);
+            (normalize_hunk_text(&added_lines), truncate_line(first, 120))
+        } else {
+            let first = deleted_texts
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .copied()
+                .unwrap_or("");
+            (
+                format!("DEL:{}", normalize_hunk_text(&deleted_texts)),
+                truncate_line(&format!("- {}", first.trim()), 120),
+            )
+        };
+
+        let anchor = blake3::hash(anchor_source.as_bytes()).to_hex().to_string();
+        hunks.push(Hunk {
+            anchor,
+            start_line,
+            end_line,
+            context_before,
+            context_after,
+            first_line,
+        });
+    }
+
+    hunks
+}
+
+fn normalize_hunk_text(lines: &[&str]) -> String {
+    lines
+        .iter()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn truncate_line(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// LCS line diff with common prefix/suffix trimming and bounded DP fallback for huge edits.
+fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
+    let mut prefix = 0;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+
+    let mut suffix = 0;
+    while suffix < (old_lines.len() - prefix)
+        && suffix < (new_lines.len() - prefix)
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let mut ops = Vec::with_capacity(old_lines.len().max(new_lines.len()));
+    for i in 0..prefix {
+        ops.push(DiffOp::Equal(i, i));
+    }
+
+    let old_mid = &old_lines[prefix..old_lines.len() - suffix];
+    let new_mid = &new_lines[prefix..new_lines.len() - suffix];
+    let m = old_mid.len();
+    let n = new_mid.len();
+
+    if m == 0 {
+        for j in 0..n {
+            ops.push(DiffOp::Insert(prefix + j));
+        }
+    } else if n == 0 {
+        for i in 0..m {
+            ops.push(DiffOp::Delete(prefix + i));
+        }
+    } else if m * n <= 2_000_000 {
+        // Exact LCS DP table on the trimmed middle slice
+        let cols = n + 1;
+        let mut dp = vec![0u32; (m + 1) * cols];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
+                    dp[(i + 1) * cols + (j + 1)] + 1
+                } else {
+                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < m && j < n {
+            if old_mid[i] == new_mid[j] {
+                ops.push(DiffOp::Equal(prefix + i, prefix + j));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                ops.push(DiffOp::Delete(prefix + i));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Insert(prefix + j));
+                j += 1;
+            }
+        }
+        while i < m {
+            ops.push(DiffOp::Delete(prefix + i));
+            i += 1;
+        }
+        while j < n {
+            ops.push(DiffOp::Insert(prefix + j));
+            j += 1;
+        }
+    } else {
+        // Bounded fallback for gigantic diffs (>1400 x 1400 differing middle lines)
+        for i in 0..m {
+            ops.push(DiffOp::Delete(prefix + i));
+        }
+        for j in 0..n {
+            ops.push(DiffOp::Insert(prefix + j));
+        }
+    }
+
+    let old_suf_start = old_lines.len() - suffix;
+    let new_suf_start = new_lines.len() - suffix;
+    for k in 0..suffix {
+        ops.push(DiffOp::Equal(old_suf_start + k, new_suf_start + k));
+    }
+
+    ops
+}

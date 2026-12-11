@@ -146,6 +146,7 @@ dependencies = [
  "cm-rules",
  "cm-timeline",
  "cm-web",
+ "muninn-recorder",
  "regex",
  "serde",
  "serde_json",
@@ -665,6 +666,23 @@ checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
  "simd-adler32",
+]
+
+[[package]]
+name = "muninn-recorder"
+version = "3.1.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "chrono",
+ "cm-polyglot",
+ "cm-protocol",
+ "flate2",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "tree-sitter",
 ]
 
 [[package]]

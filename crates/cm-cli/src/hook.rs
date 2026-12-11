@@ -5,18 +5,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use cm_polyglot::graph::PolyglotGraph;
+use cm_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
     canon_path, extract_primary_file_path, format_post_tool_context, format_pre_invocation_context,
     format_stop_allow, is_file_mutation_tool, normalize, GateAction, GateVerdict, HarnessKind,
     HookLifecycle, NormalizedEvent,
 };
-use cm_rules::candidates::{observe_human_edit_for_candidate, record_ai_file_snapshot};
 use cm_rules::config::load_effective_rules;
 use cm_rules::local_safety::evaluate_local_safety;
 use cm_rules::matcher::check_file;
-use cm_timeline::checkpoints::{create_auto_checkpoint, resolve_git_toplevel_and_gitdir};
+use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
+use muninn_recorder::ledger::{
+    check_and_record_dedupe, record_after_edit, record_before_edit, repo_relative_path,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -115,11 +117,6 @@ pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec
 
 const MAX_DELIVERED_SESSIONS: usize = 64;
 
-#[derive(Deserialize)]
-struct LedgerProbe {
-    entries: HashMap<String, (String, String, i64)>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DeliveredEntry {
     hash: String,
@@ -164,8 +161,8 @@ fn resolve_session_key(ev: &NormalizedEvent) -> String {
 }
 
 fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
-    if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(dir) {
-        return git_dir.join("cm").join("agy_feedback.txt");
+    if let Some(repo) = discover_git_repo(dir) {
+        return repo.git_dir.join("cm").join("agy_feedback.txt");
     }
     let tag = &blake3::hash(canon_path(dir).as_bytes()).to_hex()[..16];
     cm_home
@@ -215,45 +212,40 @@ fn should_deliver_handoff(git_dir: &Path, session_key: &str, content_hash: &str)
     true
 }
 
-fn pre_edit_snapshot_path(git_dir: &Path, file_path: &Path) -> PathBuf {
-    let key = blake3::hash(canon_path(file_path).as_bytes())
-        .to_hex()
-        .to_string();
-    git_dir.join("cm").join("pre").join(key)
+fn group_targets_by_repo(
+    targets: &[PathBuf],
+    fallback_cwd: &Path,
+) -> (Vec<(GitRepoPaths, Vec<PathBuf>)>, Vec<PathBuf>) {
+    let mut by_git_dir: HashMap<PathBuf, (GitRepoPaths, Vec<PathBuf>)> = HashMap::new();
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut non_git: Vec<PathBuf> = Vec::new();
+
+    for p in targets {
+        let lookup = p.parent().filter(|d| d.exists()).unwrap_or(fallback_cwd);
+        if let Some(repo) = discover_git_repo(lookup) {
+            let key = repo.git_dir.clone();
+            if !by_git_dir.contains_key(&key) {
+                order.push(key.clone());
+                by_git_dir.insert(key.clone(), (repo, Vec::new()));
+            }
+            if let Some((_, list)) = by_git_dir.get_mut(&key) {
+                list.push(p.clone());
+            }
+        } else {
+            non_git.push(p.clone());
+        }
+    }
+
+    let grouped = order
+        .into_iter()
+        .filter_map(|k| by_git_dir.remove(&k))
+        .collect();
+    (grouped, non_git)
 }
 
-fn save_pre_edit_source(file_path: &Path, fallback_cwd: &Path) {
-    let Ok(meta) = fs::metadata(file_path) else {
-        return;
-    };
-    if !meta.is_file() || meta.len() > 300 * 1024 {
-        return;
-    }
-    let Ok(bytes) = fs::read(file_path) else {
-        return;
-    };
-    let lookup_dir = file_path
-        .parent()
-        .filter(|d| d.exists())
-        .unwrap_or(fallback_cwd);
-    if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(lookup_dir) {
-        let snap = pre_edit_snapshot_path(&git_dir, file_path);
-        let _ = atomic_write(&snap, &bytes);
-    }
-}
-
-fn take_pre_edit_source(file_path: &Path, fallback_cwd: &Path) -> Option<String> {
-    let lookup_dir = file_path
-        .parent()
-        .filter(|d| d.exists())
-        .unwrap_or(fallback_cwd);
-    let (_, git_dir) = resolve_git_toplevel_and_gitdir(lookup_dir)?;
-    let snap = pre_edit_snapshot_path(&git_dir, file_path);
-    let prev = fs::read_to_string(&snap).ok();
-    if snap.exists() {
-        let _ = fs::remove_file(&snap);
-    }
-    prev
+fn event_args_hash(ev: &NormalizedEvent) -> String {
+    let raw = format!("{}|{}", ev.tool_name, ev.tool_args);
+    blake3::hash(raw.as_bytes()).to_hex().to_string()
 }
 
 pub fn handle_hook_command(
@@ -281,17 +273,35 @@ pub fn handle_hook_command(
                 return verdict.format_pre_tool_response(ev.harness);
             }
 
-            // 2. Auto-snapshot working tree + save pre-edit file content for PostToolUse caller removal checks
+            // 2. Per-file pure-Rust Git loose blob pre-edit snapshot (0 git subprocesses!)
             if is_file_mutation_tool(&ev.tool_name) {
                 let targets = extract_edited_file_paths(&ev, &cwd);
-                for p in &targets {
-                    save_pre_edit_source(p, &cwd);
+                if !targets.is_empty() {
+                    let session_key = resolve_session_key(&ev);
+                    let args_hash = event_args_hash(&ev);
+                    let now_ms = Utc::now().timestamp_millis();
+                    let (grouped, _) = group_targets_by_repo(&targets, &cwd);
+                    for (repo, repo_targets) in grouped {
+                        let is_dup = check_and_record_dedupe(
+                            &repo,
+                            ev.harness.as_str(),
+                            &session_key,
+                            "PreToolUse",
+                            ev.tool_use_id.as_deref(),
+                            &args_hash,
+                            now_ms,
+                        )
+                        .unwrap_or(false);
+                        if !is_dup {
+                            let _ = record_before_edit(
+                                &repo,
+                                &repo_targets,
+                                "pre-ai-edit",
+                                &ev.tool_name,
+                            );
+                        }
+                    }
                 }
-                let snap_dir = targets
-                    .iter()
-                    .find_map(|p| p.parent().filter(|d| d.exists()).map(Path::to_path_buf))
-                    .unwrap_or_else(|| cwd.clone());
-                let _ = create_auto_checkpoint(&snap_dir, "pre-ai-edit", &ev.tool_name);
             }
 
             GateVerdict::allow().format_pre_tool_response(ev.harness)
@@ -306,14 +316,71 @@ pub fn handle_hook_command(
                 return format_post_tool_context(ev.harness, None);
             }
 
+            let session_key = resolve_session_key(&ev);
+            let args_hash = event_args_hash(&ev);
+            let now_ms = Utc::now().timestamp_millis();
+            let (grouped, non_git) = group_targets_by_repo(&file_paths, &cwd);
+
+            let mut old_sources: HashMap<String, String> = HashMap::new();
+            let mut active_files: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+            let mut all_deduped = !grouped.is_empty();
+
+            for (repo, repo_targets) in grouped {
+                let is_dup = check_and_record_dedupe(
+                    &repo,
+                    ev.harness.as_str(),
+                    &session_key,
+                    "PostToolUse",
+                    ev.tool_use_id.as_deref(),
+                    &args_hash,
+                    now_ms,
+                )
+                .unwrap_or(false);
+                if is_dup {
+                    continue;
+                }
+                all_deduped = false;
+                if let Ok(recorded) =
+                    record_after_edit(&repo, &repo_targets, ev.harness.as_str(), &session_key)
+                {
+                    for (path, rec) in repo_targets.iter().zip(recorded.into_iter()) {
+                        let key = canon_path(path);
+                        if let Some(prev_bytes) = rec.old_bytes {
+                            if let Ok(prev_str) = String::from_utf8(prev_bytes) {
+                                old_sources.insert(key, prev_str);
+                            }
+                        }
+                        active_files.push((path.clone(), repo.repo_top.clone(), rec.rel_path));
+                    }
+                } else {
+                    for path in repo_targets {
+                        let rel = repo_relative_path(&repo, &path);
+                        active_files.push((path, repo.repo_top.clone(), rel));
+                    }
+                }
+            }
+
+            if all_deduped && non_git.is_empty() {
+                return format_post_tool_context(ev.harness, None);
+            }
+
+            for path in non_git {
+                let rel = path
+                    .strip_prefix(&cwd)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                active_files.push((path, cwd.clone(), rel));
+            }
+
             let mut all_diags = Vec::new();
             let mut all_breaks = Vec::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
             let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
 
-            for file_path in &file_paths {
-                let old_source = take_pre_edit_source(file_path, &cwd);
+            for (file_path, ws_root, rel_path) in &active_files {
+                let old_source = old_sources.get(&canon_path(file_path));
                 let Ok(meta) = fs::metadata(file_path) else {
                     continue;
                 };
@@ -324,35 +391,31 @@ pub fn handle_hook_command(
                     continue;
                 };
 
-                let canon = canon_path(file_path);
-                let _ = record_ai_file_snapshot(cm_home, &canon, &content);
-
-                let ws_root = file_path
-                    .parent()
-                    .and_then(|d| resolve_git_toplevel_and_gitdir(d).map(|(top, _)| top))
-                    .unwrap_or_else(|| cwd.clone());
                 if checked_rels.is_empty() {
                     primary_ws_root = ws_root.clone();
                 }
 
-                let rel_path = file_path
-                    .strip_prefix(&ws_root)
-                    .unwrap_or(file_path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-
-                let rules = load_effective_rules(cm_home, Some(&ws_root));
-                let file_diags = check_file(file_path, &rel_path, &content, &rules);
+                let rules = load_effective_rules(cm_home, Some(ws_root));
+                let file_diags = check_file(file_path, rel_path, &content, &rules);
                 let file_breaks = if BuiltinLang::from_path(file_path).is_some() {
-                    let g = graphs
-                        .entry(ws_root.clone())
-                        .or_insert_with(|| PolyglotGraph::new(&ws_root));
-                    g.update_file_and_check_callers(
-                        &ws_root,
-                        &rel_path,
-                        &content,
-                        old_source.as_deref(),
-                    )
+                    // Fast path: when pre-edit content is known and exported signatures are
+                    // unchanged, skip workspace graph traversal completely (0 directory walks!).
+                    let skip_graph = old_source.is_some_and(|prev| {
+                        exports_signatures_unchanged(file_path, prev, &content)
+                    });
+                    if skip_graph {
+                        Vec::new()
+                    } else {
+                        let g = graphs
+                            .entry(ws_root.clone())
+                            .or_insert_with(|| PolyglotGraph::new(ws_root));
+                        g.update_file_and_check_callers(
+                            ws_root,
+                            rel_path,
+                            &content,
+                            old_source.map(String::as_str),
+                        )
+                    }
                 } else {
                     Vec::new()
                 };
@@ -424,10 +487,10 @@ pub fn handle_hook_command(
             }
 
             if let Some(note) = read_active_handoff(&cwd) {
-                if let Some((_, git_dir)) = resolve_git_toplevel_and_gitdir(&cwd) {
+                if let Some(repo) = discover_git_repo(&cwd) {
                     let hash = blake3::hash(note.as_bytes()).to_hex().to_string();
                     let session_key = resolve_session_key(&ev);
-                    if should_deliver_handoff(&git_dir, &session_key, &hash) {
+                    if should_deliver_handoff(&repo.git_dir, &session_key, &hash) {
                         blocks.push(format!("[cm Branch Handoff]\n{note}"));
                     }
                 }
@@ -441,22 +504,7 @@ pub fn handle_hook_command(
             }
         }
 
-        HookLifecycle::Stop => {
-            // Passively observe manual developer edits into pending `candidates.toml` (0 Stop nagging!)
-            let ledger_path = cm_home.join("state").join("recent_ai_edits.json");
-            if let Ok(raw) = fs::read_to_string(&ledger_path) {
-                if let Ok(parsed) = serde_json::from_str::<LedgerProbe>(&raw) {
-                    for canon_file in parsed.entries.keys().take(25) {
-                        let p = PathBuf::from(canon_file);
-                        if let Ok(disk) = fs::read_to_string(&p) {
-                            let _ =
-                                observe_human_edit_for_candidate(cm_home, &p, canon_file, &disk, 2);
-                        }
-                    }
-                }
-            }
-            format_stop_allow(harness)
-        }
+        HookLifecycle::Stop => format_stop_allow(harness),
 
         _ => json!({}),
     }
@@ -552,8 +600,8 @@ mod tests {
         );
         assert_eq!(resp_doc_pre, json!({ "decision": "allow" }));
         assert!(
-            ws.path().join(".git/cm/timeline.json").is_file(),
-            "AGY PreToolUse(edit_file) must create git checkpoint in `.git/cm/timeline.json`"
+            ws.path().join(".git/muninn/undo.json").is_file(),
+            "AGY PreToolUse(edit_file) must record per-file undo snapshot in `.git/muninn/undo.json`"
         );
 
         // 2. Desensitized real capture from local `agy` CLI (2026-12-11)
@@ -621,16 +669,20 @@ mod tests {
         );
         assert_eq!(resp_post, json!({}));
 
-        // Ledger recorded
-        let ledger = cm_home.path().join("state/recent_ai_edits.json");
+        // Ledger recorded in worktree-scoped `.git/muninn/writes.json` (deprecated global file not created)
+        let ledger = ws.path().join(".git/muninn/writes.json");
         assert!(
             ledger.is_file(),
-            "AGY PostToolUse must record AI edit snapshot"
+            "AGY PostToolUse must record AI write entry in `.git/muninn/writes.json`"
         );
         let ledger_text = fs::read_to_string(&ledger).unwrap();
         assert!(
             ledger_text.contains("db.py"),
-            "ledger should contain db.py: {ledger_text}"
+            "writes.json should contain db.py: {ledger_text}"
+        );
+        assert!(
+            !cm_home.path().join("state/recent_ai_edits.json").exists(),
+            "deprecated global recent_ai_edits.json must no longer be written"
         );
 
         // Instant rule check ran and queued feedback for next PreInvocation
@@ -947,13 +999,16 @@ mod tests {
         )
         .unwrap();
 
-        let run_edit = |file: &Path, new_src: &str| {
+        let mut call_seq = 0u32;
+        let mut run_edit = |file: &Path, new_src: &str| {
+            call_seq += 1;
+            let tid = format!("toolu_rename_{call_seq}");
             let pre = json!({
                 "session_id": "sess-rename",
                 "cwd": ws.path().to_string_lossy(),
                 "hook_event_name": "PreToolUse",
                 "tool_name": "Edit",
-                "tool_use_id": "toolu_pre",
+                "tool_use_id": tid,
                 "tool_input": { "file_path": file.to_string_lossy() }
             });
             let _ = handle_hook_command(
@@ -969,7 +1024,7 @@ mod tests {
                 "cwd": ws.path().to_string_lossy(),
                 "hook_event_name": "PostToolUse",
                 "tool_name": "Edit",
-                "tool_use_id": "toolu_post",
+                "tool_use_id": tid,
                 "tool_input": { "file_path": file.to_string_lossy() }
             });
             handle_hook_command(
@@ -1320,21 +1375,21 @@ mod tests {
             "Codex apply_patch PostToolUse must also check added file src/new_db.py, got: {r_post}"
         );
 
-        // Verify all existing modified/added/moved files were recorded into ledger
-        let ledger = fs::read_to_string(cm_home.path().join("state/recent_ai_edits.json")).unwrap();
-        assert!(ledger.contains("src/a.ts"), "ledger missing src/a.ts");
+        // Verify all existing modified/added/moved files were recorded into worktree ledger
+        let ledger = fs::read_to_string(ws.path().join(".git/muninn/writes.json")).unwrap();
+        assert!(ledger.contains("src/a.ts"), "writes.json missing src/a.ts");
         assert!(
             ledger.contains("src/new_db.py"),
-            "ledger missing src/new_db.py"
+            "writes.json missing src/new_db.py"
         );
         assert!(
             ledger.contains("src/moved.ts"),
-            "ledger missing src/moved.ts"
+            "writes.json missing src/moved.ts"
         );
     }
 
     #[test]
-    fn pre_tool_use_auto_checkpoint_skips_large_untracked_files() {
+    fn pre_tool_use_only_stores_target_file_blob_and_ignores_large_untracked_files() {
         let cm_home = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
         init_git_repo(ws.path());
@@ -1364,6 +1419,25 @@ mod tests {
         fs::write(ws.path().join("untracked_dump.bin"), &big).unwrap();
         fs::write(ws.path().join("small.txt"), "a".repeat(10 * 1024)).unwrap();
 
+        let obj_bytes = |dir: &Path| -> u64 {
+            fn walk(p: &Path) -> u64 {
+                let mut sum = 0u64;
+                if let Ok(rd) = fs::read_dir(p) {
+                    for e in rd.flatten() {
+                        let ep = e.path();
+                        if ep.is_dir() {
+                            sum += walk(&ep);
+                        } else if let Ok(m) = e.metadata() {
+                            sum += m.len();
+                        }
+                    }
+                }
+                sum
+            }
+            walk(dir)
+        };
+        let before_objs = obj_bytes(&ws.path().join(".git/objects"));
+
         let pre = json!({
             "conversationId": "conv-large-skip",
             "workspacePaths": [ws.path().to_string_lossy()],
@@ -1383,11 +1457,84 @@ mod tests {
         );
         assert_eq!(resp, json!({ "decision": "allow" }));
 
-        let timeline_raw = fs::read_to_string(ws.path().join(".git/cm/timeline.json")).unwrap();
+        let after_objs = obj_bytes(&ws.path().join(".git/objects"));
         assert!(
-            timeline_raw.contains("\"skipped_large_untracked\"")
-                && timeline_raw.contains("untracked_dump.bin"),
-            "hook PreToolUse must record skipped_large_untracked in timeline.json: {timeline_raw}"
+            after_objs.saturating_sub(before_objs) < 10 * 1024,
+            "per-file PreToolUse must store only target file blob, not 1.5MB untracked file"
+        );
+        let undo_raw = fs::read_to_string(ws.path().join(".git/muninn/undo.json")).unwrap();
+        assert!(undo_raw.contains("app.ts"));
+        assert!(!undo_raw.contains("untracked_dump.bin"));
+    }
+
+    #[test]
+    fn duplicate_hook_payloads_are_idempotent_across_writes_and_undo() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+
+        let file_p = ws.path().join("mod.ts");
+        fs::write(&file_p, "export const a = 1;\n").unwrap();
+
+        let pre = json!({
+            "session_id": "sess-dedupe",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "toolu_dup_01",
+            "tool_input": { "file_path": file_p.to_string_lossy() }
+        });
+        // Feed identical PreToolUse twice (e.g. Devin + Claude hooks firing on same tool call)
+        let _ = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            pre.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let _ = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            pre.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+
+        fs::write(&file_p, "export const a = 2;\n").unwrap();
+        let post = json!({
+            "session_id": "sess-dedupe",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "toolu_dup_01",
+            "tool_input": { "file_path": file_p.to_string_lossy() }
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            post.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let _ = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            post.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+
+        let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
+        let undo_ledger = muninn_recorder::ledger::UndoLedger::load(&repo);
+        let writes_ledger = muninn_recorder::ledger::WritesLedger::load(&repo);
+        assert_eq!(
+            undo_ledger.undo_stack.len(),
+            1,
+            "duplicate PreToolUse payload must push only 1 undo batch"
+        );
+        assert_eq!(
+            writes_ledger.write_count, 1,
+            "duplicate PostToolUse payload must increment write_count only once"
         );
     }
 }

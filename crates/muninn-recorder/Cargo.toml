@@ -1,0 +1,21 @@
+[package]
+name = "muninn-recorder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Per-worktree Muninn ledger, pure-Rust Git blob object storage, deduplication, file-level undo/redo, and external drift attribution"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+cm-polyglot = { path = "../cm-polyglot" }
+cm-protocol = { path = "../cm-protocol" }
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+tree-sitter.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

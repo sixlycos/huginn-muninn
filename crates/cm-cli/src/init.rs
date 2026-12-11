@@ -366,6 +366,17 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
         }
     }
 
+    if all {
+        let legacy_ledger = home.join(".cm").join("state").join("recent_ai_edits.json");
+        if legacy_ledger.is_file() {
+            let _ = fs::remove_file(&legacy_ledger);
+            actions.push(format!(
+                "Removed deprecated legacy ledger {}",
+                legacy_ledger.display()
+            ));
+        }
+    }
+
     if actions.is_empty() {
         Ok("Nothing to uninstall (no `.cm.bak` backups or `cm` git-hooks found).".to_string())
     } else {
@@ -420,5 +431,13 @@ mod tests {
             std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
             r#"{"theme":"dark"}"#
         );
+
+        // 3. `uninstall --all` cleans up deprecated global `~/.cm/state/recent_ai_edits.json`
+        let legacy_state = home.path().join(".cm/state");
+        std::fs::create_dir_all(&legacy_state).unwrap();
+        let legacy_file = legacy_state.join("recent_ai_edits.json");
+        std::fs::write(&legacy_file, r#"{"entries":{}}"#).unwrap();
+        run_uninstall(ws.path(), Some(home.path()), &["--all".to_string()]).unwrap();
+        assert!(!legacy_file.exists());
     }
 }

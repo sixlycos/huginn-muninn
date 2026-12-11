@@ -2,48 +2,34 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use cm_protocol::{resolve_user_home, DeliveryReport};
 use cm_rules::candidates::list_pending_candidates;
 use cm_rules::config::load_effective_rules;
-use cm_timeline::checkpoints::resolve_git_toplevel_and_gitdir;
 use cm_timeline::sandbox::list_sandboxes;
+use muninn_recorder::git_store::{discover_git_repo, read_head_and_branch};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub fn current_git_branch(cwd: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-parse",
-            "--abbrev-ref",
-            "HEAD",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!b.is_empty()).then_some(b)
+    let repo = discover_git_repo(cwd)?;
+    let (_, branch) = read_head_and_branch(&repo);
+    (!branch.is_empty()).then_some(branch)
 }
 
 fn handoff_file_path(cwd: &Path) -> Option<PathBuf> {
-    let (_, git_dir) = resolve_git_toplevel_and_gitdir(cwd)?;
-    Some(git_dir.join("cm").join("handoff.md"))
+    let repo = discover_git_repo(cwd)?;
+    Some(repo.git_dir.join("cm").join("handoff.md"))
 }
 
 /// Write a `<20 lines` cross-ADE handoff note into `.git/cm/handoff.md`
 /// (stored inside `.git/cm/` so it never pollutes `git status` or third-party commits).
 pub fn write_handoff_note(cwd: &Path, note: &str) -> Result<PathBuf> {
-    let (_, git_dir) =
-        resolve_git_toplevel_and_gitdir(cwd).context("Not inside a Git repository")?;
+    let repo = discover_git_repo(cwd).context("Not inside a Git repository")?;
     let branch = current_git_branch(cwd).unwrap_or_else(|| "HEAD".to_string());
-    let cm_dir = git_dir.join("cm");
+    let cm_dir = repo.git_dir.join("cm");
     fs::create_dir_all(&cm_dir)?;
     let p = cm_dir.join("handoff.md");
 
