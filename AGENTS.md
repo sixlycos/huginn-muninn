@@ -1,6 +1,6 @@
 # AGENTS.md — Non-Interactive Guide for AI Coding Agents
 
-When a developer asks **Cursor**, **Windsurf**, **Claude Code**, **OpenAI Codex**, **Google Antigravity**, **Zed**, **Aider**, or **OpenCode** to set up, use, or remove **Huginn & Muninn (`cm` v3.1.1)**, follow these exact commands.
+When a developer asks **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY CLI)**, or **Orca** to set up, inspect, use, or remove **Huginn & Muninn (`cm`)**, follow these exact commands.
 
 ## 1. Build or Verify the Single `cm` Binary (`0` Python · `0` MCP · `0` Daemon)
 
@@ -16,32 +16,29 @@ cm doctor
    ```bash
    cm init
    ```
-   Prints auto-sensed monorepo sub-projects, built-in & extended languages, and detected ADEs.
+   Prints auto-sensed monorepo sub-projects, built-in & extended languages, and detected harnesses (`Claude Code`, `Codex`, `Antigravity`).
 2. **Enable ONLY what the user explicitly asked for**:
    ```bash
    cm init --project-rules   # Starter `.cm/rules.toml` in repo
-   cm init --git-hook        # Local `.git/hooks/pre-commit` secret/privacy check
-   cm init --zed-lsp         # `.zed/settings.json` for `cm lsp`
-   cm init --vscode-lsp      # `.vscode/settings.json` (`cm.lsp.path`)
-   cm init --claude          # `~/.claude/settings.json` (creates `.cm.bak` backup)
-   cm init --codex           # `~/.codex/hooks.json` (creates `.cm.bak` backup)
-   cm init --antigravity     # `~/.gemini/config/hooks.json` (creates `.cm.bak` backup)
+   cm init --claude          # `~/.claude/settings.json` (creates `.cm.bak` backup; skips if already installed)
+   cm init --codex           # `~/.codex/hooks.json` (creates `.cm.bak` backup; skips if already installed)
+   cm init --antigravity     # `~/.gemini/config/hooks.json` named `"muninn"` group (preserves `orca-status`; skips if already installed)
    ```
-   See [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) for Cursor, Windsurf, Neovim, Aider, and OpenCode.
+   See [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) for harness configuration details, Orca panel integration, and `~/.cm/grammars`.
 
 ## 3. Everyday Commands
 
 ```bash
-cm brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & branch handoff
-cm check [files...] [--fast]     # TOML code rules + 0%-false-positive caller checks + sub-project checks
-cm undo [steps|cp-id]            # Shadow-Git revert (saves live uncommitted edits onto `cm redo` stack; ~260-630 ms on Windows for 50-500 files)
+cm brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & pinned note
+cm status [--json] [--path <wt>] # Read-only worktree signals (external edits, failures, denials, sibling worktrees)
+cm check [files...] [--fast]     # TOML code rules + import-proven caller signature checks + sub-project checks
+cm undo [steps|cp-id]            # Per-file blob / shadow-Git revert (saves live uncommitted edits onto `cm redo` stack)
 cm redo                          # Restore working tree state saved before `cm undo`
-cm sandbox start [name]          # Isolated worktree copy (shared node_modules/.venv/target)
-cm server [/route] [--ui]        # Reuse/spawn dev server (404/500 fast-fail) + native CDP screenshots
-cm ui /route [--before|--after]  # Dual-viewport (390x844 + 1440x900) PNG + <512 KB HTML diff via local Chrome/Edge CDP
-cm ship -m "feat: ..."           # Verify, record `.cm/reports/*.json`, and create a local commit (NEVER runs `git push`)
-cm handoff "note..."             # <20-line branch handoff note in `.git/cm/handoff.md` (untracked, clears on branch change)
-cm rules list | candidates       # View active rules or pending candidates (nothing activates without `cm rules approve <id>`)
+cm checkpoint [label]            # Explicit shadow-Git working-tree checkpoint
+cm timeline                      # List recorded checkpoints and redo stack (`git log` untouched)
+cm pin "<one-liner>"             # Pin <=120-char branch note at top of new-session blackbox (`--show` / `--clear`)
+cm rules list | stats            # Inspect active global (`~/.cm/rules.toml`) and project (`.cm/rules.toml`) rules
+cm lang list | detected | add    # Inspect 7 built-in AST languages or prepare `~/.cm/grammars` plugin dir
 ```
 
 ## 4. Clean One-Command Uninstall

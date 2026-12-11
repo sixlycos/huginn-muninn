@@ -1,14 +1,10 @@
 #!/bin/sh
-# Huginn & Muninn (`cm`) Pre-Commit Privacy & Secret Gate (0 Python required)
+# Pre-Commit Secret Gate (CI enforces gitleaks/gitleaks-action@v2 on every push/PR)
 # Enable via: git config core.hooksPath .githooks
 set -e
 
-if [ -x "./target/release/cm" ]; then
-  ./target/release/cm audit-privacy --staged
-elif [ -x "./target/release/cm.exe" ]; then
-  ./target/release/cm.exe audit-privacy --staged
-elif command -v cm >/dev/null 2>&1; then
-  cm audit-privacy --staged
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks protect --staged --redact
 else
-  cargo run --quiet --bin cm -- audit-privacy --staged
+  echo "pre-commit: gitleaks not installed locally (CI enforces gitleaks/gitleaks-action@v2)." >&2
 fi

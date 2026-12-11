@@ -13,7 +13,7 @@ members = [
 version = "3.1.1"
 edition = "2021"
 license = "MIT"
-description = "cm (Huginn & Muninn) — Universal polyglot code checks, instant undo timeline, LSP diagnostics, and zero-dependency dev tools for any AI coding environment"
+description = "cm (Huginn & Muninn) — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot import-proven caller checks, and lossless undo/redo for Claude Code, Codex, Antigravity, and Orca"
 
 [workspace.dependencies]
 anyhow = "1.0"

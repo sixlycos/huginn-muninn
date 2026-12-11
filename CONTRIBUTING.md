@@ -2,28 +2,23 @@
 
 ## Development Principles
 
-1. **Zero third-party Python dependencies**: Both `packages/huginn` and `packages/muninn` run on Python 3.10+ stdlib only.
-2. **Dual-OS parity**: Any OS primitive (locks, process trees, paths, server scans, schedulers) belongs in `packages/muninn/bin/platform_compat.py` or OS-branched helpers in `cm_core.py` / `worker.ts`, tested across macOS, Windows, and Linux.
-3. **Prove every fix**: Bug fixes must add a failing regression test first (in `packages/muninn/bin/run_tests.py`, `packages/huginn/scripts/cm_selftest.py`, or `adapters/orca-plugin/src/*.test.ts`).
-4. **Zero personal data**: Never commit real usernames, local drive paths, private project names, tokens, or real domain names.
+1. **Pure Rust, `#![forbid(unsafe_code)]`**: Keep the runtime single-binary, 100% offline, and free of background daemons or Python/Node runtime dependencies.
+2. **Prove every fix**: Bug fixes must start with a failing regression test before applying the minimal fix.
+3. **Never touch real user configs in tests**: Use isolated temporary directories (`CM_TEST_HOME` / `tempfile::TempDir`) for hook installation and uninstall tests.
+4. **Zero personal data**: Never commit real usernames, local drive paths, private project names, tokens, or real domain names (enforced by `gitleaks` in CI).
 
-## Local Setup & Verification
+## Local Verification Gate
 
-Enable the pre-commit privacy hook:
+Run the full Rust verification suite before opening a PR:
 
 ```bash
-git config core.hooksPath .githooks
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --workspace
 ```
 
-Run the full verification suite before opening a PR:
+When changing the read-only Orca sidebar plugin (`adapters/orca-plugin`):
 
 ```bash
-python3 -X utf8 scripts/run_all_tests.py
-```
-
-Check your own machine-specific denylist (optional, gitignored):
-
-```bash
-# Add local patterns (one regex per line) to .privacy-denylist.local
-python3 -X utf8 scripts/privacy_audit.py
+orca plugin test adapters/orca-plugin
 ```

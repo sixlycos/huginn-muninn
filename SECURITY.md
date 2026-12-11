@@ -1,34 +1,22 @@
 # Security & Privacy Model
 
-## 1. Code vs. Policy Separation
+## 1. Hard Sovereignty Boundaries
 
-This repository contains **only generic engine code, tests, and sanitized templates**. Machine-specific or personal security boundaries belong strictly in your local vault's `.config/policy.json` (or `MUNINN_POLICY_FILE`), never in public Git history:
+- **Pure-Rust, zero `unsafe`**: All workspace crates enable `#![forbid(unsafe_code)]`.
+- **Hands off remote workflows**: `cm` never intercepts, wraps, or prompts on `git push`, `ssh`, `gh`, `wrangler`, or deployment commands.
+- **Strictly local destructive command safety**: `cm-rules` checks only local catastrophic commands (e.g., filesystem root wipes, hard working-tree resets, writing live private keys/API tokens into tracked files).
+- **100% offline runtime & zero daemons**: `cm hook` executes synchronously on demand and exits immediately; no background network calls or resident servers.
 
-```json
-{
-  "forbidden_domains": ["internal-admin.example.invalid"],
-  "forbidden_ssh_hosts": ["prod-bastion"],
-  "protected_private_dirs": ["~/PrivateVault"],
-  "blocked_ports": []
-}
-```
+## 2. Per-Worktree State & Secret Redaction
 
-Universal engineering safety invariants remain active regardless of `policy.json`:
-- Blocks catastrophic filesystem wipes, destructive SQL (`DROP`/`TRUNCATE`/unfiltered `DELETE`), staging secret files (`.env*`, `*.pem`, `*.key`), disabling TLS verification, and `git commit --amend`/`--no-verify`.
-- Requires confirmation (`force_ask`) for one-way doors: remote `git push`, `git push --force`, `git reset --hard`, production deployments without `--dry-run`, cross-workspace recursive deletes, and GitHub merges/releases.
-- Hard-denies all AI access to `~/.cache/muninn-receipts/` and internal session state files.
-- Fails closed on malformed hook JSON, nested shell unpacking beyond 3 layers, unclosed quotes containing sensitive keywords, or uncaught guard exceptions.
+- Worktree state is stored locally under `<git-dir>/muninn/` (`writes.json`, `failures.json`, `denials.json`, `reverts.json`, `pin.json`, `cochange.bin`, `index.bin`) and is never staged into commits.
+- Recorded shell command failures (`failures.json`) scrub common secret patterns (tokens, bearer headers, key-value credentials, PEM blocks) before persisting or injecting into a new session's blackbox.
+- Automatic hook snapshots skip untracked files larger than 1 MiB and never push refs to any remote.
 
-## 2. Automated Pre-Commit Privacy Gate
+## 3. Secret Scanning in CI
 
-To prevent accidental leaks when contributing or maintaining a public fork:
-- Run `python3 -X utf8 scripts/privacy_audit.py` (automatically wired into `.githooks/pre-commit`).
-- You can create a gitignored `.privacy-denylist.local` file in the repository root with one regex per line for any personal usernames, domains, or internal project names you never want committed.
-
-## 3. Secret Redaction
-
-All Muninn search outputs, module L1 summaries, panel details, and Huginn command logs pass through `redact.py` (3-stage redaction covering key/value assignments, PEM blocks & live token prefixes, and URL credentials/query secrets).
+This repository runs `gitleaks/gitleaks-action@v2` in GitHub Actions (`.github/workflows/ci.yml`) to prevent hardcoded secrets or personal credentials from entering Git history.
 
 ## 4. Reporting Vulnerabilities
 
-If you find a guard bypass, receipt forgery vector, or privacy leak in this codebase, please open a minimal proof-of-concept issue or private security advisory describing the exact tool payload and expected vs. actual decision.
+If you find a safety bypass, state-isolation bug, or secret-redaction leak, please open a minimal proof-of-concept issue or private security advisory with the exact hook payload and expected vs. actual output.

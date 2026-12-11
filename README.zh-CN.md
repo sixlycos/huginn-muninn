@@ -2,11 +2,11 @@
 
 <img src="./assets/logo.png" alt="Huginn & Muninn Logo" width="96" height="96" />
 
-# Huginn & Muninn（`cm` v3.1.1 纯 Rust 单文件版）
+# Huginn & Muninn（`cm` 纯 Rust 单文件版）
 
-**一颗纯 Rust 单文件工具：不管你用哪款 AI 写代码工具，改完即查跨文件调用防崩、基于影子 Git 的无损撤回重做、明文规则防踩坑、零依赖原生浏览器双视口验收。**
+**专为 Claude Code、OpenAI Codex、Google Antigravity（AGY CLI）与 Orca 打造的纯 Rust 工作区状态记录器、改前防覆盖护栏与跨文件调用检查工具。**
 
-**100% 纯 Rust 单文件 `cm`** · **`0` Python · `0` Playwright · `0` 常驻 MCP · `0` 后台进程** · **`#![forbid(unsafe_code)]`** · **导入绑定跨文件调用检查**
+**100% 纯 Rust 单文件（`cm`）** · **Windows release 实测体积 `8.52 MiB`** · **`0` Python · `0` 常驻 MCP · `0` 后台进程** · **`#![forbid(unsafe_code)]`**
 
 [![CI](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml/badge.svg)](https://github.com/sixlycos/huginn-muninn/actions/workflows/ci.yml)
 [![Pure Rust](https://img.shields.io/badge/Core-100%25%20Pure%20Rust-0F172A?style=flat-square&logo=rust)](./Cargo.toml)
@@ -14,87 +14,79 @@
 [![Platforms](https://img.shields.io/badge/OS-Windows%2011%20%7C%20macOS%20%7C%20Linux-2563EB?style=flat-square)](./ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-059669?style=flat-square)](./LICENSE)
 
-[English](./README.md) · [简体中文](./README.zh-CN.md) · [解决哪 4 个真痛点](#用大白话说清楚-cm-解决哪-4-个真痛点) · [三条不越界规矩](#三条绝不越界的规矩) · [全 ADE 通用接入](#全-ai-开发环境通用接入) · [10 秒上手](#10-秒快速上手) · [命令速查](#日常命令速查) · [接入指南](./docs/ADE_SETUP.md)
-
-<br />
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="./assets/benchmarks-dark.svg" />
-  <source media="(prefers-color-scheme: light)" srcset="./assets/benchmarks-light.svg" />
-  <img alt="cm v3.1 纯 Rust 实测工程指标" src="./assets/benchmarks-light.svg" width="860" />
-</picture>
+[English](./README.md) · [简体中文](./README.zh-CN.md) · [解决哪 4 个真痛点](#解决哪-4-个真痛点) · [实测指标](#windows-11-实测指标) · [三条不越界规矩](#三条绝不越界的规矩) · [快速上手](#快速上手) · [命令速查](#日常命令速查) · [接入指南](./docs/ADE_SETUP.md)
 
 </div>
 
 ---
 
-## 用大白话说清楚：`cm` 解决哪 4 个真痛点？
+## 解决哪 4 个真痛点
 
-无论你在用 **Cursor**、**Windsurf**、**VS Code**、**Zed**、**Neovim**，还是 **Claude Code**、**OpenAI Codex**、**Google Antigravity**、**Aider**、**OpenCode**，让 AI 改代码最容易翻车的就是四件事：
+在同一仓库里交替使用 **Claude Code**、**OpenAI Codex**、**Google Antigravity（AGY CLI）** 以及 **Orca** 多 worktree 并行开发时，最常遇到四个真实问题：
 
-1. 改了函数参数或删了导出，把别的文件里的调用悄悄改崩了。
-2. 项目踩坑规范写进文档，换个会话 AI 照样忘。
-3. AI 改乱了想回退，却怕把自己刚手写但还没提交的代码一起洗掉。
-4. 本地开发服报 404/500 卡死 60–90 秒，或者为了截一张图还得折腾 Python + Playwright 环境。
+1. **手写改动被悄悄覆盖**：你刚手改了几行代码，下一个 agent 凭旧上下文写入同一文件，直接把你的改动冲掉。
+2. **跨会话/跨工具失忆**：换到新会话或另一个 agent 时，它不知道你刚改过哪几行、哪条测试命令已经连续挂了两次、或者上个 agent 改了哪些还没提交的文件。
+3. **跨文件调用悄悄改崩**：agent 改了导出函数签名，却没同步更新其他文件里的调用方。
+4. **多 worktree 并行撞车与回退风险**：两个 Orca worktree 同时改同一个文件，或者想回退 AI 改动时担心洗掉自己还没提交的手写代码。
 
-`cm` v3.1 把所有外部运行时和常驻服务彻底砍掉，编译出来**只有一颗独立可执行文件 `cm`（Windows 下 `cm.exe`）**——**`0` Python、`0` Playwright、`0` 常驻 MCP、`0` 后台幽灵进程**，直接解决这四件事：
+`cm` 用**一颗独立原生可执行文件**（Windows x86_64 stripped release 实测 **`8.52 MiB`**，`0` Python、`0` 常驻 MCP、`0` 后台守护进程，运行期 100% 离线）解决这四件事：
 
-### 1. 多语言 Monorepo 自动识别 + `0%` 同名误报的跨文件调用检查
-- 进仓库自动扫描整棵目录树子项目（`package.json`、`tsconfig.json`、`Cargo.toml`、`pyproject.toml`、`go.mod`、`pom.xml`、`build.gradle`、`*.csproj`、`CMakeLists.txt`）。
-- 静态内置 **10 大主流语言** Tree-sitter 语法树（`TS`、`TSX`、`JS`、`Vue/Svelte/Astro <script>` 精确还原原文件行号、`Python`、`Rust`、`Go`、`Java`、`C`、`C++`、`C#`），并自动识别 **30+ 种扩展语言**。
-- **0% 同名函数误报**：只有当下游文件通过明确的 `import` / `use` / `#include`（支持 `tsconfig` `@/*` 路径别名与 Python 相对导入）指向被改文件时，才会报参数签名断裂；两个毫不相干的文件都有 `validate()` 绝不误报。
+### 1. 外部改动归因 + 改前“拒绝一次”防覆盖
+- 在每个 worktree 独立的 `<git-dir>/muninn/writes.json` 账本中记录每次 AI 写入，并用纯 Rust 写入 Git loose blob 快照（hook 热路径不拉起 `git` 子进程）。
+- AI 改文件前，用 6 步 AST 归因算法区分真实外部改动与无害漂移（格式化、仅重排 import、CRLF 规范化、Git 切分支/pull），只对真实外部改动触发拦截。
+- 发现未合并的外部改动时，**改前拒绝一次**并给出精确行号与内容锚点，促使 agent 重新读取文件并保留你的手写改动（Antigravity `agy -p` 已完成真机端到端验证；Claude Code 与 Codex 的真实模型拒绝一次验证计划在 v4.0 发版前补齐）。
 
-### 2. 影子 Git 无损撤回与重做（`cm undo` / `cm redo`）
-- 基于独立影子索引（`.git/cm/temp.index`）与 `refs/cm/checkpoints/<seq>` 做工作区快照，不复制目录、**不污染 `git log`**。
-- 执行 `cm undo` 前会自动把当前未提交改动压入 `redo` 栈；随时跑 `cm redo` 即可 **100% 字节级（含 LF/CRLF 换行符）无损找回**。
-- **Windows 11 实测耗时（`cm` v3.1.1 release，含进程启动）**：50 文件仓库下，`PreToolUse` 自动快照中位数 **261 ms**（252–283 ms）、`PostToolUse` 检查中位数 **149 ms**（138–163 ms）、`cm undo` 中位数 **340 ms**（318–456 ms）、`cm redo` 中位数 **197 ms**（178–208 ms）；500 文件仓库下，`PreToolUse` 自动快照中位数 **487 ms**，`cm undo` 中位数 **633 ms**。由于目前每次 AI 写入前的自动快照仍调用 Git 对整棵工作区建影子索引，Windows 下约在百毫秒级（计划在 v4 阶段 2 改为纯 Rust 单文件 blob 账本以大幅提速）。
+### 2. 新会话黑匣子（`<=600` 字符）与失败命令记账
+- 新会话首次事件（`SessionStart` / `UserPromptSubmit` / `PreInvocation`）按优先级注入精简黑匣子：分支置顶便签（`cm pin`）→ 外部改动 hunk → 未恢复的失败命令 → 最近未提交的 AI 改动；干净分支输出 `{}`（零额外噪音）。
+- 仅在提供确定退出码的 harness 上采集命令失败（脱敏密钥、重复撞墙提醒），命令跑通或相关文件改动后自动清除。
 
-### 3. 明文双层 TOML 规则 + 候选确认制
-- 个人规则放 `~/.cm/rules.toml`（逛第三方开源仓库零痕迹），团队规则放 `.cm/rules.toml`，直接用 `$VAR` / `$$$` 代码模板编写；AST 自动屏蔽代码注释，**注释里提到违禁词 0 误报**。
-- 你连续 2 次亲手把 AI 写的代码改成同一种写法，只会先进入 `~/.cm/candidates.toml` 待确认池，必须显式执行 `cm rules approve <id>` 才会生效。
+### 3. 多语言导入绑定调用检查 + 明文双层 TOML 规则
+- 静态内置 **7 种 Tree-sitter 语法树**：`TypeScript`、`TSX`、`JavaScript`、`Vue/Svelte/Astro（<script> 精确还原原文件行号）`、`Python`、`Go`、`Rust`。
+- 其余扩展语言（含 `C`、`C++`、`Java`、`C#`、`Kotlin`、`Swift`、`Ruby`、`PHP`、`Zig` 等）继续支持仓库自动识别与 `.cm/rules.toml` 规则，并通过本地插件目录 `~/.cm/grammars`（`cm lang add <name>`）扩展。
+- 基于 `postcard` + `crc32fast` 维护增量反向导入索引（`<git-dir>/muninn/index.bin`），取消 800 文件扫描上限，只有存在真实解析导入绑定的调用方才会触发签名断裂告警。
+- 支持个人规则（`~/.cm/rules.toml`）与项目规则（`.cm/rules.toml`），使用 `$VAR` / `$$$` 代码模板并由 AST 自动屏蔽注释。
 
-```toml
-# .cm/rules.toml — 看得懂的明文模板，自动忽略注释
-[[rules]]
-id = "no-raw-sql-format"
-languages = ["python"]
-pattern = "cursor.execute(f$$$)"
-message = "请使用参数化 SQL 查询，禁止直接用 f-string 拼接 SQL。"
-```
+### 4. Orca 只读面板与同仓兄弟 worktree 并行提醒
+- `cm status --json [--path <worktree>]` 输出当前 worktree 的真实状态（Schema 见 [`docs/STATUS_SCHEMA.md`](./docs/STATUS_SCHEMA.md)），供只读版 [`adapters/orca-plugin`](./adapters/orca-plugin) 侧边栏展示。
+- 多 worktree 并行开发时，`PreToolUse` 直接在 Rust 内读取兄弟 worktree 的 `<common-git-dir>/worktrees/*/muninn/writes.json`（不调用 `git`），若目标文件在另一 worktree 中存在 24 小时内未提交的 AI 写入，则附带一行合并冲突提醒（只提醒、不拒绝）。
+- `cm undo` / `cm redo` 支持基于单文件 blob 账本与影子 Git 快照的无损撤回与重做，不污染 `git log`。
 
-### 4. 零依赖开发服秒退止损 + 原生 Chrome/Edge CDP 双视口验收（`cm server` / `cm ui`）
-- `cm server` 自动复用已运行的本地开发服，遇到 `404`/`500` 在 **`<1 s`** 内快速止损（告别 60–90 s 盲等），退出时连根清理子进程树。
-- `cm ui /pricing --after` 用纯 Rust 直连本机现成 Chrome / Edge 的原生 CDP WebSocket（`0` Python、`0` Playwright），一次拍齐手机（`390×844`）+ 桌面（`1440×900`）截图、检查横向溢出与控制台报错，并生成 `<512 KB` HTML 对比页。
+---
+
+## Windows 11 实测指标
+
+以下均为 Windows 11 x86_64 stripped release 二进制（`target\release\cm.exe`）含进程启动的真实墙钟测量值：
+
+| 指标 | 实测结果 | 测试条件 |
+|---|---|---|
+| 发布二进制体积（stripped） | **`8.52 MiB`**（`8,932,352` 字节；`.text` 段 `3.2 MiB`） | 阶段 5.1 删减后（删减前基线为 `22.42 MiB` / `23,508,480` 字节） |
+| `PreToolUse` / `PostToolUse`（仅改函数体） | **`17–25 ms`** / **`21–40 ms`** | 5,000 文件仓库 |
+| `PostToolUse`（修改导出签名，全量反向导入检查） | **p50 `74.4 ms`**、**p95 `85.1 ms`**、max `98.9 ms` | 20,000 文件仓库、5,000 个调用方全部计入（`postcard` 增量索引） |
 
 ---
 
 ## 三条绝不越界的规矩
 
-- **绝不拦截或触碰你的 `git push`、`ssh` 与任何远端部署命令**：推代码、发版本完全由你做主，`cm` 绝不拦路。
-- **`cm init` 无参数时 100% 只读（`0` 文件修改）**：所有钩子或编辑器配置写入都必须显式传参（如 `--claude`、`--zed-lsp`），写入前自动生成 `.cm.bak` 备份；随时运行 `cm uninstall` 一键还原。
-- **运行期 100% 离线、0 常驻后台进程**：`cm hook` 按需同步跑完即退，`cm lsp` 随编辑器关闭立即退出。
+- **绝不拦截或触碰 `git push`、`ssh`、`gh`、`wrangler` 与任何远端部署命令**：推代码和发布完全由你控制。
+- **`cm init` 无参数时 100% 只读（`0` 文件修改）**：所有 hook 配置写入必须显式传参（`--claude`、`--codex`、`--antigravity`、`--project-rules`），检测到已安装自动跳过，首次修改前自动备份 `.cm.bak`；`cm uninstall` 一键还原且绝不触碰 `orca-status` 等第三方分组。
+- **运行期 100% 离线、0 常驻后台进程**：`cm hook` 按需同步执行、跑完即退。
 
 ---
 
-## 全 AI 开发环境通用接入
+## 支持的环境
 
-不绑定任何单一客户端，按你当前的开发环境按需接入：
-
-| 开发环境（ADE） | 接入方式 | 一行命令 / 配置位置 |
+| 环境 | 接入方式 | 安装 / 卸载命令 |
 |---|---|---|
-| **Cursor / Windsurf / VS Code** | `cm lsp` 标准 STDIO Language Server | 45 行透明扩展 [`adapters/vscode-cm-lsp`](./adapters/vscode-cm-lsp) + `cm init --vscode-lsp` |
-| **Zed** | `cm lsp` 原生 STDIO LSP | `cm init --zed-lsp` |
-| **Neovim (`0.10+`)** | `cm lsp`（8 行 `vim.lsp.start`） | 见 [`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md) |
-| **Claude Code** | 同步编辑钩子 | `cm init --claude`（卸载：`cm uninstall --claude`） |
-| **OpenAI Codex** | 同步编辑钩子 | `cm init --codex`（卸载：`cm uninstall --codex`） |
-| **Google Antigravity** | 同步编辑钩子 | `cm init --antigravity`（卸载：`cm uninstall --antigravity`） |
-| **Aider / OpenCode / 纯终端** | 命令行 + Git 时间轴 + 跨工具交接便签 | `cm brief`、`cm check --fast`、`cm undo` / `cm redo`、`cm handoff` |
+| **Claude Code** | 同步 Hooks（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`Stop`） | `cm init --claude`（卸载：`cm uninstall --claude`） |
+| **OpenAI Codex** | 同步 Hooks（`SessionStart`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`Stop`） | `cm init --codex`（卸载：`cm uninstall --codex`） |
+| **Google Antigravity（AGY CLI）** | 命名顶层分组 `"muninn"`（与 `orca-status` 无冲突共存） | `cm init --antigravity`（卸载：`cm uninstall --antigravity`） |
+| **Orca** | 只读侧边栏面板（`cm status --json`）+ 兄弟 worktree 并行提醒 | [`adapters/orca-plugin`](./adapters/orca-plugin) |
 
-完整复制即用配置与一键卸载步骤见：**[`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md)**。
+配置样例与共存细节见：**[`docs/ADE_SETUP.md`](./docs/ADE_SETUP.md)** 与 **[`docs/HOOK_FACTS.md`](./docs/HOOK_FACTS.md)**。
 
 ---
 
-## 10 秒快速上手
+## 快速上手
 
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
@@ -103,22 +95,22 @@ cd huginn-muninn
 # 1. 编译纯 Rust 单文件可执行程序（macOS / Linux / Windows，无需 Python 或 Node）
 cargo build --release
 
-# 2. 将 target/release/cm（Windows 下为 target\release\cm.exe）放入 PATH
-#    例如 /Users/you/.local/bin/ 或 C:\Users\you\.local\bin\，然后体检：
+# 2. 将 target/release/cm（Windows 下为 target\release\cm.exe）放入 PATH，然后体检：
 cm doctor
 
-# 3. 在任意仓库只读预览自动识别到的子项目与本机编辑器（0 文件修改！）
+# 3. 在任意仓库只读预览子项目与检测到的 agent 环境（0 文件修改）
 cm init
 ```
 
-日常高频终端流水线：
+日常高频命令：
 
 ```bash
-cm brief                     # 秒看子项目分区、导出函数、真实导入调用方与交接便签
-cm check --fast              # 跑 TOML 规则 + 0% 误报跨文件调用签名检查
-cm undo                      # 影子 Git 撤回（自动把未提交改动压入 redo 栈）
-cm redo                      # 100% 字节级无损找回手写进度
-cm ui /pricing --after       # 原生 Chrome/Edge CDP 拍手机+桌面双视口并生成对比页
+cm brief                     # 查看子项目分区、导出函数、真实导入调用方与分支置顶便签
+cm status                    # 查看当前 worktree 真实状态（外部改动、未恢复失败、拒绝记录、兄弟 worktree）
+cm check --fast              # 运行 TOML 规则 + 导入绑定跨文件调用签名检查
+cm pin "先完成 webhook 重试逻辑再动计费模块"  # 置顶 <=120 字分支便签到新会话黑匣子顶部
+cm undo                      # 撤回 AI 改动（自动把当前未提交改动压入 redo 栈）
+cm redo                      # 字节级无损找回撤回前的改动
 ```
 
 ---
@@ -127,39 +119,27 @@ cm ui /pricing --after       # 原生 Chrome/Edge CDP 拍手机+桌面双视口�
 
 | 命令 | 用途 |
 |---|---|
-| `cm init` | **只读扫描**：预览 Monorepo 子项目、语言分布与可用 ADE 接入项（`0` 文件改动） |
-| `cm init [--claude\|--codex\|--antigravity\|--zed-lsp\|--vscode-lsp\|--git-hook\|--project-rules]` | 按需显式开启指定接入项（原配置自动留 `.cm.bak` 备份） |
-| `cm uninstall [--all\|--claude\|...]` | 一键还原 `.cm.bak` 备份并彻底移除钩子 |
-| `cm lsp` | 启动随编辑器关闭即退的标准 STDIO Language Server |
-| `cm brief [路径...]` | 秒看 Monorepo 子包、导出函数、**真实导入绑定**的下游调用方与分支交接便签 |
-| `cm check [文件...] [--fast]` | 跑双层 TOML 规则 + 0% 误报跨文件调用检查 + 受影响子项目检查 |
-| `cm undo [步数\|cp-id]` / `cm redo` | 影子 Git 撤回与未提交改动字节级无损恢复（不污染 `git log`） |
+| `cm init` | **只读扫描**：预览 Monorepo 子项目、语言分布与检测到的 harness（`0` 文件改动） |
+| `cm init [--claude\|--codex\|--antigravity\|--project-rules]` | 按需显式开启指定接入项（已安装自动跳过，首次写入留 `.cm.bak` 备份） |
+| `cm uninstall [--all\|--claude\|--codex\|--antigravity]` | 还原 `.cm.bak` 备份并干净移除 `cm` hook 条目 |
+| `cm doctor` | 检查本地 Git、全局配置目录与生效规则数 |
+| `cm brief [路径...]` | 查看 Monorepo 子包、导出函数、导入绑定调用方与当前置顶便签 |
+| `cm status [--json] [--path <worktree>]` | 只读查询当前 worktree 状态（黑匣子预览、外部改动、失败命令、拒绝记录、兄弟 worktree） |
+| `cm check [文件...] [--fast]` | 运行双层 TOML 规则 + 导入绑定跨文件调用检查 + 受影响子项目检查 |
+| `cm undo [步数\|cp-id]` / `cm redo` | 基于单文件 blob 账本 / 影子 Git 快照撤回与无损恢复（不污染 `git log`） |
 | `cm checkpoint [label]` / `cm timeline` | 手动打影子快照并查看撤回/重做时间轴 |
-| `cm sandbox <start\|list\|diff\|apply\|abort>` | 秒开共享 `node_modules` / `.venv` / `target` 的独立隔离试验区 |
-| `cm server [/route] [--seo] [--ui]` | 复用或拉起本地开发服（`404`/`500` `<1 s` 快速止损并清理子进程树） |
-| `cm ui <url_or_route> [--before\|--after]` | 直连本机 Chrome/Edge 原生 CDP 拍手机（`390×844`）+ 桌面（`1440×900`）双视口 `<512 KB` 对比页 |
-| `cm http <url...> [--seo]` | 快速探测 HTTP 状态码、重定向链与 SEO 元信息 |
-| `cm ship [-m "提交说明"] [--dry-run] [--fast]` | 跑完验收、保存 `.cm/reports/*.json` 并创建本地 commit（绝不代跑 `git push`） |
-| `cm handoff ["便签"\|--show\|--clear]` | 在 `.git/cm/handoff.md` 留 `<20` 行跨工具交接便签（不进 Git，切分支自动失效） |
-| `cm rules <list\|candidates\|approve\|dismiss\|stats>` | 管理 `~/.cm/rules.toml` 与 `.cm/rules.toml`，审阅并显式批准候选规则 |
-| `cm lang <list\|detected>` / `cm notes <list\|find\|add>` | 查看支持/检测到的语言与轻量项目决策笔记 |
-| `cm audit-privacy [--staged]` | 扫描仓库是否误带个人本机路径、机器名或真实 API 密钥 |
+| `cm pin ["<一句话>"\|--show\|--clear]` | 在 `<git-dir>/muninn/pin.json` 置顶一条 `<=120` 字符的分支便签（黑匣子最高优先级） |
+| `cm rules <list\|stats>` | 查看 `~/.cm/rules.toml` 与 `.cm/rules.toml` 中生效的规则 |
+| `cm lang <list\|detected\|add <name>>` | 查看 7 种内置 AST 语言、仓库检测到的扩展语言，或准备 `~/.cm/grammars` 插件目录 |
 
 ---
 
 ## 纯 Rust 架构与延伸文档
 
-全仓 7 个 Crate 均开启 `#![forbid(unsafe_code)]`：
+全仓 6 个 Crate 均开启 `#![forbid(unsafe_code)]`：
+- `cm-protocol` · `muninn-recorder` · `cm-polyglot` · `cm-rules` · `cm-timeline` · `cm-cli`
 
-- `cm-protocol` — 公共协议类型、跨 ADE Hook 报文与跨平台规范化路径
-- `cm-polyglot` — Monorepo 自动识别、10 大内置 Tree-sitter 语法树、30+ 扩展语言与导入绑定调用图
-- `cm-rules` — 双层 TOML 规则（`~/.cm/rules.toml` + `.cm/rules.toml`）、AST 注释屏蔽与候选池 `~/.cm/candidates.toml`
-- `cm-timeline` — 独立影子索引撤回/重做时间轴与 `cm sandbox` 隔离试验区
-- `cm-lsp` — 随编辑器生灭的标准 STDIO Language Server
-- `cm-web` — 本地开发服秒退管理与原生 Chrome/Edge CDP 双视口对比引擎
-- `cm-cli` — 单文件 CLI 入口、跨工具交接便签与纯 Rust `cm audit-privacy`
-
-延伸阅读：**[架构设计（ARCHITECTURE.md）](./ARCHITECTURE.md)** · **[各编辑器接入指南（docs/ADE_SETUP.md）](./docs/ADE_SETUP.md)** · **[安全模型（SECURITY.md）](./SECURITY.md)** · **[贡献指南（CONTRIBUTING.md）](./CONTRIBUTING.md)**
+延伸阅读：**[架构设计（ARCHITECTURE.md）](./ARCHITECTURE.md)** · **[接入指南（docs/ADE_SETUP.md）](./docs/ADE_SETUP.md)** · **[Hook 协议事实核查（docs/HOOK_FACTS.md）](./docs/HOOK_FACTS.md)** · **[Status JSON Schema（docs/STATUS_SCHEMA.md）](./docs/STATUS_SCHEMA.md)** · **[安全模型（SECURITY.md）](./SECURITY.md)** · **[贡献指南（CONTRIBUTING.md）](./CONTRIBUTING.md)**
 
 ---
 

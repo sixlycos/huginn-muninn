@@ -31,12 +31,12 @@ use crate::status::{build_worktree_status, format_worktree_status_human};
 
 fn print_help() {
     println!(
-        "cm v{} — Universal polyglot code checks, instant undo, LSP diagnostics & zero-dependency dev tools
+        "cm v{} — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot caller checks & undo/redo
 
 USAGE:
   cm <command> [options]
 
-SETUP & UNIVERSAL EDITOR INTEGRATION:
+SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   cm init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
   cm init [--claude|--codex|--antigravity|--project-rules]
   cm uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
@@ -46,14 +46,14 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm brief [paths...]          Polyglot sub-project map, exports, proven callers & pinned note
   cm status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
   cm check [files...] [--fast] Run rule checks, caller checks & sub-project checks
-  cm undo [steps|cp-id]        Revert working tree via shadow Git index (auto-saves live edits onto redo stack)
+  cm undo [steps|cp-id]        Revert working tree / per-file blob ledger (auto-saves live edits onto redo stack)
   cm redo                      Restore working tree state saved before `cm undo`
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
 
 RULES, LANGUAGES & BRANCH PIN:
   cm rules <list|stats>
-  cm lang <list|detected>
+  cm lang <list|detected|add <name>>
   cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox",
         env!("CARGO_PKG_VERSION")
     );
