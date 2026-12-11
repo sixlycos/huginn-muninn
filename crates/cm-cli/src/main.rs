@@ -748,11 +748,6 @@ fn run() -> Result<i32> {
             Ok(if git_ok { 0 } else { 1 })
         }
 
-        "daemon" => {
-            println!("cm v3.1 runs 100% daemonless (zero background resident processes; `cm lsp` exits with your editor).");
-            Ok(0)
-        }
-
         other => {
             eprintln!("Unknown command `{other}`. Run `cm --help` for usage.");
             Ok(1)
