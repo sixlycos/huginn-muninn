@@ -3,7 +3,6 @@
 mod handoff;
 mod hook;
 mod init;
-mod privacy;
 mod status;
 
 use std::env;
@@ -28,7 +27,6 @@ use serde_json::json;
 use crate::handoff::{clear_pin_note, current_git_branch, read_active_pin_note, write_pin_note};
 use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
-use crate::privacy::run_privacy_audit;
 use crate::status::{build_worktree_status, format_worktree_status_human};
 
 fn print_help() {
@@ -40,7 +38,7 @@ USAGE:
 
 SETUP & UNIVERSAL EDITOR INTEGRATION:
   cm init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
-  cm init [--claude|--codex|--antigravity|--git-hook|--project-rules]
+  cm init [--claude|--codex|--antigravity|--project-rules]
   cm uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
   cm doctor                    Verify local Git, rules, and environment health
 
@@ -56,8 +54,7 @@ DAILY DEVELOPMENT & INSTANT UNDO:
 RULES, LANGUAGES & BRANCH PIN:
   cm rules <list|stats>
   cm lang <list|detected>
-  cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox
-  cm audit-privacy [--staged]  Scan repo for personal paths, hostnames & live secrets",
+  cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -256,7 +253,6 @@ fn run() -> Result<i32> {
                 claude: rest.iter().any(|a| a == "--claude"),
                 codex: rest.iter().any(|a| a == "--codex"),
                 antigravity: rest.iter().any(|a| a == "--antigravity"),
-                git_hook: rest.iter().any(|a| a == "--git-hook"),
                 project_rules: rest.iter().any(|a| a == "--project-rules"),
             };
             let msg = run_init(&ws_root, &user_home, &opts)?;
@@ -708,30 +704,6 @@ fn run() -> Result<i32> {
                 }
             }
             Ok(0)
-        }
-
-        "audit-privacy" => {
-            let staged = rest.iter().any(|a| a == "--staged");
-            let as_json = rest.iter().any(|a| a == "--json");
-            let rep = run_privacy_audit(&ws_root, staged)?;
-            if as_json {
-                println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else if rep.ok {
-                println!(
-                    "cm audit-privacy: CLEAN ({} file(s) scanned, 0 personal paths or secrets)",
-                    rep.scanned_files
-                );
-            } else {
-                eprintln!(
-                    "cm audit-privacy: FAILED — {} leak(s) detected across {} scanned file(s):",
-                    rep.findings.len(),
-                    rep.scanned_files
-                );
-                for f in &rep.findings {
-                    eprintln!("  • {}:{} [{}] {}", f.file, f.line, f.rule, f.snippet);
-                }
-            }
-            Ok(if rep.ok { 0 } else { 1 })
         }
 
         "status" => {

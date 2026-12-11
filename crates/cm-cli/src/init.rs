@@ -13,13 +13,12 @@ pub struct InitOptions {
     pub claude: bool,
     pub codex: bool,
     pub antigravity: bool,
-    pub git_hook: bool,
     pub project_rules: bool,
 }
 
 impl InitOptions {
     pub fn is_read_only_preview(&self) -> bool {
-        !(self.claude || self.codex || self.antigravity || self.git_hook || self.project_rules)
+        !(self.claude || self.codex || self.antigravity || self.project_rules)
     }
 }
 
@@ -132,7 +131,6 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
             "  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo"
                 .to_string(),
         );
-        out.push("  cm init --git-hook        Install local `.git/hooks/pre-commit` privacy/secret check".to_string());
         out.push("  cm init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
         out.push("  cm init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
         out.push("  cm init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
@@ -170,26 +168,6 @@ disabled_rules = []
 "#;
             fs::write(&rules_path, starter)?;
             out.push(format!("  • Created {}", rules_path.display()));
-        }
-    }
-
-    if opts.git_hook {
-        let git_hooks_dir = cwd.join(".git").join("hooks");
-        if git_hooks_dir.is_dir() {
-            let pre_commit = git_hooks_dir.join("pre-commit");
-            let _ = backup_file_once(&pre_commit)?;
-            let script = "#!/bin/sh\n# Installed by `cm init --git-hook` (remove with `cm uninstall --git-hook`)\ncm audit-privacy --staged\n";
-            fs::write(&pre_commit, script)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut perms = fs::metadata(&pre_commit)?.permissions();
-                perms.set_mode(0o755);
-                fs::set_permissions(&pre_commit, perms)?;
-            }
-            out.push(format!("  • Installed {}", pre_commit.display()));
-        } else {
-            out.push("  • Skipped --git-hook (current directory has no `.git/hooks`)".to_string());
         }
     }
 
@@ -494,7 +472,7 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
     Ok(InstallOutcome::Installed(cfg_path))
 }
 
-pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
+pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
     let home = user_home
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_user_home);
@@ -507,10 +485,6 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
         (
             "--antigravity",
             home.join(".gemini").join("config").join("hooks.json"),
-        ),
-        (
-            "--git-hook",
-            cwd.join(".git").join("hooks").join("pre-commit"),
         ),
     ] {
         if !all && !args.iter().any(|a| a == flag) {
@@ -580,13 +554,6 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
                     }
                 }
             }
-        } else if flag == "--git-hook" && file.is_file() {
-            if let Ok(txt) = fs::read_to_string(&file) {
-                if txt.contains("cm audit-privacy") {
-                    let _ = fs::remove_file(&file);
-                    actions.push(format!("Removed {}", file.display()));
-                }
-            }
         }
     }
 
@@ -602,7 +569,7 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
     }
 
     if actions.is_empty() {
-        Ok("Nothing to uninstall (no `.cm.bak` backups or `cm` git-hooks found).".to_string())
+        Ok("Nothing to uninstall (no `.cm.bak` backups or managed hook groups found).".to_string())
     } else {
         Ok(actions.join("\n"))
     }

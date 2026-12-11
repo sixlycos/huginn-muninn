@@ -142,7 +142,6 @@ dependencies = [
  "cm-rules",
  "cm-timeline",
  "muninn-recorder",
- "regex",
  "serde",
  "serde_json",
  "tempfile",

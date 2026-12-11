@@ -44,7 +44,7 @@ jobs:
       - name: Build single-binary `cm` release executable
         run: cargo build --release
 
-      - name: Verify `cm init` read-only default & `cm audit-privacy` gate
+      - name: Verify `cm init` read-only default & CLI smoke checks
         shell: bash
         run: |
           BIN="./target/release/cm"
@@ -55,5 +55,5 @@ jobs:
           "$BIN" doctor
           "$BIN" init
           "$BIN" lang list
-          "$BIN" audit-privacy
+          "$BIN" status --json
           git diff --exit-code
