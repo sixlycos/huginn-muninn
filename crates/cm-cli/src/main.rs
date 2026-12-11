@@ -15,6 +15,7 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use cm_polyglot::autosense::scan_workspace_topology;
 use cm_polyglot::graph::PolyglotGraph;
+use cm_polyglot::index_cache::build_or_refresh_full_index;
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
     resolve_cm_home, resolve_user_home, CallerBreak, DeliveryReport, DiagSeverity, DiagnosticItem,
@@ -130,6 +131,7 @@ struct CheckExecutionResult {
 
 fn execute_checks(
     ws_root: &Path,
+    git_dir: Option<&Path>,
     cm_home: &Path,
     explicit_files: &[String],
     fast_only: bool,
@@ -154,8 +156,14 @@ fn execute_checks(
     };
 
     let rules = load_effective_rules(cm_home, Some(ws_root));
-    let mut graph = PolyglotGraph::new(ws_root);
-    graph.ensure_indexed(ws_root);
+    let mut graph = match git_dir.and_then(|gd| build_or_refresh_full_index(ws_root, gd).ok()) {
+        Some(persisted) => persisted.into_graph(),
+        None => {
+            let mut g = PolyglotGraph::new(ws_root);
+            g.ensure_indexed(ws_root);
+            g
+        }
+    };
 
     let mut diagnostics = Vec::new();
     let mut caller_breaks = Vec::new();
@@ -533,8 +541,17 @@ fn run() -> Result<i32> {
                 })
                 .collect();
 
-            let mut graph = PolyglotGraph::new(&ws_root);
-            graph.ensure_indexed(&ws_root);
+            let graph = match git_repo
+                .as_ref()
+                .and_then(|repo| build_or_refresh_full_index(&ws_root, &repo.git_dir).ok())
+            {
+                Some(persisted) => persisted.into_graph(),
+                None => {
+                    let mut g = PolyglotGraph::new(&ws_root);
+                    g.ensure_indexed(&ws_root);
+                    g
+                }
+            };
 
             let branch = current_git_branch(&ws_root).unwrap_or_else(|| "none".to_string());
             let dirty = collect_git_dirty_files(&ws_root);
@@ -645,7 +662,13 @@ fn run() -> Result<i32> {
                 .cloned()
                 .collect();
 
-            let res = execute_checks(&ws_root, &cm_home, &files, fast);
+            let res = execute_checks(
+                &ws_root,
+                git_repo.as_ref().map(|r| r.git_dir.as_path()),
+                &cm_home,
+                &files,
+                fast,
+            );
             if as_json {
                 println!(
                     "{}",
@@ -1034,7 +1057,13 @@ fn run() -> Result<i32> {
                 }
             }
 
-            let chk = execute_checks(&ws_root, &cm_home, &[], fast);
+            let chk = execute_checks(
+                &ws_root,
+                git_repo.as_ref().map(|r| r.git_dir.as_path()),
+                &cm_home,
+                &[],
+                fast,
+            );
             let head_before = Command::new("git")
                 .args([
                     "-C",

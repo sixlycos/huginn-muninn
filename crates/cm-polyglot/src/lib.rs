@@ -2,6 +2,7 @@
 
 pub mod autosense;
 pub mod graph;
+pub mod index_cache;
 pub mod languages;
 pub mod resolver;
 

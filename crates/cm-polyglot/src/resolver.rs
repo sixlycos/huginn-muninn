@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::autosense::find_zone_for_rel_path;
 use crate::languages::BuiltinLang;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TsPathAliases {
     pub zone_dir: PathBuf,
     pub base_url: PathBuf,

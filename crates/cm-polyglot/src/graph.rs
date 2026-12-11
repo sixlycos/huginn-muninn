@@ -12,7 +12,7 @@ use crate::autosense::scan_workspace_topology;
 use crate::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
 use crate::resolver::{load_tsconfig_aliases, resolve_import_target, TsPathAliases};
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExportSig {
     pub name: String,
     pub min_arity: usize,
@@ -20,13 +20,13 @@ pub struct ExportSig {
     pub line: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ImportBinding {
     pub target_path: String, // exact ws-relative file path (or `dir:<rel>` for Go package)
     pub exported_name: String, // `*` for namespace import (`import * as ns` / Go pkg)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CallSite {
     pub qualifier: Option<String>,
     pub callee: String,
@@ -36,7 +36,7 @@ pub struct CallSite {
     pub col: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct FileIndex {
     pub exports: HashMap<String, ExportSig>,
     pub imports: HashMap<String, ImportBinding>, // key = local identifier in caller file
@@ -221,6 +221,135 @@ impl PolyglotGraph {
         }
     }
 
+    pub fn check_single_caller(
+        norm_rel: &str,
+        pkg_dir_tag: &str,
+        old_exports: &HashMap<String, ExportSig>,
+        new_exports: &HashMap<String, ExportSig>,
+        caller_file: &str,
+        caller_idx: &FileIndex,
+        breaks: &mut Vec<CallerBreak>,
+    ) {
+        if caller_file == norm_rel {
+            return;
+        }
+        let relevant_bindings: Vec<(&String, &ImportBinding)> = caller_idx
+            .imports
+            .iter()
+            .filter(|(_, b)| b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+            .collect();
+        if relevant_bindings.is_empty() {
+            return;
+        }
+
+        // 1a. Check explicitly named imported symbols that were deleted/renamed in `norm_rel`
+        let mut reported_removed: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for (local_ident, binding) in &relevant_bindings {
+            if binding.exported_name != "*"
+                && old_exports.contains_key(&binding.exported_name)
+                && !new_exports.contains_key(&binding.exported_name)
+                && reported_removed.insert(binding.exported_name.clone())
+            {
+                let line = caller_idx
+                    .calls
+                    .iter()
+                    .find(|c| c.qualifier.is_none() && &c.callee == *local_ident)
+                    .map(|c| c.line)
+                    .unwrap_or(1);
+                breaks.push(CallerBreak {
+                    exported_symbol: binding.exported_name.clone(),
+                    target_file: norm_rel.to_string(),
+                    caller_file: caller_file.to_string(),
+                    caller_line: line,
+                    caller_col: 1,
+                    reason: format!(
+                        "imported export `{}` was removed/renamed in `{}`",
+                        binding.exported_name, norm_rel
+                    ),
+                });
+            }
+        }
+
+        // 1b. Check namespace-qualified calls (Go `pkg.Foo()` / TS `import * as ns; ns.foo()`)
+        for call in &caller_idx.calls {
+            let Some(qual) = &call.qualifier else {
+                continue;
+            };
+            let is_ns_binding = caller_idx.imports.get(qual).is_some_and(|b| {
+                (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+                    && b.exported_name == "*"
+            });
+            if is_ns_binding
+                && old_exports.contains_key(&call.callee)
+                && !new_exports.contains_key(&call.callee)
+                && reported_removed.insert(call.callee.clone())
+            {
+                breaks.push(CallerBreak {
+                    exported_symbol: call.callee.clone(),
+                    target_file: norm_rel.to_string(),
+                    caller_file: caller_file.to_string(),
+                    caller_line: call.line,
+                    caller_col: call.col,
+                    reason: format!(
+                        "imported export `{}` was removed/renamed in `{}`",
+                        call.callee, norm_rel
+                    ),
+                });
+            }
+        }
+
+        // 2. Check call-site argument count against new `(min_arity..=max_arity)` bounds!
+        for call in &caller_idx.calls {
+            if call.has_spread {
+                continue;
+            }
+            let resolved_export_name = match &call.qualifier {
+                None => caller_idx
+                    .imports
+                    .get(&call.callee)
+                    .filter(|b| b.target_path == norm_rel && b.exported_name != "*")
+                    .map(|b| b.exported_name.as_str()),
+                Some(qual) => caller_idx
+                    .imports
+                    .get(qual)
+                    .filter(|b| {
+                        (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
+                            && b.exported_name == "*"
+                    })
+                    .map(|_| call.callee.as_str()),
+            };
+
+            let Some(exp_name) = resolved_export_name else {
+                continue;
+            };
+            let Some(sig) = new_exports.get(exp_name) else {
+                continue;
+            };
+
+            let too_few = call.arg_count < sig.min_arity;
+            let too_many = sig.max_arity.is_some_and(|max| call.arg_count > max);
+            if too_few || too_many {
+                let expected = match sig.max_arity {
+                    Some(max) if max == sig.min_arity => format!("{}", sig.min_arity),
+                    Some(max) => format!("{}..={max}", sig.min_arity),
+                    None => format!("{}+", sig.min_arity),
+                };
+                breaks.push(CallerBreak {
+                    exported_symbol: exp_name.to_string(),
+                    target_file: norm_rel.to_string(),
+                    caller_file: caller_file.to_string(),
+                    caller_line: call.line,
+                    caller_col: call.col,
+                    reason: format!(
+                        "`{exp_name}` expects {expected} args, but caller passes {}",
+                        call.arg_count
+                    ),
+                });
+            }
+        }
+    }
+
     /// Update one edited file and return **strictly import-proven** downstream caller signature breaks (0% false positives!).
     /// Pass `old_source` when the file on disk has already been overwritten (e.g., PostToolUse hook)
     /// so deleted/renamed exports can be compared against the pre-edit source.
@@ -256,128 +385,16 @@ impl PolyglotGraph {
             .unwrap_or_else(|| "dir:".to_string());
 
         let mut breaks = Vec::new();
-
         for (caller_file, caller_idx) in &self.files {
-            if caller_file == &norm_rel {
-                continue;
-            }
-            // Fast skip: does this file actually import anything from `norm_rel` (or its Go package dir)?
-            let relevant_bindings: Vec<(&String, &ImportBinding)> = caller_idx
-                .imports
-                .iter()
-                .filter(|(_, b)| b.target_path == norm_rel || b.target_path == pkg_dir_tag)
-                .collect();
-            if relevant_bindings.is_empty() {
-                continue;
-            }
-
-            // 1a. Check explicitly named imported symbols that were deleted/renamed in `norm_rel`
-            let mut reported_removed: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            for (local_ident, binding) in &relevant_bindings {
-                if binding.exported_name != "*"
-                    && old_exports.contains_key(&binding.exported_name)
-                    && !new_exports.contains_key(&binding.exported_name)
-                    && reported_removed.insert(binding.exported_name.clone())
-                {
-                    let line = caller_idx
-                        .calls
-                        .iter()
-                        .find(|c| c.qualifier.is_none() && &c.callee == *local_ident)
-                        .map(|c| c.line)
-                        .unwrap_or(1);
-                    breaks.push(CallerBreak {
-                        exported_symbol: binding.exported_name.clone(),
-                        target_file: norm_rel.clone(),
-                        caller_file: caller_file.clone(),
-                        caller_line: line,
-                        caller_col: 1,
-                        reason: format!(
-                            "imported export `{}` was removed/renamed in `{}`",
-                            binding.exported_name, norm_rel
-                        ),
-                    });
-                }
-            }
-
-            // 1b. Check namespace-qualified calls (Go `pkg.Foo()` / TS `import * as ns; ns.foo()`)
-            // whose target symbol existed in `old_exports` and disappeared from `new_exports`.
-            for call in &caller_idx.calls {
-                let Some(qual) = &call.qualifier else {
-                    continue;
-                };
-                let is_ns_binding = caller_idx.imports.get(qual).is_some_and(|b| {
-                    (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
-                        && b.exported_name == "*"
-                });
-                if is_ns_binding
-                    && old_exports.contains_key(&call.callee)
-                    && !new_exports.contains_key(&call.callee)
-                    && reported_removed.insert(call.callee.clone())
-                {
-                    breaks.push(CallerBreak {
-                        exported_symbol: call.callee.clone(),
-                        target_file: norm_rel.clone(),
-                        caller_file: caller_file.clone(),
-                        caller_line: call.line,
-                        caller_col: call.col,
-                        reason: format!(
-                            "imported export `{}` was removed/renamed in `{}`",
-                            call.callee, norm_rel
-                        ),
-                    });
-                }
-            }
-
-            // 2. Check call-site argument count against new `(min_arity..=max_arity)` bounds!
-            for call in &caller_idx.calls {
-                if call.has_spread {
-                    continue;
-                }
-                let resolved_export_name = match &call.qualifier {
-                    None => caller_idx
-                        .imports
-                        .get(&call.callee)
-                        .filter(|b| b.target_path == norm_rel && b.exported_name != "*")
-                        .map(|b| b.exported_name.as_str()),
-                    Some(qual) => caller_idx
-                        .imports
-                        .get(qual)
-                        .filter(|b| {
-                            (b.target_path == norm_rel || b.target_path == pkg_dir_tag)
-                                && b.exported_name == "*"
-                        })
-                        .map(|_| call.callee.as_str()),
-                };
-
-                let Some(exp_name) = resolved_export_name else {
-                    continue;
-                };
-                let Some(sig) = new_exports.get(exp_name) else {
-                    continue;
-                };
-
-                let too_few = call.arg_count < sig.min_arity;
-                let too_many = sig.max_arity.is_some_and(|max| call.arg_count > max);
-                if too_few || too_many {
-                    let expected = match sig.max_arity {
-                        Some(max) if max == sig.min_arity => format!("{}", sig.min_arity),
-                        Some(max) => format!("{}..={max}", sig.min_arity),
-                        None => format!("{}+", sig.min_arity),
-                    };
-                    breaks.push(CallerBreak {
-                        exported_symbol: exp_name.to_string(),
-                        target_file: norm_rel.clone(),
-                        caller_file: caller_file.clone(),
-                        caller_line: call.line,
-                        caller_col: call.col,
-                        reason: format!(
-                            "`{exp_name}` expects {expected} args, but caller passes {}",
-                            call.arg_count
-                        ),
-                    });
-                }
-            }
+            Self::check_single_caller(
+                &norm_rel,
+                &pkg_dir_tag,
+                &old_exports,
+                &new_exports,
+                caller_file,
+                caller_idx,
+                &mut breaks,
+            );
         }
 
         breaks.sort_by(|a, b| {

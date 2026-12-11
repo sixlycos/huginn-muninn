@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use cm_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
+use cm_polyglot::index_cache::check_callers_using_index;
 use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
     canon_path, extract_primary_file_path, extract_shell_command, format_post_tool_context,
@@ -594,6 +595,16 @@ pub fn handle_hook_command_full(
                     });
                     if skip_graph {
                         Vec::new()
+                    } else if let Some(cached_breaks) = repo_opt.as_ref().and_then(|repo| {
+                        check_callers_using_index(
+                            ws_root,
+                            &repo.git_dir,
+                            rel_path,
+                            &content,
+                            old_source.map(String::as_str),
+                        )
+                    }) {
+                        cached_breaks
                     } else {
                         let g = graphs
                             .entry(ws_root.clone())
@@ -655,6 +666,12 @@ pub fn handle_hook_command_full(
                     lines.push(format!(
                         "  • Caller break `{}:{}` — {}",
                         b.caller_file, b.caller_line, b.reason
+                    ));
+                }
+                if all_breaks.len() > 4 {
+                    lines.push(format!(
+                        "  • ... and {} more caller break(s)",
+                        all_breaks.len() - 4
                     ));
                 }
             }
@@ -2093,5 +2110,72 @@ mod tests {
         assert!(muninn_recorder::ledger::FailuresLedger::load(&repo)
             .entries
             .is_empty());
+    }
+
+    #[test]
+    fn phase3_6_index_cache_reports_first_4_and_more_count_in_post_tool_use() {
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+        let cm_home = TempDir::new().unwrap();
+        fs::create_dir_all(ws.path().join("src")).unwrap();
+        let target = ws.path().join("src/f1.ts");
+        fs::write(&target, "export function greet(a: string) { return a; }\n").unwrap();
+        for i in 0..10 {
+            fs::write(
+                ws.path().join(format!("src/c{i:02}.ts")),
+                "import { greet } from './f1';\nexport const x = greet('hi');\n",
+            )
+            .unwrap();
+        }
+        let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
+        cm_polyglot::index_cache::build_or_refresh_full_index(ws.path(), &repo.git_dir).unwrap();
+
+        let pre = json!({
+            "session_id": "s-idx",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-pre-1",
+            "tool_input": { "file_path": target.to_string_lossy() }
+        });
+        let _ = handle_hook_command(
+            "claude",
+            "PreToolUse",
+            pre.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+
+        fs::write(
+            &target,
+            "export function greet(a: string, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+        let post = json!({
+            "session_id": "s-idx",
+            "cwd": ws.path().to_string_lossy(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_use_id": "tu-post-1",
+            "tool_input": { "file_path": target.to_string_lossy() }
+        });
+        let resp = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            post.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        let ctx = resp["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            ctx.contains("Caller break"),
+            "expected caller break in: {ctx}"
+        );
+        assert!(
+            ctx.contains("and 6 more caller break(s)"),
+            "expected 'and 6 more caller break(s)' for 10 total callers, got: {ctx}"
+        );
     }
 }
