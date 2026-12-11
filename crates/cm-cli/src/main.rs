@@ -38,7 +38,7 @@ use crate::handoff::{
     add_note, build_panel_snapshot_json, clear_handoff, current_git_branch, find_notes,
     read_active_handoff, write_handoff_note,
 };
-use crate::hook::handle_hook_command;
+use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
 use crate::privacy::run_privacy_audit;
 
@@ -272,6 +272,7 @@ fn run() -> Result<i32> {
                 vscode_lsp: rest.iter().any(|a| a == "--vscode-lsp"),
                 git_hook: rest.iter().any(|a| a == "--git-hook"),
                 project_rules: rest.iter().any(|a| a == "--project-rules"),
+                live_rules: rest.iter().any(|a| a == "--live-rules"),
             };
             let msg = run_init(&ws_root, &user_home, &opts)?;
             println!("{msg}");
@@ -307,9 +308,14 @@ fn run() -> Result<i32> {
             }
             let mut raw = Vec::new();
             let _ = io::stdin().read_to_end(&mut raw);
-            let out = handle_hook_command(harness, &explicit_ev, &raw, &cwd, &cm_home);
-            println!("{}", serde_json::to_string(&out)?);
-            Ok(0)
+            let resp = handle_hook_command_full(harness, &explicit_ev, &raw, &cwd, &cm_home);
+            if let Some(err_msg) = resp.stderr {
+                eprintln!("{err_msg}");
+            }
+            if !resp.stdout_json.is_null() {
+                println!("{}", serde_json::to_string(&resp.stdout_json)?);
+            }
+            Ok(resp.exit_code)
         }
 
         "undo" => {

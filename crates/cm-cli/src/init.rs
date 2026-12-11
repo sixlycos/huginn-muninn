@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use cm_polyglot::autosense::scan_workspace_topology;
 use cm_protocol::resolve_user_home;
+use muninn_recorder::git_store::discover_git_repo;
+use muninn_recorder::live_rules::{disable_live_rules, enable_live_rules};
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -17,6 +19,7 @@ pub struct InitOptions {
     pub vscode_lsp: bool,
     pub git_hook: bool,
     pub project_rules: bool,
+    pub live_rules: bool,
 }
 
 impl InitOptions {
@@ -27,7 +30,8 @@ impl InitOptions {
             || self.zed_lsp
             || self.vscode_lsp
             || self.git_hook
-            || self.project_rules)
+            || self.project_rules
+            || self.live_rules)
     }
 }
 
@@ -150,11 +154,34 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
             for (name, hint) in &ades {
                 out.push(format!("    • {name:<13} -> {hint}"));
             }
+            let mut suggested_flags = Vec::new();
+            for (name, _) in &ades {
+                match *name {
+                    "Claude Code" => suggested_flags.push("--claude"),
+                    "Codex" => suggested_flags.push("--codex"),
+                    "Antigravity" => suggested_flags.push("--antigravity"),
+                    "Zed" => suggested_flags.push("--zed-lsp"),
+                    "VS Code" => suggested_flags.push("--vscode-lsp"),
+                    "Windsurf" => suggested_flags.push("--live-rules"),
+                    _ => {}
+                }
+            }
+            if !suggested_flags.is_empty() {
+                out.push(String::new());
+                out.push(format!(
+                    "  Suggested copy-paste setup: cm init {}",
+                    suggested_flags.join(" ")
+                ));
+            }
         }
         out.push(String::new());
         out.push("Choose explicitly what you want to enable:".to_string());
         out.push(
             "  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo"
+                .to_string(),
+        );
+        out.push(
+            "  cm init --live-rules      Enable `.windsurf/rules/muninn-live.md` fallback via `.git/info/exclude`"
                 .to_string(),
         );
         out.push("  cm init --git-hook        Install local `.git/hooks/pre-commit` privacy/secret check".to_string());
@@ -285,6 +312,15 @@ disabled_rules = []
             p.display()
         ));
     }
+    if opts.live_rules {
+        let repo = discover_git_repo(cwd).context("`--live-rules` requires a Git repository")?;
+        let include_cursor = cwd.join(".cursor").exists() || user_home.join(".cursor").exists();
+        let cfg = enable_live_rules(&repo, include_cursor)?;
+        out.push(format!(
+            "  • Enabled live-rules fallback ({}) excluded via `.git/info/exclude`",
+            cfg.targets.join(", ")
+        ));
+    }
 
     Ok(out.join("\n"))
 }
@@ -378,6 +414,15 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
         }
     }
 
+    if all || args.iter().any(|a| a == "--live-rules") {
+        if let Some(repo) = discover_git_repo(cwd) {
+            if disable_live_rules(&repo)? {
+                actions
+                    .push("Removed live-rules files and `.git/info/exclude` entries".to_string());
+            }
+        }
+    }
+
     if all {
         let legacy_ledger = home.join(".cm").join("state").join("recent_ai_edits.json");
         if legacy_ledger.is_file() {
@@ -415,8 +460,17 @@ mod tests {
         .unwrap();
 
         // 1. Default `cm init` MUST NOT create `.cm/` or modify `~/.claude/settings.json`!
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        std::fs::create_dir_all(home.path().join(".codeium/windsurf")).unwrap();
         let preview = run_init(ws.path(), home.path(), &InitOptions::default()).unwrap();
         assert!(preview.contains("Read-Only Preview (0 files modified)"));
+        assert!(
+            preview.contains("Suggested copy-paste setup: cm init "),
+            "read-only preview must suggest a single copy-paste command: {preview}"
+        );
+        assert!(preview.contains("--claude"));
+        assert!(preview.contains("--codex"));
+        assert!(preview.contains("--live-rules"));
         assert!(!ws.path().join(".cm").exists());
         assert_eq!(
             std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),

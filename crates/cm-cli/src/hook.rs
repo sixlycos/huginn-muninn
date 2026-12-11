@@ -10,8 +10,9 @@ use cm_polyglot::languages::BuiltinLang;
 use cm_protocol::{
     canon_path, extract_primary_file_path, extract_shell_command, format_post_tool_context,
     format_post_tool_failure_context, format_pre_invocation_context,
-    format_pre_tool_allow_with_context, format_stop_allow, is_file_mutation_tool, is_shell_tool,
-    normalize, GateAction, GateVerdict, HarnessKind, HookLifecycle, NormalizedEvent,
+    format_pre_tool_allow_with_context, format_stop_allow, is_file_mutation_tool, is_read_tool,
+    is_shell_tool, normalize, GateAction, GateVerdict, HarnessKind, HookLifecycle, HookResponse,
+    NormalizedEvent,
 };
 use cm_rules::config::load_effective_rules;
 use cm_rules::local_safety::evaluate_local_safety;
@@ -23,6 +24,7 @@ use muninn_recorder::ledger::{
     check_and_record_dedupe, record_after_edit, record_before_edit_with_external,
     repo_relative_path,
 };
+use muninn_recorder::live_rules::sync_live_rules;
 use muninn_recorder::signals::{
     build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
     evaluate_pre_edit_guard, parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
@@ -256,16 +258,40 @@ fn event_args_hash(ev: &NormalizedEvent) -> String {
     blake3::hash(raw.as_bytes()).to_hex().to_string()
 }
 
-pub fn handle_hook_command(
+fn parse_cursor_shell_exit_code(tool_response: &Value) -> Option<(i32, String)> {
+    let obj = if let Some(s) = tool_response.as_str() {
+        serde_json::from_str::<Value>(s).ok()?
+    } else if tool_response.is_object() {
+        tool_response.clone()
+    } else {
+        return None;
+    };
+    let code = obj
+        .get("exitCode")
+        .or_else(|| obj.get("exit_code"))
+        .and_then(Value::as_i64)? as i32;
+    let out_text = obj
+        .get("stderr")
+        .or_else(|| obj.get("output"))
+        .or_else(|| obj.get("stdout"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((code, out_text))
+}
+
+/// Full adapter entry point returning JSON stdout + optional stderr + exit code (for Windsurf exit 2).
+pub fn handle_hook_command_full(
     harness_str: &str,
     explicit_event: &str,
     raw_stdin: &[u8],
     fallback_cwd: &Path,
     cm_home: &Path,
-) -> Value {
-    let harness = HarnessKind::parse(harness_str).unwrap_or(HarnessKind::Claude);
+) -> HookResponse {
+    let harness_hint = HarnessKind::parse(harness_str).unwrap_or(HarnessKind::Claude);
     let payload = parse_hook_stdin_bytes(raw_stdin);
-    let ev = normalize(harness, explicit_event, &payload);
+    let ev = normalize(harness_hint, explicit_event, &payload);
+    let caps = ev.harness.capabilities();
 
     let cwd = ev
         .cwd
@@ -274,11 +300,17 @@ pub fn handle_hook_command(
         .unwrap_or_else(|| fallback_cwd.to_path_buf());
 
     match ev.event {
+        HookLifecycle::BeforeRead => HookResponse::ok(json!({})),
+
         HookLifecycle::PreToolUse => {
+            if is_read_tool(&ev.tool_name) {
+                return GateVerdict::allow().into_hook_response(ev.harness);
+            }
+
             // 1. Strictly local safety evaluation (NEVER touches git push / ssh / deploy!)
             let verdict = evaluate_local_safety(&ev);
             if verdict.action == GateAction::Deny {
-                return verdict.format_pre_tool_response(ev.harness);
+                return verdict.into_hook_response(ev.harness);
             }
 
             // 2. External drift guard (deny once) + per-file pure-Rust Git loose blob snapshot
@@ -304,10 +336,15 @@ pub fn handle_hook_command(
                         if is_dup {
                             continue;
                         }
-                        match evaluate_pre_edit_guard(&repo, &session_key, &repo_targets, true) {
+                        match evaluate_pre_edit_guard(
+                            &repo,
+                            &session_key,
+                            &repo_targets,
+                            caps.can_block_before_edit,
+                        ) {
                             PreEditGuardOutcome::Deny { reason } => {
                                 return GateVerdict::deny("external-drift-guard", reason)
-                                    .format_pre_tool_response(ev.harness);
+                                    .into_hook_response(ev.harness);
                             }
                             PreEditGuardOutcome::Allow {
                                 external_by_rel,
@@ -321,10 +358,11 @@ pub fn handle_hook_command(
                                     &external_by_rel,
                                 );
                                 if let Some(hint) = revert_hint {
-                                    if ev.harness == HarnessKind::Antigravity {
+                                    if !caps.can_inject_after_edit && caps.can_inject_session {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
                                         let _ = atomic_write(&fb_path, hint.as_bytes());
-                                    } else if pre_edit_note.is_none() {
+                                    } else if caps.can_inject_after_edit && pre_edit_note.is_none()
+                                    {
                                         pre_edit_note = Some(hint);
                                     }
                                 }
@@ -334,15 +372,17 @@ pub fn handle_hook_command(
                 }
             }
 
-            format_pre_tool_allow_with_context(ev.harness, pre_edit_note.as_deref())
+            HookResponse::ok(format_pre_tool_allow_with_context(
+                ev.harness,
+                pre_edit_note.as_deref(),
+            ))
         }
 
         HookLifecycle::PostToolUse => {
-            // A. Shell command outcomes (strictly on harnesses with deterministic exit/error signals)
+            // A. Shell command outcomes (strictly driven by capability table `can_capture_shell_failure`)
             if is_shell_tool(&ev.tool_name) {
-                if ev.harness == HarnessKind::Codex {
-                    // Per S1 decision: Codex neither captures nor clears shell failures.
-                    return format_post_tool_context(ev.harness, None);
+                if !caps.can_capture_shell_failure {
+                    return HookResponse::ok(format_post_tool_context(ev.harness, None));
                 }
                 if let (Some(repo), Some(cmd)) = (
                     discover_git_repo(&cwd),
@@ -354,8 +394,43 @@ pub fn handle_hook_command(
                     let args_hash = event_args_hash(&ev);
                     match ev.harness {
                         HarnessKind::Claude | HarnessKind::Grok => {
-                            // Claude `PostToolUse` fires only on command success -> clear failure.
                             clear_shell_failure_on_success(&repo, &cmd);
+                        }
+                        HarnessKind::Cursor => {
+                            if let Some((code, out_text)) =
+                                parse_cursor_shell_exit_code(&ev.tool_response)
+                            {
+                                if code == 0 {
+                                    clear_shell_failure_on_success(&repo, &cmd);
+                                } else {
+                                    let is_dup = check_and_record_dedupe(
+                                        &repo,
+                                        ev.harness.as_str(),
+                                        &session_key,
+                                        "PostToolUseFailure",
+                                        ev.tool_use_id.as_deref(),
+                                        &args_hash,
+                                        now_ms,
+                                    )
+                                    .unwrap_or(false);
+                                    if !is_dup {
+                                        if let Some(warn) = record_shell_failure(
+                                            &repo,
+                                            ev.harness.as_str(),
+                                            &session_key,
+                                            &cmd,
+                                            code,
+                                            &out_text,
+                                            now_ts,
+                                        ) {
+                                            return HookResponse::ok(format_post_tool_context(
+                                                ev.harness,
+                                                Some(&warn),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                         }
                         HarnessKind::Antigravity => {
                             if let Some(err_text) = ev.error.as_deref() {
@@ -387,18 +462,18 @@ pub fn handle_hook_command(
                                 clear_shell_failure_on_success(&repo, &cmd);
                             }
                         }
-                        HarnessKind::Codex => {}
+                        HarnessKind::Codex | HarnessKind::Windsurf => {}
                     }
                 }
-                return format_post_tool_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
 
             if !is_file_mutation_tool(&ev.tool_name) {
-                return format_post_tool_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
             let file_paths = extract_edited_file_paths(&ev, &cwd);
             if file_paths.is_empty() {
-                return format_post_tool_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
 
             let session_key = resolve_session_key(&ev);
@@ -456,7 +531,7 @@ pub fn handle_hook_command(
             }
 
             if all_deduped && non_git.is_empty() {
-                return format_post_tool_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
 
             for path in non_git {
@@ -474,6 +549,7 @@ pub fn handle_hook_command(
             let mut cochange_notes = Vec::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
+            let mut primary_repo: Option<GitRepoPaths> = None;
             let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
 
             for (file_path, ws_root, rel_path, repo_opt) in &active_files {
@@ -492,14 +568,15 @@ pub fn handle_hook_command(
                 if checked_rels.is_empty() {
                     primary_ws_root = ws_root.clone();
                 }
+                if primary_repo.is_none() {
+                    primary_repo = repo_opt.clone();
+                }
 
-                // 3.2 Post-edit overwrite check against external hunks recorded before edit
                 if let Some((repo, hunks)) = pre_externals.get(&canon) {
                     let warns = detect_post_edit_overwrites(repo, rel_path, &content, hunks);
                     overwrite_warnings.extend(warns);
                 }
 
-                // 3.5 Huginn co-change reminder (cached per HEAD, 0 git spawns on cache hit)
                 if cochange_notes.is_empty() {
                     if let Some(repo) = repo_opt {
                         if let Some(note) = cochange_reminder_for_edit(repo, &session_key, rel_path)
@@ -512,8 +589,6 @@ pub fn handle_hook_command(
                 let rules = load_effective_rules(cm_home, Some(ws_root));
                 let file_diags = check_file(file_path, rel_path, &content, &rules);
                 let file_breaks = if BuiltinLang::from_path(file_path).is_some() {
-                    // Fast path: when pre-edit content is known and exported signatures are
-                    // unchanged, skip workspace graph traversal completely (0 directory walks!).
                     let skip_graph = old_source.is_some_and(|prev| {
                         exports_signatures_unchanged(file_path, prev, &content)
                     });
@@ -546,7 +621,7 @@ pub fn handle_hook_command(
                 && overwrite_warnings.is_empty()
                 && cochange_notes.is_empty()
             {
-                return format_post_tool_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
 
             let mut lines = Vec::new();
@@ -591,25 +666,27 @@ pub fn handle_hook_command(
             }
             let summary = lines.join("\n");
 
-            if ev.harness == HarnessKind::Antigravity {
-                let fb_path = agy_feedback_path(&primary_ws_root, cm_home);
-                let _ = atomic_write(&fb_path, summary.as_bytes());
-                return json!({});
+            if !caps.can_inject_after_edit {
+                if caps.can_inject_session {
+                    let fb_path = agy_feedback_path(&primary_ws_root, cm_home);
+                    let _ = atomic_write(&fb_path, summary.as_bytes());
+                } else if let Some(repo) = primary_repo.as_ref() {
+                    let _ = sync_live_rules(repo, Some(&summary));
+                }
+                return HookResponse::ok(json!({}));
             }
-            format_post_tool_context(ev.harness, Some(&summary))
+            HookResponse::ok(format_post_tool_context(ev.harness, Some(&summary)))
         }
 
         HookLifecycle::PostToolUseFailure => {
-            // Per S1 decision: only capture deterministic failures (skip Codex & user interrupts).
-            if ev.harness == HarnessKind::Codex || ev.is_interrupt || !is_shell_tool(&ev.tool_name)
-            {
-                return format_post_tool_failure_context(ev.harness, None);
+            if !caps.can_capture_shell_failure || ev.is_interrupt || !is_shell_tool(&ev.tool_name) {
+                return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             }
             let (Some(repo), Some(cmd)) = (
                 discover_git_repo(&cwd),
                 extract_shell_command(&ev.tool_args),
             ) else {
-                return format_post_tool_failure_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             };
 
             let session_key = resolve_session_key(&ev);
@@ -628,7 +705,7 @@ pub fn handle_hook_command(
             )
             .unwrap_or(false);
             if is_dup {
-                return format_post_tool_failure_context(ev.harness, None);
+                return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             }
 
             let err_text = ev.error.as_deref().unwrap_or("");
@@ -642,14 +719,17 @@ pub fn handle_hook_command(
                 err_text,
                 now_ts,
             );
-            format_post_tool_failure_context(ev.harness, warning.as_deref())
+            HookResponse::ok(format_post_tool_failure_context(
+                ev.harness,
+                warning.as_deref(),
+            ))
         }
 
         HookLifecycle::PreInvocation | HookLifecycle::SessionStart => {
             let mut blocks = Vec::new();
             let session_key = resolve_session_key(&ev);
 
-            if ev.harness == HarnessKind::Antigravity {
+            if !caps.can_inject_after_edit && caps.can_inject_session {
                 let fb_file = agy_feedback_path(&cwd, cm_home);
                 if let Ok(fb) = fs::read_to_string(&fb_file) {
                     let t = fb.trim();
@@ -660,10 +740,9 @@ pub fn handle_hook_command(
                 }
             }
 
-            if let Some(repo) = discover_git_repo(&cwd) {
-                // 3.4 First-appearance session blackbox (<= 600 chars, clean branch = None)
-                if let Some(bb) =
-                    build_session_blackbox(&repo, &session_key, Utc::now().timestamp())
+            let repo_opt = discover_git_repo(&cwd);
+            if let Some(repo) = repo_opt.as_ref() {
+                if let Some(bb) = build_session_blackbox(repo, &session_key, Utc::now().timestamp())
                 {
                     blocks.push(bb);
                 }
@@ -676,18 +755,48 @@ pub fn handle_hook_command(
                 }
             }
 
-            if blocks.is_empty() {
-                format_pre_invocation_context(ev.harness, ev.event, None)
+            let joined = if blocks.is_empty() {
+                None
             } else {
-                let joined = blocks.join("\n\n");
-                format_pre_invocation_context(ev.harness, ev.event, Some(&joined))
+                Some(blocks.join("\n\n"))
+            };
+
+            if !caps.can_inject_session {
+                if let Some(repo) = repo_opt.as_ref() {
+                    let _ = sync_live_rules(repo, joined.as_deref());
+                }
+                return HookResponse::ok(json!({}));
             }
+
+            HookResponse::ok(format_pre_invocation_context(
+                ev.harness,
+                ev.event,
+                joined.as_deref(),
+            ))
         }
 
-        HookLifecycle::Stop => format_stop_allow(harness),
+        HookLifecycle::Stop => HookResponse::ok(format_stop_allow(ev.harness)),
 
-        _ => json!({}),
+        _ => HookResponse::ok(json!({})),
     }
+}
+
+#[cfg(test)]
+pub fn handle_hook_command(
+    harness_str: &str,
+    explicit_event: &str,
+    raw_stdin: &[u8],
+    fallback_cwd: &Path,
+    cm_home: &Path,
+) -> Value {
+    handle_hook_command_full(
+        harness_str,
+        explicit_event,
+        raw_stdin,
+        fallback_cwd,
+        cm_home,
+    )
+    .stdout_json
 }
 
 #[cfg(test)]
