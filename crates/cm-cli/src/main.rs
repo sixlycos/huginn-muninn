@@ -280,7 +280,6 @@ fn run() -> Result<i32> {
                 vscode_lsp: rest.iter().any(|a| a == "--vscode-lsp"),
                 git_hook: rest.iter().any(|a| a == "--git-hook"),
                 project_rules: rest.iter().any(|a| a == "--project-rules"),
-                live_rules: rest.iter().any(|a| a == "--live-rules"),
             };
             let msg = run_init(&ws_root, &user_home, &opts)?;
             println!("{msg}");

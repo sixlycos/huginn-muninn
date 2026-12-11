@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use cm_polyglot::autosense::scan_workspace_topology;
 use cm_protocol::resolve_user_home;
-use muninn_recorder::git_store::discover_git_repo;
-use muninn_recorder::live_rules::{disable_live_rules, enable_live_rules};
 use serde_json::{json, Value};
 
 #[derive(Debug, Default, Clone)]
@@ -19,7 +17,6 @@ pub struct InitOptions {
     pub vscode_lsp: bool,
     pub git_hook: bool,
     pub project_rules: bool,
-    pub live_rules: bool,
 }
 
 impl InitOptions {
@@ -30,8 +27,7 @@ impl InitOptions {
             || self.zed_lsp
             || self.vscode_lsp
             || self.git_hook
-            || self.project_rules
-            || self.live_rules)
+            || self.project_rules)
     }
 }
 
@@ -142,10 +138,6 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
         out.push("Choose explicitly what you want to enable:".to_string());
         out.push(
             "  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo"
-                .to_string(),
-        );
-        out.push(
-            "  cm init --live-rules      Enable `.windsurf/rules/muninn-live.md` fallback via `.git/info/exclude`"
                 .to_string(),
         );
         out.push("  cm init --git-hook        Install local `.git/hooks/pre-commit` privacy/secret check".to_string());
@@ -273,15 +265,6 @@ disabled_rules = []
             p.display()
         ));
     }
-    if opts.live_rules {
-        let repo = discover_git_repo(cwd).context("`--live-rules` requires a Git repository")?;
-        let include_cursor = cwd.join(".cursor").exists() || user_home.join(".cursor").exists();
-        let cfg = enable_live_rules(&repo, include_cursor)?;
-        out.push(format!(
-            "  • Enabled live-rules fallback ({}) excluded via `.git/info/exclude`",
-            cfg.targets.join(", ")
-        ));
-    }
 
     Ok(out.join("\n"))
 }
@@ -371,15 +354,6 @@ pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> R
                     let _ = fs::remove_file(&file);
                     actions.push(format!("Removed {}", file.display()));
                 }
-            }
-        }
-    }
-
-    if all || args.iter().any(|a| a == "--live-rules") {
-        if let Some(repo) = discover_git_repo(cwd) {
-            if disable_live_rules(&repo)? {
-                actions
-                    .push("Removed live-rules files and `.git/info/exclude` entries".to_string());
             }
         }
     }

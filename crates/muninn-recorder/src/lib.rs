@@ -4,7 +4,6 @@ pub mod cochange;
 pub mod drift;
 pub mod git_store;
 pub mod ledger;
-pub mod live_rules;
 pub mod signals;
 
 #[cfg(test)]
@@ -1006,55 +1005,5 @@ mod tests {
             cochange_reminder_for_edit(&repo, "sess-2", "src/auth.ts"),
             None
         );
-    }
-
-    #[test]
-    fn phase4_live_rules_writes_excluded_file_keeps_git_status_clean_and_uninstalls() {
-        use crate::live_rules::{
-            disable_live_rules, enable_live_rules, sync_live_rules, CURSOR_LIVE_RULE_REL,
-            WINDSURF_LIVE_RULE_REL,
-        };
-
-        let ws = TempDir::new().unwrap();
-        init_repo(ws.path());
-        let repo = discover_git_repo(ws.path()).unwrap();
-
-        // 1. Default OFF: sync_live_rules writes 0 files
-        sync_live_rules(&repo, Some("[Muninn Workspace State]\n- Ext `a.ts` L2")).unwrap();
-        assert!(!ws.path().join(WINDSURF_LIVE_RULE_REL).exists());
-        assert!(!ws.path().join(CURSOR_LIVE_RULE_REL).exists());
-
-        // 2. Enable --live-rules (both Windsurf & Cursor targets) and sync non-empty content
-        enable_live_rules(&repo, true).unwrap();
-        sync_live_rules(&repo, Some("[Muninn Workspace State]\n- Ext `a.ts` L2")).unwrap();
-        assert!(ws.path().join(WINDSURF_LIVE_RULE_REL).is_file());
-        assert!(ws.path().join(CURSOR_LIVE_RULE_REL).is_file());
-        // `.gitignore` MUST NOT be created/touched
-        assert!(!ws.path().join(".gitignore").exists());
-
-        // `git status --porcelain` MUST remain completely empty!
-        let st = Command::new("git")
-            .args(["status", "--porcelain"])
-            .current_dir(ws.path())
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&st.stdout).trim(),
-            "",
-            "live-rules files must be excluded via .git/info/exclude so git status stays clean"
-        );
-
-        // 3. Empty content deletes live-rules files
-        sync_live_rules(&repo, None).unwrap();
-        assert!(!ws.path().join(WINDSURF_LIVE_RULE_REL).exists());
-        assert!(!ws.path().join(CURSOR_LIVE_RULE_REL).exists());
-
-        // 4. Uninstall cleans files, config, and .git/info/exclude block
-        sync_live_rules(&repo, Some("temp")).unwrap();
-        assert!(disable_live_rules(&repo).unwrap());
-        assert!(!ws.path().join(WINDSURF_LIVE_RULE_REL).exists());
-        assert!(!ws.path().join(CURSOR_LIVE_RULE_REL).exists());
-        let exclude_txt = fs::read_to_string(ws.path().join(".git/info/exclude")).unwrap();
-        assert!(!exclude_txt.contains("muninn-live"));
     }
 }

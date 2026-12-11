@@ -25,7 +25,6 @@ use muninn_recorder::ledger::{
     check_and_record_dedupe, record_after_edit, record_before_edit_with_external,
     repo_relative_path,
 };
-use muninn_recorder::live_rules::sync_live_rules;
 use muninn_recorder::signals::{
     build_session_blackbox, clear_shell_failure_on_success, detect_post_edit_overwrites,
     evaluate_pre_edit_guard, parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
@@ -490,7 +489,6 @@ pub fn handle_hook_command_full(
             let mut cochange_notes = Vec::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
-            let mut primary_repo: Option<GitRepoPaths> = None;
             let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
 
             for (file_path, ws_root, rel_path, repo_opt) in &active_files {
@@ -508,9 +506,6 @@ pub fn handle_hook_command_full(
 
                 if checked_rels.is_empty() {
                     primary_ws_root = ws_root.clone();
-                }
-                if primary_repo.is_none() {
-                    primary_repo = repo_opt.clone();
                 }
 
                 if let Some((repo, hunks)) = pre_externals.get(&canon) {
@@ -627,8 +622,6 @@ pub fn handle_hook_command_full(
                 if caps.can_inject_session {
                     let fb_path = agy_feedback_path(&primary_ws_root, cm_home);
                     let _ = atomic_write(&fb_path, summary.as_bytes());
-                } else if let Some(repo) = primary_repo.as_ref() {
-                    let _ = sync_live_rules(repo, Some(&summary));
                 }
                 return HookResponse::ok(json!({}));
             }
@@ -719,9 +712,6 @@ pub fn handle_hook_command_full(
             };
 
             if !caps.can_inject_session {
-                if let Some(repo) = repo_opt.as_ref() {
-                    let _ = sync_live_rules(repo, joined.as_deref());
-                }
                 return HookResponse::ok(json!({}));
             }
 
