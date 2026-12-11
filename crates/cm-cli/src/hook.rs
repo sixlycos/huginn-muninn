@@ -33,7 +33,7 @@ use muninn_recorder::signals::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::handoff::read_active_handoff;
+use crate::handoff::read_active_pin_note;
 
 /// Decode hook stdin bytes resiliently across UTF-8, UTF-8 with BOM, and PowerShell 5.1 UTF-16LE/BE pipes.
 pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
@@ -726,15 +726,22 @@ pub fn handle_hook_command_full(
 
             let repo_opt = discover_git_repo(&cwd);
             if let Some(repo) = repo_opt.as_ref() {
+                let active_pin = read_active_pin_note(&cwd);
+                let pin_hash = active_pin
+                    .as_deref()
+                    .map(|p| blake3::hash(p.as_bytes()).to_hex().to_string());
+
+                let mut pin_included_in_blackbox = false;
                 if let Some(bb) = build_session_blackbox(repo, &session_key, Utc::now().timestamp())
                 {
+                    pin_included_in_blackbox = active_pin.is_some();
                     blocks.push(bb);
                 }
 
-                if let Some(note) = read_active_handoff(&cwd) {
-                    let hash = blake3::hash(note.as_bytes()).to_hex().to_string();
-                    if should_deliver_handoff(&repo.git_dir, &session_key, &hash) {
-                        blocks.push(format!("[cm Branch Handoff]\n{note}"));
+                if let (Some(note), Some(hash)) = (active_pin.as_deref(), pin_hash.as_deref()) {
+                    let should_send = should_deliver_handoff(&repo.git_dir, &session_key, hash);
+                    if should_send && !pin_included_in_blackbox {
+                        blocks.push(format!("[Muninn Workspace State]\n- Pin: {note}"));
                     }
                 }
             }
@@ -1054,8 +1061,8 @@ mod tests {
     }
 
     #[test]
-    fn handoff_delivery_is_isolated_per_session_and_per_repo() {
-        use crate::handoff::write_handoff_note;
+    fn pin_delivery_is_isolated_per_session_and_per_repo_and_capped_at_120_chars() {
+        use crate::handoff::write_pin_note;
 
         let cm_home = TempDir::new().unwrap();
         let repo_x = TempDir::new().unwrap();
@@ -1063,8 +1070,15 @@ mod tests {
         init_git_repo(repo_x.path());
         init_git_repo(repo_y.path());
 
-        write_handoff_note(repo_x.path(), "Handoff v1: finish auth refactor").unwrap();
-        write_handoff_note(repo_y.path(), "Handoff v1: finish auth refactor").unwrap();
+        let long_text = "x".repeat(200);
+        let (_, capped) = write_pin_note(repo_x.path(), &long_text).unwrap();
+        assert!(
+            capped.chars().count() <= 120,
+            "pin must be capped at <= 120 chars"
+        );
+
+        write_pin_note(repo_x.path(), "Pin v1: finish auth refactor").unwrap();
+        write_pin_note(repo_y.path(), "Pin v1: finish auth refactor").unwrap();
 
         let claude_a_start = json!({
             "session_id": "session-A",
@@ -1083,11 +1097,11 @@ mod tests {
             r1["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Handoff v1"),
-            "Claude session A first SessionStart must receive handoff, got: {r1}"
+                .contains("- Pin: Pin v1: finish auth refactor"),
+            "Claude session A first SessionStart must receive pin, got: {r1}"
         );
 
-        // Codex session B in the SAME repo MUST also receive the handoff!
+        // Codex session B in the SAME repo MUST also receive the pin!
         let codex_b_start = json!({
             "session_id": "session-B",
             "cwd": repo_x.path().to_string_lossy(),
@@ -1105,8 +1119,8 @@ mod tests {
             r2["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Handoff v1"),
-            "Codex session B must also receive handoff (session-isolated), got: {r2}"
+                .contains("- Pin: Pin v1: finish auth refactor"),
+            "Codex session B must also receive pin (session-isolated), got: {r2}"
         );
 
         // Claude session A again on UserPromptSubmit MUST be silent (already delivered)
@@ -1123,14 +1137,10 @@ mod tests {
             repo_x.path(),
             cm_home.path(),
         );
-        assert_eq!(
-            r3,
-            json!({}),
-            "Same session must not receive duplicate handoff"
-        );
+        assert_eq!(r3, json!({}), "Same session must not receive duplicate pin");
 
-        // Update handoff -> Claude session A receives updated handoff
-        write_handoff_note(repo_x.path(), "Handoff v2: wire retry queue").unwrap();
+        // Update pin -> Claude session A receives updated pin
+        write_pin_note(repo_x.path(), "Pin v2: wire retry queue").unwrap();
         let r4 = handle_hook_command(
             "claude",
             "UserPromptSubmit",
@@ -1142,11 +1152,11 @@ mod tests {
             r4["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Handoff v2"),
-            "Updated handoff must re-deliver to session A, got: {r4}"
+                .contains("- Pin: Pin v2: wire retry queue"),
+            "Updated pin must re-deliver to session A, got: {r4}"
         );
 
-        // Repo Y with identical session_id ("session-A") and identical handoff text MUST NOT be affected by repo X
+        // Repo Y with identical session_id ("session-A") MUST NOT be affected by repo X
         let claude_a_repo_y = json!({
             "session_id": "session-A",
             "cwd": repo_y.path().to_string_lossy(),
@@ -1164,11 +1174,10 @@ mod tests {
             r_y["hookSpecificOutput"]["additionalContext"]
                 .as_str()
                 .unwrap_or("")
-                .contains("Handoff v1"),
-            "Repo X state must not suppress Repo Y handoff, got: {r_y}"
+                .contains("- Pin: Pin v1: finish auth refactor"),
+            "Repo X state must not suppress Repo Y pin, got: {r_y}"
         );
 
-        // Verify state is stored under `<git-dir>/cm/delivered.json`, not global `last_handoff_hash.txt`
         assert!(repo_x.path().join(".git/cm/delivered.json").is_file());
         assert!(!cm_home.path().join("state/last_handoff_hash.txt").exists());
     }
@@ -1408,7 +1417,7 @@ mod tests {
     fn session_start_returns_exact_event_name_and_agy_omits_termination_behavior() {
         use std::collections::BTreeSet;
 
-        use crate::handoff::write_handoff_note;
+        use crate::handoff::write_pin_note;
 
         let cm_home = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
@@ -1434,8 +1443,8 @@ mod tests {
             "AGY SessionStart with no content must be exact `{{}}`, got: {r_agy_empty}"
         );
 
-        // 2. Write handoff note so all SessionStart calls return context
-        write_handoff_note(ws.path(), "SessionStart context note").unwrap();
+        // 2. Write branch pin so all SessionStart calls return context
+        write_pin_note(ws.path(), "SessionStart context note").unwrap();
 
         // Claude SessionStart -> hookEventName == "SessionStart"
         let claude_start = json!({

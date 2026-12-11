@@ -26,10 +26,7 @@ use muninn_recorder::git_store::discover_git_repo;
 use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
 use serde_json::json;
 
-use crate::handoff::{
-    add_note, clear_handoff, current_git_branch, find_notes, read_active_handoff,
-    write_handoff_note,
-};
+use crate::handoff::{clear_pin_note, current_git_branch, read_active_pin_note, write_pin_note};
 use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
 use crate::privacy::run_privacy_audit;
@@ -49,7 +46,7 @@ SETUP & UNIVERSAL EDITOR INTEGRATION:
   cm doctor                    Verify local Git, rules, and environment health
 
 DAILY DEVELOPMENT & INSTANT UNDO:
-  cm brief [paths...]          Polyglot sub-project map, exports, proven callers & branch handoff
+  cm brief [paths...]          Polyglot sub-project map, exports, proven callers & pinned note
   cm status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
   cm check [files...] [--fast] Run rule checks, caller checks & sub-project checks
   cm undo [steps|cp-id]        Revert working tree via shadow Git index (auto-saves live edits onto redo stack)
@@ -57,11 +54,10 @@ DAILY DEVELOPMENT & INSTANT UNDO:
   cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
   cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
 
-RULES, LANGUAGES & CROSS-ADE HANDOFF:
+RULES, LANGUAGES & BRANCH PIN:
   cm rules <list|candidates|approve|dismiss|stats>
   cm lang <list|detected>
-  cm handoff [\"note\"|--show|--clear]
-  cm notes <list|find|add>
+  cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox
   cm audit-privacy [--staged]  Scan repo for personal paths, hostnames & live secrets",
         env!("CARGO_PKG_VERSION")
     );
@@ -467,7 +463,7 @@ fn run() -> Result<i32> {
 
             let branch = current_git_branch(&ws_root).unwrap_or_else(|| "none".to_string());
             let dirty = collect_git_dirty_files(&ws_root);
-            let handoff = read_active_handoff(&ws_root);
+            let pin = read_active_pin_note(&ws_root);
 
             let inspect_list = if !focus_paths.is_empty() {
                 focus_paths
@@ -496,7 +492,7 @@ fn run() -> Result<i32> {
                         "workspace": graph.report,
                         "branch": branch,
                         "dirty_files": dirty,
-                        "handoff": handoff,
+                        "pin": pin,
                         "modules": module_summaries,
                     }))?
                 );
@@ -539,8 +535,8 @@ fn run() -> Result<i32> {
                     dirty.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
                 );
             }
-            if let Some(note) = handoff {
-                println!("  Branch Handoff:\n    {}", note.replace('\n', "\n    "));
+            if let Some(note) = pin {
+                println!("  Pinned note: {note}");
             }
             for m in &module_summaries {
                 let f = m["file"].as_str().unwrap_or("");
@@ -614,66 +610,25 @@ fn run() -> Result<i32> {
             Ok(if res.ok { 0 } else { 1 })
         }
 
-        "handoff" => {
+        "pin" => {
             if rest.is_empty() || rest.iter().any(|a| a == "--show") {
-                match read_active_handoff(&ws_root) {
+                match read_active_pin_note(&ws_root) {
                     Some(note) => println!("{note}"),
-                    None => println!("No active handoff note for current branch."),
+                    None => println!("No active pin for current branch."),
                 }
             } else if rest.iter().any(|a| a == "--clear") {
-                let cleared = clear_handoff(&ws_root)?;
+                let cleared = clear_pin_note(&ws_root)?;
                 println!(
                     "{}",
                     if cleared {
-                        "Cleared branch handoff note."
+                        "Cleared branch pin."
                     } else {
-                        "No handoff note to clear."
+                        "No branch pin to clear."
                     }
                 );
             } else {
-                let p = write_handoff_note(&ws_root, &rest.join(" "))?;
-                println!(
-                    "Saved branch handoff note to {} (untracked by Git).",
-                    p.display()
-                );
-            }
-            Ok(0)
-        }
-
-        "notes" | "mem" => {
-            let act = rest.first().map(String::as_str).unwrap_or("list");
-            match act {
-                "add" => {
-                    let title = rest.get(1).context("Usage: cm notes add <title> <body>")?;
-                    let body = if rest.len() > 2 {
-                        rest[2..].join(" ")
-                    } else {
-                        title.clone()
-                    };
-                    let n = add_note(&cm_home, &ws_root, title, &body)?;
-                    println!("Saved note `{}`: {}", n.id, n.title);
-                }
-                "find" | "search" => {
-                    let q = rest.get(1).map(String::as_str);
-                    let hits = find_notes(&cm_home, q);
-                    if hits.is_empty() {
-                        println!("No matching notes.");
-                    } else {
-                        for n in hits {
-                            println!("  • [{}] {} — {}", n.id, n.title, n.body);
-                        }
-                    }
-                }
-                _ => {
-                    let hits = find_notes(&cm_home, None);
-                    if hits.is_empty() {
-                        println!("No notes recorded yet (`cm notes add \"title\" \"decision\"`).");
-                    } else {
-                        for n in hits {
-                            println!("  • [{}] {} — {}", n.id, n.title, n.body);
-                        }
-                    }
-                }
+                let (p, text) = write_pin_note(&ws_root, &rest.join(" "))?;
+                println!("Pinned `{text}` to {} (untracked by Git).", p.display());
             }
             Ok(0)
         }

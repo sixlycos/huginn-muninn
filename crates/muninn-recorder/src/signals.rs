@@ -20,6 +20,7 @@ use crate::ledger::{
 
 const DENY_REASON_MAX_CHARS: usize = 400;
 const BLACKBOX_MAX_CHARS: usize = 600;
+const PIN_MAX_CHARS: usize = 120;
 const FAILURE_LINE_MAX_CHARS: usize = 200;
 const FAILURE_TTL_SECS: i64 = 24 * 3600;
 const WALL_HIT_WINDOW_SECS: i64 = 20 * 60;
@@ -622,6 +623,71 @@ pub fn check_sibling_worktree_reminder(
 }
 
 // ============================================================================
+// 5.1 Branch-scoped one-liner pin (`muninn pin "<one-liner>"`, <= 120 chars)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PinRecord {
+    pub branch: String,
+    pub text: String,
+    pub at: i64,
+}
+
+fn pin_file_path(repo: &GitRepoPaths) -> PathBuf {
+    crate::ledger::muninn_dir(repo).join("pin.json")
+}
+
+/// Write a single-line branch-scoped pin (<= 120 chars) into `<git-dir>/muninn/pin.json`.
+pub fn write_branch_pin(repo: &GitRepoPaths, raw_text: &str) -> anyhow::Result<(PathBuf, String)> {
+    let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        anyhow::bail!("Pin note cannot be empty (use `cm pin --clear` to clear).");
+    }
+    let text = truncate_chars(&collapsed, PIN_MAX_CHARS);
+    let (_, branch_raw) = read_head_and_branch(repo);
+    let branch = if branch_raw.is_empty() {
+        "HEAD".to_string()
+    } else {
+        branch_raw
+    };
+    let rec = PinRecord {
+        branch,
+        text: text.clone(),
+        at: Utc::now().timestamp(),
+    };
+    let path = pin_file_path(repo);
+    crate::ledger::atomic_write_bytes(&path, &serde_json::to_vec(&rec)?)?;
+    Ok((path, text))
+}
+
+/// Read the active branch pin ONLY when it matches the current Git branch (<= 120 chars).
+pub fn read_active_pin(repo: &GitRepoPaths) -> Option<String> {
+    let raw = fs::read_to_string(pin_file_path(repo)).ok()?;
+    let rec: PinRecord = serde_json::from_str(&raw).ok()?;
+    let (_, cur_branch_raw) = read_head_and_branch(repo);
+    let cur_branch = if cur_branch_raw.is_empty() {
+        "HEAD"
+    } else {
+        cur_branch_raw.as_str()
+    };
+    if rec.branch != cur_branch {
+        return None;
+    }
+    let clean = rec.text.trim();
+    (!clean.is_empty()).then(|| truncate_chars(clean, PIN_MAX_CHARS))
+}
+
+/// Clear the active branch pin file if present.
+pub fn clear_branch_pin(repo: &GitRepoPaths) -> anyhow::Result<bool> {
+    let path = pin_file_path(repo);
+    if path.is_file() {
+        fs::remove_file(&path)?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+// ============================================================================
 // 3.4 New-session blackbox (<= 600 chars, clean branch = None / `{}`)
 // ============================================================================
 
@@ -751,19 +817,22 @@ pub fn build_session_blackbox(
         .map(|(_, harness, rel)| format!("{rel} ({harness})"))
         .collect();
 
-    assemble_blackbox(top_ext, top_fail, top_recent)
+    let active_pin = read_active_pin(repo);
+    assemble_blackbox(active_pin, top_ext, top_fail, top_recent)
 }
 
 fn assemble_blackbox(
+    active_pin: Option<String>,
     top_ext: Vec<String>,
     top_fail: Option<String>,
     top_recent: Vec<String>,
 ) -> Option<String> {
-    if top_ext.is_empty() && top_fail.is_none() && top_recent.is_empty() {
+    if active_pin.is_none() && top_ext.is_empty() && top_fail.is_none() && top_recent.is_empty() {
         return None;
     }
 
-    // Assemble in strict priority order within BLACKBOX_MAX_CHARS (<= 600 chars)
+    // Assemble in strict priority order within BLACKBOX_MAX_CHARS (<= 600 chars):
+    // Pin (highest) -> External hunks (<= 3) -> Active failure (<= 1) -> Uncommitted AI edits (<= 5)
     let header = "[Muninn Workspace State]";
     let mut lines: Vec<String> = vec![header.to_string()];
     let mut current_len = header.chars().count();
@@ -783,6 +852,10 @@ fn assemble_blackbox(
         }
         false
     };
+
+    if let Some(pin) = active_pin {
+        let _ = push_line(format!("- Pin: {pin}"), 16);
+    }
 
     for ext in top_ext {
         if !push_line(ext, 24) {
@@ -1018,7 +1091,8 @@ pub fn collect_worktree_status(
         .take(5)
         .map(|(_, harness, rel)| format!("{rel} ({harness})"))
         .collect();
-    let blackbox_preview = assemble_blackbox(top_ext, top_fail, top_recent);
+    let active_pin = read_active_pin(repo);
+    let blackbox_preview = assemble_blackbox(active_pin, top_ext, top_fail, top_recent);
 
     WorktreeStatusReport {
         schema_version: 1,
