@@ -612,7 +612,7 @@ pub fn handle_hook_command_full(
                     checked_rels.join(", ")
                 };
                 let multi_file = checked_rels.len() > 1;
-                lines.push(format!("[cm Instant Check · {header_target}]"));
+                lines.push(format!("[muninn Instant Check · {header_target}]"));
                 for d in all_diags.iter().take(4) {
                     let fix = d
                         .suggest_fix

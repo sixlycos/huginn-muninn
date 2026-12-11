@@ -401,7 +401,7 @@ impl GateVerdict {
                 HarnessKind::Claude | HarnessKind::Codex => json!({}),
             };
         }
-        let msg = format!("[cm] {}", self.reason);
+        let msg = format!("[muninn] {}", self.reason);
         match harness {
             HarnessKind::Antigravity => json!({
                 "decision": "deny",
