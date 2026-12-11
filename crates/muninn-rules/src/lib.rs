@@ -55,4 +55,73 @@ mod tests {
         assert_eq!(diags[0].code, "win-sqlite-no-os-replace");
         assert_eq!(diags[0].line, 2);
     }
+
+    #[test]
+    fn loads_legacy_cm_rules_without_auto_migrating_and_prefers_muninn_overrides() {
+        let user_home = TempDir::new().unwrap();
+        let legacy_home = user_home.path().join(".cm");
+        let muninn_home = user_home.path().join(".muninn");
+        std::fs::create_dir_all(&legacy_home).unwrap();
+        std::fs::write(
+            legacy_home.join("rules.toml"),
+            r#"
+[[rules]]
+id = "legacy-global-rule"
+languages = ["typescript"]
+pattern = "legacyDanger($$$)"
+message = "from legacy global ~/.cm"
+"#,
+        )
+        .unwrap();
+
+        let repo = TempDir::new().unwrap();
+        std::fs::create_dir_all(repo.path().join(".cm")).unwrap();
+        std::fs::write(
+            repo.path().join(".cm/rules.toml"),
+            r#"
+[[rules]]
+id = "project-shared-rule"
+languages = ["typescript"]
+pattern = "badCall($$$)"
+message = "from legacy project .cm"
+"#,
+        )
+        .unwrap();
+
+        let rules1 = load_effective_rules(&muninn_home, Some(repo.path()));
+        assert!(
+            !muninn_home.exists(),
+            "reading legacy ~/.cm/rules.toml must NOT auto-create or migrate ~/.muninn"
+        );
+        assert!(rules1.iter().any(|r| r.id == "legacy-global-rule"));
+        assert_eq!(
+            rules1
+                .iter()
+                .find(|r| r.id == "project-shared-rule")
+                .map(|r| r.message.as_str()),
+            Some("from legacy project .cm")
+        );
+
+        // New `.muninn/rules.toml` overrides legacy `.cm/rules.toml` for the same rule id
+        std::fs::create_dir_all(repo.path().join(".muninn")).unwrap();
+        std::fs::write(
+            repo.path().join(".muninn/rules.toml"),
+            r#"
+[[rules]]
+id = "project-shared-rule"
+languages = ["typescript"]
+pattern = "badCall($$$)"
+message = "from new project .muninn"
+"#,
+        )
+        .unwrap();
+        let rules2 = load_effective_rules(&muninn_home, Some(repo.path()));
+        assert_eq!(
+            rules2
+                .iter()
+                .find(|r| r.id == "project-shared-rule")
+                .map(|r| r.message.as_str()),
+            Some("from new project .muninn")
+        );
+    }
 }

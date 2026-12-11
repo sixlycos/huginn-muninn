@@ -43,19 +43,29 @@ pub fn resolve_git_toplevel_and_gitdir(cwd: &Path) -> Option<(PathBuf, PathBuf)>
 }
 
 fn timeline_file(git_dir: &Path) -> PathBuf {
+    git_dir.join("muninn").join("timeline.json")
+}
+
+fn legacy_timeline_file(git_dir: &Path) -> PathBuf {
     git_dir.join("cm").join("timeline.json")
 }
 
 fn load_state(git_dir: &Path) -> TimelineState {
-    fs::read_to_string(timeline_file(git_dir))
+    let primary = timeline_file(git_dir);
+    let path = if primary.is_file() {
+        primary
+    } else {
+        legacy_timeline_file(git_dir)
+    };
+    fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default()
 }
 
 fn save_state(git_dir: &Path, state: &TimelineState) -> Result<()> {
-    let cm_dir = git_dir.join("cm");
-    fs::create_dir_all(&cm_dir)?;
+    let state_dir = git_dir.join("muninn");
+    fs::create_dir_all(&state_dir)?;
     fs::write(timeline_file(git_dir), serde_json::to_string_pretty(state)?)?;
     Ok(())
 }
@@ -105,9 +115,9 @@ fn capture_working_tree_commit(
     label: &str,
     max_untracked_bytes: Option<u64>,
 ) -> Result<CaptureResult> {
-    let cm_dir = git_dir.join("cm");
-    fs::create_dir_all(&cm_dir)?;
-    let temp_index = cm_dir.join("temp.index");
+    let state_dir = git_dir.join("muninn");
+    fs::create_dir_all(&state_dir)?;
+    let temp_index = state_dir.join("temp.index");
     let real_index = git_dir.join("index");
     if real_index.is_file() {
         let _ = fs::copy(&real_index, &temp_index);
@@ -241,7 +251,7 @@ fn capture_working_tree_commit(
     }
     let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
 
-    // Wrap tree in a parentless commit under `refs/cm/checkpoints/<seq>` so `git fsck` is 100% happy,
+    // Wrap tree in a parentless commit under `refs/muninn/checkpoints/<seq>` so `git fsck` is 100% happy,
     // `git gc` preserves blobs, and `git log` / `git branch` remain completely untouched!
     let commit_out = Command::new("git")
         .args([
@@ -250,12 +260,12 @@ fn capture_working_tree_commit(
             "commit-tree",
             &tree_oid,
             "-m",
-            &format!("cm-checkpoint-{seq}: {label}"),
+            &format!("muninn-checkpoint-{seq}: {label}"),
         ])
-        .env("GIT_AUTHOR_NAME", "cm-timeline")
-        .env("GIT_AUTHOR_EMAIL", "cm@localhost")
-        .env("GIT_COMMITTER_NAME", "cm-timeline")
-        .env("GIT_COMMITTER_EMAIL", "cm@localhost")
+        .env("GIT_AUTHOR_NAME", "muninn-timeline")
+        .env("GIT_AUTHOR_EMAIL", "muninn@localhost")
+        .env("GIT_COMMITTER_NAME", "muninn-timeline")
+        .env("GIT_COMMITTER_EMAIL", "muninn@localhost")
         .output()?;
     if commit_out.status.success() {
         let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
@@ -266,7 +276,7 @@ fn capture_working_tree_commit(
                 "-C",
                 &repo_top.to_string_lossy(),
                 "update-ref",
-                &format!("refs/cm/checkpoints/{seq}"),
+                &format!("refs/muninn/checkpoints/{seq}"),
                 &commit_oid,
             ])
             .output();
@@ -322,15 +332,17 @@ fn create_checkpoint_internal(
     if state.checkpoints.len() > MAX_CHECKPOINTS {
         let drain_count = state.checkpoints.len() - MAX_CHECKPOINTS;
         for old in state.checkpoints.drain(..drain_count) {
-            let _ = Command::new("git")
-                .args([
-                    "-C",
-                    &repo_top.to_string_lossy(),
-                    "update-ref",
-                    "-d",
-                    &format!("refs/cm/checkpoints/{}", old.seq),
-                ])
-                .output();
+            for prefix in ["refs/muninn/checkpoints", "refs/cm/checkpoints"] {
+                let _ = Command::new("git")
+                    .args([
+                        "-C",
+                        &repo_top.to_string_lossy(),
+                        "update-ref",
+                        "-d",
+                        &format!("{prefix}/{}", old.seq),
+                    ])
+                    .output();
+            }
         }
     }
 
@@ -404,7 +416,9 @@ fn restore_working_tree_to_oid(
     let target_files = parse_nul_paths(&tgt_ls.stdout);
 
     // 3. Checkout target tree files into working directory via temporary index (leaves user's real staging index clean!)
-    let temp_restore_idx = git_dir.join("cm").join("restore.index");
+    let state_dir = git_dir.join("muninn");
+    let _ = fs::create_dir_all(&state_dir);
+    let temp_restore_idx = state_dir.join("restore.index");
     let _ = fs::remove_file(&temp_restore_idx);
 
     let read_out = Command::new("git")
@@ -533,7 +547,7 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         tree_oid: cur.tree_oid,
         created_at: Utc::now().timestamp(),
         source: "auto-redo-guard".to_string(),
-        label: "Working state before `cm undo`".to_string(),
+        label: "Working state before `muninn undo`".to_string(),
         changed_files: cur.changed,
         untracked_files: cur.untracked,
         skipped_large_untracked: cur.skipped_large_untracked,

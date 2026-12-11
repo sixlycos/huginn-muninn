@@ -140,6 +140,7 @@ impl PolyglotGraph {
                     | "venv"
                     | "__pycache__"
                     | ".cm"
+                    | ".muninn"
                     | ".raven"
             ) {
                 continue;

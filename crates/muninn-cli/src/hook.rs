@@ -173,7 +173,7 @@ fn resolve_session_key(ev: &NormalizedEvent) -> String {
 
 fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
     if let Some(repo) = discover_git_repo(dir) {
-        return repo.git_dir.join("cm").join("agy_feedback.txt");
+        return repo.git_dir.join("muninn").join("agy_feedback.txt");
     }
     let tag = &blake3::hash(canon_path(dir).as_bytes()).to_hex()[..16];
     cm_home
@@ -182,7 +182,7 @@ fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
 }
 
 fn should_deliver_handoff(git_dir: &Path, session_key: &str, content_hash: &str) -> bool {
-    let state_path = git_dir.join("cm").join("delivered.json");
+    let state_path = git_dir.join("muninn").join("pin_delivered.json");
     let mut state: DeliveredState = fs::read_to_string(&state_path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -1178,7 +1178,10 @@ mod tests {
             "Repo X state must not suppress Repo Y pin, got: {r_y}"
         );
 
-        assert!(repo_x.path().join(".git/cm/delivered.json").is_file());
+        assert!(repo_x
+            .path()
+            .join(".git/muninn/pin_delivered.json")
+            .is_file());
         assert!(!cm_home.path().join("state/last_handoff_hash.txt").exists());
     }
 
@@ -1215,8 +1218,8 @@ mod tests {
         );
 
         assert!(
-            repo_x.path().join(".git/cm/agy_feedback.txt").is_file(),
-            "AGY feedback must be stored under repo X's `<git-dir>/cm/agy_feedback.txt`"
+            repo_x.path().join(".git/muninn/agy_feedback.txt").is_file(),
+            "AGY feedback must be stored under repo X's `<git-dir>/muninn/agy_feedback.txt`"
         );
 
         // PreInvocation in repo Y MUST NOT receive repo X's feedback!

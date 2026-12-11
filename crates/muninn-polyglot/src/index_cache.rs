@@ -195,6 +195,7 @@ fn walk_all_source_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf
                 | "vendor"
                 | "__pycache__"
                 | ".cm"
+                | ".muninn"
                 | ".raven"
         ) {
             continue;

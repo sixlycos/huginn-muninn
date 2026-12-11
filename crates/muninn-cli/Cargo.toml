@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 description.workspace = true
+default-run = "muninn"
+
+[[bin]]
+name = "muninn"
+path = "src/bin/muninn.rs"
 
 [[bin]]
 name = "cm"
-path = "src/main.rs"
+path = "src/bin/cm.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -15,9 +20,9 @@ blake3.workspace = true
 chrono.workspace = true
 muninn-polyglot = { path = "../muninn-polyglot" }
 muninn-protocol = { path = "../muninn-protocol" }
+muninn-recorder = { path = "../muninn-recorder" }
 muninn-rules = { path = "../muninn-rules" }
 muninn-timeline = { path = "../muninn-timeline" }
-muninn-recorder = { path = "../muninn-recorder" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

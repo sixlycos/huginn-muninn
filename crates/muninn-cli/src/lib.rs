@@ -17,7 +17,8 @@ use muninn_polyglot::graph::PolyglotGraph;
 use muninn_polyglot::index_cache::build_or_refresh_full_index;
 use muninn_polyglot::languages::BuiltinLang;
 use muninn_protocol::{
-    resolve_cm_home, resolve_user_home, CallerBreak, DiagSeverity, DiagnosticItem,
+    resolve_legacy_cm_home, resolve_muninn_home, resolve_user_home, CallerBreak, DiagSeverity,
+    DiagnosticItem,
 };
 use muninn_recorder::git_store::discover_git_repo;
 use muninn_recorder::ledger::{redo_file_edit, undo_file_edit, UndoLedger};
@@ -31,32 +32,44 @@ use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
 use crate::status::{build_worktree_status, format_worktree_status_human};
 
+pub const CM_ALIAS_DEPRECATION_MSG: &str =
+    "cm is renamed to muninn; this alias will be removed in v4.1";
+
+pub fn should_emit_cm_alias_warning(arg0: &str) -> bool {
+    let base = arg0
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(arg0)
+        .to_ascii_lowercase();
+    matches!(base.as_str(), "cm" | "cm.exe")
+}
+
 fn print_help() {
     println!(
-        "cm v{} — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot caller checks & undo/redo
+        "muninn v{} — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot caller checks & undo/redo
 
 USAGE:
-  cm <command> [options]
+  muninn <command> [options]
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
-  cm init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
-  cm init [--claude|--codex|--antigravity|--project-rules]
-  cm uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
-  cm doctor                    Verify local Git, rules, and environment health
+  muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
+  muninn init [--claude|--codex|--antigravity|--project-rules]
+  muninn uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
+  muninn doctor                    Verify local Git, rules, legacy ~/.cm hints & environment health
 
 DAILY DEVELOPMENT & INSTANT UNDO:
-  cm brief [paths...]          Polyglot sub-project map, exports, proven callers & pinned note
-  cm status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
-  cm check [files...] [--fast] Run rule checks, caller checks & sub-project checks
-  cm undo [steps|cp-id]        Revert working tree / per-file blob ledger (auto-saves live edits onto redo stack)
-  cm redo                      Restore working tree state saved before `cm undo`
-  cm checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
-  cm timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
+  muninn brief [paths...]          Polyglot sub-project map, exports, proven callers & pinned note
+  muninn status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
+  muninn check [files...] [--fast] Run rule checks, caller checks & sub-project checks
+  muninn undo [steps|cp-id]        Revert working tree / per-file blob ledger (auto-saves live edits onto redo stack)
+  muninn redo                      Restore working tree state saved before `muninn undo`
+  muninn checkpoint [label]        Record an explicit zero-copy Git working-tree checkpoint
+  muninn timeline                  List recorded checkpoints and redo stack (`git log` stays clean)
 
 RULES, LANGUAGES & BRANCH PIN:
-  cm rules <list|stats>
-  cm lang <list|detected|add <name>>
-  cm pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox",
+  muninn rules <list|stats>
+  muninn lang <list|detected|add <name>>
+  muninn pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -93,7 +106,11 @@ fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
             .unwrap_or(raw_rel)
             .trim_matches('"')
             .replace('\\', "/");
-        if !rel.starts_with(".cm/") && !rel.starts_with(".raven/") && !rel.is_empty() {
+        if !rel.starts_with(".muninn/")
+            && !rel.starts_with(".cm/")
+            && !rel.starts_with(".raven/")
+            && !rel.is_empty()
+        {
             files.push(rel);
         }
     }
@@ -233,7 +250,7 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
-        println!("cm {}", env!("CARGO_PKG_VERSION"));
+        println!("muninn {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
 
@@ -243,7 +260,8 @@ fn run() -> Result<i32> {
         .as_ref()
         .map(|r| r.repo_top.clone())
         .unwrap_or_else(|| cwd.clone());
-    let cm_home = resolve_cm_home();
+    let muninn_home = resolve_muninn_home();
+    let legacy_cm_home = resolve_legacy_cm_home();
     let user_home = resolve_user_home();
 
     let sub = args[0].as_str();
@@ -282,7 +300,7 @@ fn run() -> Result<i32> {
             }
             let mut raw = Vec::new();
             let _ = io::stdin().read_to_end(&mut raw);
-            let resp = handle_hook_command_full(harness, &explicit_ev, &raw, &cwd, &cm_home);
+            let resp = handle_hook_command_full(harness, &explicit_ev, &raw, &cwd, &muninn_home);
             if let Some(err_msg) = resp.stderr {
                 eprintln!("{err_msg}");
             }
@@ -313,7 +331,7 @@ fn run() -> Result<i32> {
                             let paths: Vec<&str> =
                                 batch.files.iter().map(|f| f.rel_path.as_str()).collect();
                             println!(
-                                "Restored {} ({}: {}) — live edits saved onto `cm redo` stack.",
+                                "Restored {} ({}: {}) — live edits saved onto `muninn redo` stack.",
                                 batch.id,
                                 batch.label,
                                 paths.join(", ")
@@ -326,7 +344,7 @@ fn run() -> Result<i32> {
             if !handled_per_file {
                 let cp = undo(&ws_root, target)?;
                 println!(
-                    "Restored {} ({}) — live uncommitted edits saved onto `cm redo` stack.",
+                    "Restored {} ({}) — live uncommitted edits saved onto `muninn redo` stack.",
                     cp.id, cp.label
                 );
                 if !cp.skipped_large_untracked.is_empty() {
@@ -497,7 +515,7 @@ fn run() -> Result<i32> {
             }
 
             println!(
-                "cm Brief · {} (branch `{branch}`)",
+                "muninn Brief · {} (branch `{branch}`)",
                 graph.report.workspace_root
             );
             println!(
@@ -570,7 +588,7 @@ fn run() -> Result<i32> {
             let res = execute_checks(
                 &ws_root,
                 git_repo.as_ref().map(|r| r.git_dir.as_path()),
-                &cm_home,
+                &muninn_home,
                 &files,
                 fast,
             );
@@ -587,7 +605,7 @@ fn run() -> Result<i32> {
                 );
             } else {
                 println!(
-                    "cm check: {} ({} file(s) inspected)",
+                    "muninn check: {} ({} file(s) inspected)",
                     if res.ok { "PASS" } else { "FAIL" },
                     res.touched_files.len()
                 );
@@ -634,7 +652,7 @@ fn run() -> Result<i32> {
             let act = rest.first().map(String::as_str).unwrap_or("list");
             match act {
                 "list" => {
-                    let rules = load_effective_rules(&cm_home, Some(&ws_root));
+                    let rules = load_effective_rules(&muninn_home, Some(&ws_root));
                     println!("Active rules ({}):", rules.len());
                     for r in rules {
                         let langs = if r.languages.is_empty() {
@@ -650,17 +668,17 @@ fn run() -> Result<i32> {
                 }
                 "sync" => {
                     if !rest.iter().any(|a| a == "--quiet") {
-                        let rules = load_effective_rules(&cm_home, Some(&ws_root));
+                        let rules = load_effective_rules(&muninn_home, Some(&ws_root));
                         println!("Rules synced ({} active).", rules.len());
                     }
                 }
                 "stats" => {
-                    let rules = load_effective_rules(&cm_home, Some(&ws_root));
+                    let rules = load_effective_rules(&muninn_home, Some(&ws_root));
                     println!(
-                        "cm Rules: {} active | global: {} | project: {}",
+                        "muninn Rules: {} active | global: {} | project: {}",
                         rules.len(),
-                        cm_home.join("rules.toml").display(),
-                        ws_root.join(".cm/rules.toml").display()
+                        muninn_home.join("rules.toml").display(),
+                        ws_root.join(".muninn/rules.toml").display()
                     );
                 }
                 other => bail!("Unknown rules subcommand `{other}`"),
@@ -687,11 +705,11 @@ fn run() -> Result<i32> {
                     );
                 }
                 "add" => {
-                    let name = rest.get(1).context("Usage: cm lang add <language>")?;
-                    let gdir = cm_home.join("grammars");
+                    let name = rest.get(1).context("Usage: muninn lang add <language>")?;
+                    let gdir = muninn_home.join("grammars");
                     fs::create_dir_all(&gdir)?;
                     println!(
-                        "Prepared local grammar plugin directory `{}` for `{name}`.\nNote: `cm` hooks never make background network calls; place prebuilt `tree-sitter-{name}` shared library in `{}` or use `.cm/rules.toml` regex rules immediately.",
+                        "Prepared local grammar plugin directory `{}` for `{name}`.\nNote: `muninn` hooks never make background network calls; place prebuilt `tree-sitter-{name}` shared library in `{}` or use `.muninn/rules.toml` regex rules immediately.",
                         gdir.display(),
                         gdir.display()
                     );
@@ -699,7 +717,7 @@ fn run() -> Result<i32> {
                 _ => {
                     println!("Built-in static Tree-sitter languages (zero-config, zero-download):");
                     println!("  typescript, tsx, javascript, vue/svelte/astro (<script>), python, go, rust");
-                    println!("\nExtended / plugin-directory languages (`cm lang add <name>` -> ~/.cm/grammars):");
+                    println!("\nExtended / plugin-directory languages (`muninn lang add <name>` -> ~/.muninn/grammars):");
                     println!("  c, cpp, java, csharp, kotlin, swift, dart, ruby, php, zig, solidity, lua, elixir, scala, haskell, ocaml, gleam, nim, clojure, erlang, r, julia, sql, graphql, protobuf, toml, yaml, dockerfile, terraform, nix, powershell, shell, css, scss, html");
                 }
             }
@@ -736,30 +754,67 @@ fn run() -> Result<i32> {
                 .arg("--version")
                 .output()
                 .is_ok_and(|o| o.status.success());
-            let rules = load_effective_rules(&cm_home, Some(&ws_root));
-            println!("cm doctor v{}:", env!("CARGO_PKG_VERSION"));
-            println!("  • Binary        : single pure-Rust executable (0 Python, 0 resident daemon, 100% offline)");
             println!(
-                "  • Git CLI       : {}",
-                if git_ok { "OK" } else { "MISSING" }
+                "{}",
+                format_doctor_report(&ws_root, &muninn_home, &legacy_cm_home, git_ok)
             );
-            println!("  • Global Home   : {}", cm_home.display());
-            println!("  • Active Rules  : {}", rules.len());
             Ok(if git_ok { 0 } else { 1 })
         }
 
         other => {
-            eprintln!("Unknown command `{other}`. Run `cm --help` for usage.");
+            eprintln!("Unknown command `{other}`. Run `muninn --help` for usage.");
             Ok(1)
         }
     }
 }
 
-fn main() {
+pub fn format_doctor_report(
+    ws_root: &Path,
+    muninn_home: &Path,
+    legacy_cm_home: &Path,
+    git_ok: bool,
+) -> String {
+    let rules = load_effective_rules(muninn_home, Some(ws_root));
+    let mut lines = vec![
+        format!("muninn doctor v{}:", env!("CARGO_PKG_VERSION")),
+        "  • Binary        : single pure-Rust executable (0 Python, 0 resident daemon, 100% offline)"
+            .to_string(),
+        format!(
+            "  • Git CLI       : {}",
+            if git_ok { "OK" } else { "MISSING" }
+        ),
+        format!("  • Global Home   : {}", muninn_home.display()),
+        format!("  • Active Rules  : {}", rules.len()),
+    ];
+    if legacy_cm_home != muninn_home && legacy_cm_home.exists() {
+        lines.push(format!(
+            "  • Legacy Home   : {} detected (read-compatible, not auto-migrated; move rules/grammars to {} when ready)",
+            legacy_cm_home.display(),
+            muninn_home.display()
+        ));
+    }
+    let legacy_proj = ws_root.join(".cm").join("rules.toml");
+    let new_proj = ws_root.join(".muninn").join("rules.toml");
+    if legacy_proj.is_file() && !new_proj.is_file() {
+        lines.push(format!(
+            "  • Legacy Rules  : {} detected (read-compatible; move to {} when ready)",
+            legacy_proj.display(),
+            new_proj.display()
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn cli_main() -> ! {
+    if let Some(arg0) = env::args().next() {
+        if should_emit_cm_alias_warning(&arg0) {
+            eprintln!("{CM_ALIAS_DEPRECATION_MSG}");
+        }
+    }
     match run() {
         Ok(code) => process::exit(code),
         Err(err) => {
-            eprintln!("cm error: {err:#}");
+            eprintln!("muninn error: {err:#}");
             process::exit(1);
         }
     }

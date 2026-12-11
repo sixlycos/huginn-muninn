@@ -24,6 +24,7 @@ const IGNORED_DIRS: &[&str] = &[
     "vendor",
     "__pycache__",
     ".cm",
+    ".muninn",
     ".raven",
 ];
 

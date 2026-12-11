@@ -27,16 +27,16 @@ pub fn detect_installed_ades(cwd: &Path, user_home: &Path) -> Vec<(&'static str,
     if user_home.join(".claude").exists() || cwd.join(".claude").exists() {
         found.push((
             "Claude Code",
-            "Opt-in Hook via `cm init --claude`".to_string(),
+            "Opt-in Hook via `muninn init --claude`".to_string(),
         ));
     }
     if user_home.join(".codex").exists() || cwd.join(".codex").exists() {
-        found.push(("Codex", "Opt-in Hook via `cm init --codex`".to_string()));
+        found.push(("Codex", "Opt-in Hook via `muninn init --codex`".to_string()));
     }
     if user_home.join(".gemini/config").exists() || cwd.join(".agents").exists() {
         found.push((
             "Antigravity",
-            "Opt-in Hook via `cm init --antigravity`".to_string(),
+            "Opt-in Hook via `muninn init --antigravity`".to_string(),
         ));
     }
     found
@@ -46,30 +46,50 @@ fn backup_file_once(path: &Path) -> Result<Option<PathBuf>> {
     if !path.is_file() {
         return Ok(None);
     }
-    let bak = PathBuf::from(format!("{}.cm.bak", path.display()));
-    if !bak.exists() {
-        fs::copy(path, &bak)?;
+    let muninn_bak = PathBuf::from(format!("{}.muninn.bak", path.display()));
+    let legacy_bak = PathBuf::from(format!("{}.cm.bak", path.display()));
+    if muninn_bak.exists() {
+        return Ok(Some(muninn_bak));
     }
-    Ok(Some(bak))
+    if legacy_bak.exists() {
+        return Ok(Some(legacy_bak));
+    }
+    fs::copy(path, &muninn_bak)?;
+    Ok(Some(muninn_bak))
 }
 
-fn current_cm_command_str() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| "cm".to_string())
+fn current_muninn_command_str() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        let base = exe
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(base.as_str(), "muninn" | "muninn.exe") {
+            return exe.to_string_lossy().replace('\\', "/");
+        }
+        if let Some(dir) = exe.parent() {
+            for candidate in ["muninn.exe", "muninn"] {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    return p.to_string_lossy().replace('\\', "/");
+                }
+            }
+        }
+    }
+    "muninn".to_string()
 }
 
-/// Strictly non-invasive `cm init`:
+/// Strictly non-invasive `muninn init`:
 /// - With NO flags: 100% read-only! Auto-senses polyglot repo layout + installed ADEs and prints explicit opt-in commands.
-/// - With explicit flags: writes ONLY the requested integration after creating a `.cm.bak` backup.
+/// - With explicit flags: writes ONLY the requested integration after creating a `.muninn.bak` backup.
 pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<String> {
     let scan = scan_workspace_topology(cwd);
     let ades = detect_installed_ades(cwd, user_home);
     let mut out = Vec::new();
 
     out.push(format!(
-        "cm v{} — Workspace Auto-Sensing",
+        "muninn v{} — Workspace Auto-Sensing",
         env!("CARGO_PKG_VERSION")
     ));
     out.push(format!("  Root: {}", scan.workspace_root));
@@ -95,7 +115,7 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
     ));
     if !scan.extended_languages_found.is_empty() {
         out.push(format!(
-            "  Extended languages detected: {} (run `cm lang list` for details)",
+            "  Extended languages detected: {} (run `muninn lang list` for details)",
             scan.extended_languages_found.join(", ")
         ));
     }
@@ -120,7 +140,7 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
             if !suggested_flags.is_empty() {
                 out.push(String::new());
                 out.push(format!(
-                    "  Suggested copy-paste setup: cm init {}",
+                    "  Suggested copy-paste setup: muninn init {}",
                     suggested_flags.join(" ")
                 ));
             }
@@ -128,29 +148,36 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
         out.push(String::new());
         out.push("Choose explicitly what you want to enable:".to_string());
         out.push(
-            "  cm init --project-rules   Create `.cm/rules.toml` starter template in this repo"
+            "  muninn init --project-rules   Create `.muninn/rules.toml` starter template in this repo"
                 .to_string(),
         );
-        out.push("  cm init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .cm.bak)".to_string());
-        out.push("  cm init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .cm.bak)".to_string());
-        out.push("  cm init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .cm.bak)".to_string());
+        out.push("  muninn init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .muninn.bak)".to_string());
+        out.push("  muninn init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .muninn.bak)".to_string());
+        out.push("  muninn init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .muninn.bak)".to_string());
         return Ok(out.join("\n"));
     }
 
     out.push(String::new());
     out.push("Applied explicit integrations:".to_string());
-    let cm_bin = current_cm_command_str();
+    let muninn_bin = current_muninn_command_str();
 
     if opts.project_rules {
-        let rules_path = cwd.join(".cm").join("rules.toml");
+        let rules_path = cwd.join(".muninn").join("rules.toml");
+        let legacy_rules_path = cwd.join(".cm").join("rules.toml");
         if rules_path.exists() {
             out.push(format!(
                 "  • Skipped {} (already exists)",
                 rules_path.display()
             ));
+        } else if legacy_rules_path.exists() {
+            out.push(format!(
+                "  • Skipped {} (legacy {} already exists; move it when ready)",
+                rules_path.display(),
+                legacy_rules_path.display()
+            ));
         } else {
-            fs::create_dir_all(cwd.join(".cm"))?;
-            let starter = r#"# Project-level `cm` rules (shared with teammates via Git)
+            fs::create_dir_all(cwd.join(".muninn"))?;
+            let starter = r#"# Project-level `muninn` rules (shared with teammates via Git)
 # Pattern syntax: `$VAR` matches a single argument/identifier, `$$$` matches variadic arguments.
 # Comments in source code are masked via Tree-sitter AST so doc comments never trigger false positives.
 
@@ -172,7 +199,7 @@ disabled_rules = []
     }
 
     if opts.claude {
-        match install_harness_hook(user_home, "claude", &cm_bin)? {
+        match install_harness_hook(user_home, "claude", &muninn_bin)? {
             InstallOutcome::Installed(p) => out.push(format!(
                 "  • Registered Claude Code hooks in {}",
                 p.display()
@@ -181,7 +208,7 @@ disabled_rules = []
         }
     }
     if opts.codex {
-        match install_harness_hook(user_home, "codex", &cm_bin)? {
+        match install_harness_hook(user_home, "codex", &muninn_bin)? {
             InstallOutcome::Installed(p) => {
                 out.push(format!("  • Registered Codex hooks in {}", p.display()))
             }
@@ -189,7 +216,7 @@ disabled_rules = []
         }
     }
     if opts.antigravity {
-        match install_harness_hook(user_home, "antigravity", &cm_bin)? {
+        match install_harness_hook(user_home, "antigravity", &muninn_bin)? {
             InstallOutcome::Installed(p) => out.push(format!(
                 "  • Registered Antigravity hooks in {}",
                 p.display()
@@ -321,7 +348,7 @@ fn append_event_hook(root: &mut Value, event: &str, entry: Value) {
     }
 }
 
-fn strip_cm_from_legacy_agy_hooks_group(group: &mut Value) -> bool {
+fn strip_managed_hooks_from_event_map(group: &mut Value, harness: &str) -> bool {
     let Some(events_map) = group.as_object_mut() else {
         return false;
     };
@@ -335,14 +362,14 @@ fn strip_cm_from_legacy_agy_hooks_group(group: &mut Value) -> bool {
         for item in arr.iter_mut() {
             if let Some(sub_hooks) = item.get_mut("hooks").and_then(Value::as_array_mut) {
                 let sub_before = sub_hooks.len();
-                sub_hooks.retain(|h| !is_cm_or_muninn_hook_handler(h, "antigravity"));
+                sub_hooks.retain(|h| !is_cm_or_muninn_hook_handler(h, harness));
                 if sub_hooks.len() != sub_before {
                     changed = true;
                 }
             }
         }
         arr.retain(|item| {
-            if is_cm_or_muninn_hook_handler(item, "antigravity") {
+            if is_cm_or_muninn_hook_handler(item, harness) {
                 return false;
             }
             if let Some(sub_hooks) = item.get("hooks").and_then(Value::as_array) {
@@ -363,7 +390,11 @@ fn strip_cm_from_legacy_agy_hooks_group(group: &mut Value) -> bool {
     changed
 }
 
-fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result<InstallOutcome> {
+fn install_harness_hook(
+    user_home: &Path,
+    harness: &str,
+    muninn_bin: &str,
+) -> Result<InstallOutcome> {
     let cfg_path = match harness {
         "claude" => user_home.join(".claude").join("settings.json"),
         "codex" => user_home.join(".codex").join("hooks.json"),
@@ -394,7 +425,13 @@ fn install_harness_hook(user_home: &Path, harness: &str, cm_bin: &str) -> Result
     }
     let _ = backup_file_once(&cfg_path)?;
 
-    let cmd_for = |ev: &str| format!("\"{cm_bin}\" hook {harness} --event {ev}");
+    let cmd_for = |ev: &str| {
+        if muninn_bin == "muninn" {
+            format!("muninn hook {harness} --event {ev}")
+        } else {
+            format!("\"{muninn_bin}\" hook {harness} --event {ev}")
+        }
+    };
 
     if harness == "antigravity" {
         // Antigravity `hooks.json` uses named top-level hook groups that merge sequentially
@@ -479,22 +516,35 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
     let all = args.is_empty() || args.iter().any(|a| a == "--all");
     let mut actions = Vec::new();
 
-    for (flag, file) in [
-        ("--claude", home.join(".claude").join("settings.json")),
-        ("--codex", home.join(".codex").join("hooks.json")),
+    for (flag, harness, file) in [
+        (
+            "--claude",
+            "claude",
+            home.join(".claude").join("settings.json"),
+        ),
+        ("--codex", "codex", home.join(".codex").join("hooks.json")),
         (
             "--antigravity",
+            "antigravity",
             home.join(".gemini").join("config").join("hooks.json"),
         ),
     ] {
         if !all && !args.iter().any(|a| a == flag) {
             continue;
         }
-        let bak = PathBuf::from(format!("{}.cm.bak", file.display()));
-        if bak.is_file() {
+        let muninn_bak = PathBuf::from(format!("{}.muninn.bak", file.display()));
+        let legacy_bak = PathBuf::from(format!("{}.cm.bak", file.display()));
+        let active_bak = if muninn_bak.is_file() {
+            Some((muninn_bak, ".muninn.bak"))
+        } else if legacy_bak.is_file() {
+            Some((legacy_bak, ".cm.bak"))
+        } else {
+            None
+        };
+        if let Some((bak, label)) = active_bak {
             fs::copy(&bak, &file)?;
             let _ = fs::remove_file(&bak);
-            actions.push(format!("Restored {} from .cm.bak backup", file.display()));
+            actions.push(format!("Restored {} from {label} backup", file.display()));
             if flag == "--antigravity" {
                 if let Ok(raw) = fs::read_to_string(&file) {
                     if let Ok(val) = serde_json::from_str::<Value>(&raw) {
@@ -506,7 +556,7 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
                                     && value_invokes_cm_hook(gval, "antigravity")
                                 {
                                     actions.push(format!(
-                                        "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `cm init`.",
+                                        "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `muninn init`.",
                                         file.display()
                                     ));
                                 }
@@ -528,13 +578,13 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
                             ));
                         }
                         if let Some(legacy_hooks) = map.get_mut("hooks") {
-                            if strip_cm_from_legacy_agy_hooks_group(legacy_hooks) {
+                            if strip_managed_hooks_from_event_map(legacy_hooks, "antigravity") {
                                 modified = true;
                                 if legacy_hooks.as_object().is_some_and(|m| m.is_empty()) {
                                     map.remove("hooks");
                                 }
                                 actions.push(format!(
-                                    "Removed legacy v3.1 `hooks` cm entries from {}",
+                                    "Removed legacy v3.1 `hooks` cm/muninn entries from {}",
                                     file.display()
                                 ));
                             }
@@ -543,7 +593,30 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
                             if gname != "orca-status" && value_invokes_cm_hook(gval, "antigravity")
                             {
                                 actions.push(format!(
-                                    "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `cm init`.",
+                                    "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `muninn init`.",
+                                    file.display()
+                                ));
+                            }
+                        }
+                    }
+                    if modified {
+                        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
+                    }
+                }
+            }
+        } else if file.is_file() {
+            if let Ok(raw) = fs::read_to_string(&file) {
+                if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
+                    let mut modified = false;
+                    if let Some(map) = root.as_object_mut() {
+                        if let Some(hooks_obj) = map.get_mut("hooks") {
+                            if strip_managed_hooks_from_event_map(hooks_obj, harness) {
+                                modified = true;
+                                if hooks_obj.as_object().is_some_and(|m| m.is_empty()) {
+                                    map.remove("hooks");
+                                }
+                                actions.push(format!(
+                                    "Removed muninn/cm `{harness}` hook entries from {}",
                                     file.display()
                                 ));
                             }
@@ -569,7 +642,7 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
     }
 
     if actions.is_empty() {
-        Ok("Nothing to uninstall (no `.cm.bak` backups or managed hook groups found).".to_string())
+        Ok("Nothing to uninstall (no `.muninn.bak`/`.cm.bak` backups or managed hook entries found).".to_string())
     } else {
         Ok(actions.join("\n"))
     }
@@ -601,18 +674,20 @@ mod tests {
         let preview = run_init(ws.path(), home.path(), &InitOptions::default()).unwrap();
         assert!(preview.contains("Read-Only Preview (0 files modified)"));
         assert!(
-            preview.contains("Suggested copy-paste setup: cm init --claude --codex --antigravity"),
+            preview
+                .contains("Suggested copy-paste setup: muninn init --claude --codex --antigravity"),
             "read-only preview must suggest ONLY the 3 supported harnesses: {preview}"
         );
         assert!(!preview.contains("Cursor"));
         assert!(!preview.contains("Windsurf"));
+        assert!(!ws.path().join(".muninn").exists());
         assert!(!ws.path().join(".cm").exists());
         assert_eq!(
             std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
             r#"{"theme":"dark"}"#
         );
 
-        // 2. Explicit `--claude --project-rules` creates `.cm.bak` and can be cleanly uninstalled
+        // 2. Explicit `--claude --project-rules` creates `.muninn.bak` & `.muninn/rules.toml` and uninstalls cleanly
         let applied = run_init(
             ws.path(),
             home.path(),
@@ -624,8 +699,22 @@ mod tests {
         )
         .unwrap();
         assert!(applied.contains("Registered Claude Code hooks"));
-        assert!(ws.path().join(".cm/rules.toml").is_file());
-        assert!(home.path().join(".claude/settings.json.cm.bak").is_file());
+        assert!(ws.path().join(".muninn/rules.toml").is_file());
+        assert!(home
+            .path()
+            .join(".claude/settings.json.muninn.bak")
+            .is_file());
+        let claude_val: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(home.path().join(".claude/settings.json")).unwrap(),
+        )
+        .unwrap();
+        let pre_cmd = claude_val["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap_or("");
+        assert!(
+            pre_cmd.contains("muninn") && pre_cmd.contains("hook claude --event PreToolUse"),
+            "init --claude must register muninn hook commands, got: {pre_cmd}"
+        );
 
         run_uninstall(ws.path(), Some(home.path()), &["--claude".to_string()]).unwrap();
         assert_eq!(
@@ -729,7 +818,8 @@ mod tests {
             "AGY hooks.json must stay byte-for-byte identical when skipped"
         );
         assert!(
-            !agy_dir.join("hooks.json.cm.bak").exists(),
+            !agy_dir.join("hooks.json.muninn.bak").exists()
+                && !agy_dir.join("hooks.json.cm.bak").exists(),
             "must not create backup when skipping"
         );
 
@@ -847,5 +937,59 @@ mod tests {
             "Codex init must skip when already installed: {codex_out}"
         );
         assert_eq!(std::fs::read_to_string(&codex_file).unwrap(), codex_before);
+
+        // 5. Phase 5.2: uninstall --all WITHOUT .bak cleans legacy `cm hook claude` and `cm hook codex` entries
+        //    while preserving unrelated user hooks and settings!
+        let claude_mixed = serde_json::json!({
+            "theme": "dark",
+            "hooks": {
+                "PreToolUse": [
+                    {
+                        "matcher": ".*",
+                        "hooks": [
+                            { "type": "command", "command": "C:/Users/dev/.local/bin/cm.exe", "args": ["hook", "claude"] },
+                            { "type": "command", "command": "echo keep-user-hook" }
+                        ]
+                    }
+                ],
+                "PostToolUse": [
+                    {
+                        "matcher": ".*",
+                        "hooks": [
+                            { "type": "command", "command": "\"/usr/local/bin/cm\" hook claude --event PostToolUse" }
+                        ]
+                    }
+                ]
+            }
+        });
+        std::fs::write(
+            &claude_file,
+            serde_json::to_string_pretty(&claude_mixed).unwrap(),
+        )
+        .unwrap();
+        let uninst_legacy =
+            run_uninstall(ws.path(), Some(home.path()), &["--all".to_string()]).unwrap();
+        assert!(
+            uninst_legacy.contains("Removed muninn/cm `claude` hook entries"),
+            "expected claude legacy cm cleanup message, got: {uninst_legacy}"
+        );
+        assert!(
+            uninst_legacy.contains("Removed muninn/cm `codex` hook entries"),
+            "expected codex legacy cm cleanup message, got: {uninst_legacy}"
+        );
+        let claude_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_file).unwrap()).unwrap();
+        assert_eq!(claude_after["theme"], "dark");
+        assert!(claude_after["hooks"].get("PostToolUse").is_none());
+        assert_eq!(
+            claude_after["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "echo keep-user-hook"
+        );
+        let codex_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&codex_file).unwrap()).unwrap();
+        assert!(
+            codex_after.get("hooks").is_none(),
+            "codex legacy cm hook must be fully removed, got: {codex_after}"
+        );
     }
 }

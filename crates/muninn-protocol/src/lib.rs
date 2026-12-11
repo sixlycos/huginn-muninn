@@ -556,21 +556,32 @@ pub fn canon_path(raw: impl AsRef<Path>) -> String {
 }
 
 pub fn resolve_user_home() -> PathBuf {
-    env::var("CM_TEST_HOME")
+    env::var("MUNINN_TEST_HOME")
+        .or_else(|_| env::var("CM_TEST_HOME"))
         .or_else(|_| env::var("USERPROFILE"))
         .or_else(|_| env::var("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
-pub fn resolve_cm_home() -> PathBuf {
-    if let Ok(v) = env::var("CM_HOME") {
-        let t = v.trim();
-        if !t.is_empty() {
-            return PathBuf::from(t);
+pub fn resolve_muninn_home() -> PathBuf {
+    for var in ["MUNINN_HOME", "CM_HOME"] {
+        if let Ok(v) = env::var(var) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return PathBuf::from(t);
+            }
         }
     }
+    resolve_user_home().join(".muninn")
+}
+
+pub fn resolve_legacy_cm_home() -> PathBuf {
     resolve_user_home().join(".cm")
+}
+
+pub fn resolve_cm_home() -> PathBuf {
+    resolve_muninn_home()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

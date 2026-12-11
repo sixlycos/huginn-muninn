@@ -115,14 +115,29 @@ pub fn builtin_default_rules() -> Vec<RuleSpec> {
     ]
 }
 
-/// Merge built-in defaults + global `~/.cm/rules.toml` + optional repo `.cm/rules.toml`.
-pub fn load_effective_rules(cm_home: &Path, repo_root: Option<&Path>) -> Vec<RuleSpec> {
+/// Merge built-in defaults + legacy `~/.cm/rules.toml` (read-compatible, never auto-migrated)
+/// + global `~/.muninn/rules.toml` + legacy repo `.cm/rules.toml` + repo `.muninn/rules.toml`.
+pub fn load_effective_rules(muninn_home: &Path, repo_root: Option<&Path>) -> Vec<RuleSpec> {
     let mut disabled = HashSet::new();
     let mut by_id: Vec<RuleSpec> = builtin_default_rules();
 
-    let mut layer_paths = vec![cm_home.join("rules.toml")];
+    let mut layer_paths = Vec::new();
+    if muninn_home
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == ".muninn")
+    {
+        if let Some(parent) = muninn_home.parent() {
+            let legacy_global = parent.join(".cm").join("rules.toml");
+            if legacy_global.is_file() {
+                layer_paths.push(legacy_global);
+            }
+        }
+    }
+    layer_paths.push(muninn_home.join("rules.toml"));
     if let Some(root) = repo_root {
         layer_paths.push(root.join(".cm").join("rules.toml"));
+        layer_paths.push(root.join(".muninn").join("rules.toml"));
     }
 
     for p in layer_paths {

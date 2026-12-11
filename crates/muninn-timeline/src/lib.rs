@@ -216,7 +216,8 @@ mod tests {
         assert!(blob_out.stdout.starts_with(b"MOD!"));
 
         // Verify timeline.json persisted skipped_large_untracked
-        let timeline_json = std::fs::read_to_string(root.join(".git/cm/timeline.json")).unwrap();
+        let timeline_json =
+            std::fs::read_to_string(root.join(".git/muninn/timeline.json")).unwrap();
         assert!(timeline_json.contains("\"skipped_large_untracked\""));
         assert!(timeline_json.contains("big_dump.bin"));
 
