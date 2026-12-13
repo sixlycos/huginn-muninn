@@ -63,7 +63,11 @@ jobs:
         shell: pwsh
         run: |
           $zip = 'dist/muninn-windows-x86_64.zip'
-          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/muninn.exe', 'docs/START-HERE.txt', 'LICENSE' -DestinationPath $zip
+          $bin = (Resolve-Path 'target/${{ matrix.target }}/release/muninn.exe').Path
+          $demo = Join-Path $env:RUNNER_TEMP 'OPEN-ME.html'
+          & $bin demo --html $demo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Compress-Archive -LiteralPath $bin, $demo, 'docs/START-HERE.txt', 'LICENSE' -DestinationPath $zip
           $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  muninn-windows-x86_64.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
 

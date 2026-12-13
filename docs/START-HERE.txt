@@ -1,33 +1,41 @@
-Huginn & Muninn  |  Windows x64
+Huginn & Muninn  /  Windows x64
 
-解压后在此目录打开 PowerShell，先试第一条命令。
-Open PowerShell in the extracted folder and try the first command.
+双击 OPEN-ME.html，切换项目，看看雾尼什么时候会提示，什么时候保持安静。
+Open OPEN-ME.html to replay a fix across projects. The example works offline.
+
+解压后在此目录打开 PowerShell。以下命令不会更改 IDE 配置。
+In PowerShell, try these from the extracted folder. No installation needed.
 
     .\muninn.exe demo
+    .\muninn.exe guide
 
-演示使用临时数据，不改项目或 IDE 配置。无需安装服务。
-The demo uses temporary data and leaves your project and IDE settings alone.
+让 Agent 先运行 muninn guide，再按需验证。将 muninn.exe 放到 PATH 即可。
+Put muninn.exe on PATH and ask your agent to run muninn guide once.
 
-将 muninn.exe 放入 PATH 后，可在任意 Git 项目中使用下面的命令。
-Once muninn.exe is on PATH, try these in a Git repository.
+在 Git 仓库根目录按需执行。::: 只连接互不依赖的命令。
+Run from a Git root. Separate independent commands with :::.
 
-    muninn run --limit 512 -- git status -sb ::: git log -1 --oneline
+    muninn run --limit 256 -- git status -sb ::: git diff --stat
     muninn status --short
     muninn recall --auto
-    muninn recall --auto --archived
+    muninn recall --html project.html
 
-只读预览用 muninn init。只有明确选择 --codex、--claude 或 --antigravity 才会安装 Hook。
-Preview with muninn init. Hooks require an explicit choice of --codex, --claude or --antigravity.
+检查用 run --focus，读取数据时省略 --focus。输出摘要可能省去细节。
+Use run --focus for checks. Omit --focus for data. A summary can omit details.
+项目快照需要新的 .html 文件名。报告含相对路径，分享前请先检查。
+Choose a new .html filename. Review relative paths before sharing the report.
 
-在 Git 仓库根目录正常运行测试。已接入的 IDE 或 muninn run 自动学习常用验证命令。
-两个独立会话或两次 run 确认后生效。首次查询可能为空。不必执行 remember。
-Run tests at the Git root as usual. Hooks and muninn run learn supported commands
-after two independent sessions or runs. Empty results are normal at first.
+在 Git 根目录，run 与已启用的 Hook 自动沉淀经验。没有证据时会静默。
+只读预览用 muninn init。按需选择 --codex、--claude 或 --antigravity。
+The runner and optional hooks learn automatically. An empty recall is normal.
+Preview with muninn init. Hooks require --codex, --claude or --antigravity.
 
-仅在本机兼容项目间共享已验证的标准命令和复查错误码。项目文件名留在原仓库。
-跨项目共享可用 MUNINN_LEARN=project 关闭。MUNINN_LEARN=off 停用自动学习和召回。
-Only verified standard commands and compiler codes transfer between compatible local
-projects. Set MUNINN_LEARN=project for project-only learning or off to disable it.
-手写决策可用 remember。记忆为本地明文，请勿写入凭据。
-Manual decisions are optional. Keep credentials out of local plaintext notes.
-Run muninn --help for the full command list.
+兼容项目可复用已验证的标准命令、错误码、常见类型和抽象改法。源码留在本地。
+Compatible projects can reuse confirmed checks, error codes, common type pairs
+and abstract edits. Keep credentials out of local plaintext memory.
+
+    MUNINN_LEARN=project    仅当前仓库 / repository only
+    MUNINN_LEARN=off        关闭自动学习与召回 / disable automatic learning and recall
+
+以上为进程环境变量。自动记忆与手写笔记分开管理。
+Set these in the calling process environment. Manual notes are separate.
