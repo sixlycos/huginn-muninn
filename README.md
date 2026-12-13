@@ -1,113 +1,86 @@
-<div align="center">
-
-<img src="./assets/logo.png" alt="Huginn & Muninn" width="88" height="88" />
-
 # Huginn & Muninn
 
-**One Rust binary for coding agents. Run independent commands together and learn how each project is tested.**
+**Your coding agent fixed this in another repo. Now it remembers how.**
 
-[简体中文](./README.zh-CN.md) · [Commands](#one-call-for-independent-commands) · [Memory](#keep-decisions-with-the-project) · [IDE setup](./docs/ADE_SETUP.md) · [Measurements](./playbooks/code-mode.md)
+Huginn runs checks in parallel and distills noisy logs. Muninn learns which fixes worked. One local Rust CLI.
 
-</div>
+[简体中文](./README.zh-CN.md) · [Agent skill](./skills/muninn/SKILL.md) · [250 tests → 11&nbsp;tokens](./docs/BENCHMARKS.md)
+
+<p>
+  <picture>
+    <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
+    <img src="./assets/replay.svg" alt="Two verified repairs in repo A give repo B one hint for E0308, global history x.to_owned()" />
+  </picture>
+</p>
+
+The same fix passed twice in **A**, in separate sessions. In **B**, `&str → String` gets one line of history. Change the target to `i32` and the hint disappears, even with the same `E0308` code.
 
 ## Try it
 
-On Windows, if you have the portable ZIP, extract it, open PowerShell in that folder and run `.\muninn.exe demo`.
+```sh
+cargo run -q --locked -- demo
+```
 
-From this checkout, install the CLI and run the demo. It measures two local commands, then shows how two projects answer the same question. The examples use temporary storage and clean up on exit. No repository, account, hook, or daemon is required to run the demo.
+Run from this checkout with Rust installed. No hooks required. You’ll see two real commands run together, then simulated IDE events show how one temporary repo learns from another. For an interactive replay, append `--html target/replay.html` and open the new file.
 
-```bash
+**Windows portable ZIP** · Extract it and open `OPEN-ME.html`. No server, account or API key. Check [releases](https://github.com/sixlycos/huginn-muninn/releases) for a build with these features, or [build from source](./docs/ADE_SETUP.md).
+
+## Give it to your agent
+
+To use the CLI in other projects, install from this checkout and check that your shell finds the new build.
+
+```sh
 cargo install --locked --path crates/muninn-cli --bin muninn
-muninn demo
 ```
 
-To try the binary without installing, use `cargo build --release` and run `./target/release/muninn demo` or `.\target\release\muninn.exe demo` on Windows. These commands describe the current source tree. Check `muninn --help` if you have an older build.
+Paste this into any coding agent that can run local commands.
 
-```text
-Replay of 4 successful sessions, no remember    How do I test this change?
-  Repo A    [project passed] rust.test: cargo test --workspace
-  Repo B    [global passed] rust.test: cargo test --workspace
-  archived  [project passed] rust.test: cargo test
+> Run `muninn guide` once. Use it for the checks this task needs. Show me failures and anything left unverified. Leave IDE settings alone.
+
+The binary carries the same [agent skill](./skills/muninn/SKILL.md) as the repo, just 155 tokens with `o200k_base`. No daemon, MCP server or model call. For automatic IDE events, preview with `muninn init` and choose a [Claude Code, Codex or Antigravity hook](./docs/ADE_SETUP.md) explicitly.
+
+## One call, three checks
+
+```sh
+muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
 ```
 
-## One call for independent commands
+`:::` runs independent commands together. `:then:` waits for both to pass. If a check fails or reports an inconclusive result such as zero tests, the focused flow skips the next group. A summary is partial evidence. Add `--json` for ordered exits, timings and skipped indexes.
 
-Any IDE that can launch a local process can use `muninn run`. Separate independent commands with a standalone `:::`. Each result includes its exit code, elapsed time, original byte count and output preview, in input order.
+Use `--focus` for checks. For data, keep the normal head-and-tail preview.
 
-```bash
-muninn run -- git status -sb ::: git log -1 --oneline
-muninn run --json --limit 256 -- git ls-files ::: git diff --stat
+```sh
+muninn run --limit 256 -- git status -sb ::: git diff --stat
 ```
 
-- The default is four workers, with up to 16 commands per batch. Arguments go directly to each program. Stdin is closed and the caller controls timeouts. Run dependent writes separately.
-- Each command shares a 2,048-byte UTF-8 budget across stdout and stderr. Long results retain the beginning and end with a `truncated` flag. Metadata and JSON escaping cost extra. Narrow the query if you need the middle of a log.
-- In a [Windows measurement](./playbooks/code-mode.md) on this repository, four Git queries took a median of 122 ms in sequence and 66 ms in parallel. A 256-byte limit per command reduced the text returned from 5,837 to 369 tokens with `o200k_base`. A single short command still incurs launch overhead.
+| Measured on Windows x64 | Direct | With Muninn |
+| --- | ---: | ---: |
+| Four independent Git queries, median elapsed time | 127.2 ms | **70.5 ms** |
+| 250 passing Rust tests, output tokens | 2,139 | **11** |
+| Same test run, median elapsed time | 105.0 ms | **115.9 ms** |
 
-## Keep decisions with the project
+The single test command cost about 11 ms extra. The 11 output tokens include the exit header and `250 passed`. [Reproduce the measurements](./docs/BENCHMARKS.md) · [Recorded results](./docs/benchmarks/windows-x86_64.json)
 
-Work at the root of a Git repository. [IDE hooks](./docs/ADE_SETUP.md) learn from the tool events you already generate. Without hooks, `muninn run` learns from its own exit codes. No `remember` step, terminal monitoring or automatic command execution.
+## What survives a session
 
-| Evidence | What you get next time |
-|---|---|
-| Two separate sessions or runner invocations agree on a standard command | Ask how to test and get one line. Replacing it takes two confirmations and archives the old version |
-| A compiler error names one source file, that file changes, and the same command passes in the same session | The error code recalls the file and check. Two independent recoveries can share just the code and command with compatible projects |
-| An edited source file changed alongside a test at least five times and in at least 60% of its commits | Mention the file to recall the test. A later edit retires the association if it weakens |
+At a Git root, `muninn run` and enabled hooks learn from work you already do. No `remember` step. Muninn does not monitor unrelated terminals, rerun commands or apply fixes.
 
-By default only confirmed standard commands and recheck hints transfer between compatible projects on this machine. Native Codex shell usage stays local and is labeled `observed`. Automatic hints are capped at one line of 120 characters. Ambiguous or unrelated prompts get none. Set `MUNINN_LEARN=project` to keep learning local to the repository, or `MUNINN_LEARN=off` to disable automatic learning and retrieval.
+| When this happens | What Muninn keeps |
+| --- | --- |
+| Two independent runs or sessions agree on a [supported check](./crates/muninn-cli/src/memory/recipe.rs) | One command. A confirmed replacement archives its predecessor |
+| A Rust or TypeScript check fails, the diagnosed file changes and the same check passes | A local recovery. A repeated, verified edit can travel with its type pair to a compatible project |
+| You switch agents before retesting | One pending runner check for up to an hour on the same worktree, branch and commit |
+| A source file repeatedly changes alongside a test | A local test association that retires as the evidence weakens |
 
-```bash
-muninn recall --auto
+Automatic hints are capped at 120 characters. Unrelated prompts get no memory text. Native Codex shell events without exit codes stay local as `observed`. Use `muninn run` when you need a verified outcome.
+
+```sh
+muninn status --short
 muninn recall --auto E0308
 muninn recall --auto --archived
+muninn recall --html project.html
 ```
 
-| Purpose | Command | Visibility |
-|---|---|---|
-| Temporary handoff | `muninn pin "Check retries next"` | Current branch in this worktree, up to 120 characters |
-| Project decision | `muninn remember refunds "Check the idempotency key before submitting a refund"` | Branches and worktrees of this repository |
-| Manual global rule | `muninn remember --global rust "Run cargo fmt --check first"` | All projects under the same local user |
-| Search | `muninn recall [--global] [--archived] [--limit N] [--json] [words...]` | Defaults to three active results. A project key overrides its global namesake. No text on a miss |
+**Memory stays on your machine.** Compatible projects on this machine can share confirmed standard commands, error codes, common type pairs and abstract edits. Project paths and source stay out of shared learning. Choose `MUNINN_LEARN=project` for this repository only or `MUNINN_LEARN=off` to disable automatic learning and recall. Reports require a new filename and can contain paths. [Privacy and storage](./SECURITY.md)
 
-Use `remember` for decisions and rationale. Manual notes take priority and have a 160-character limit. Reusing a key archives its old value. Use `muninn archive refunds` to retire it explicitly. Keep credentials out of notes. See [storage and privacy](./SECURITY.md).
-
-## Optional IDE hooks
-
-Preview with `muninn init`. Choose `--claude`, `--codex` or `--antigravity` to install hooks. Muninn backs up existing settings and preserves subsequent changes on uninstall. The Orca panel uses read-only [status JSON](./docs/STATUS_SCHEMA.md).
-
-- In a Git repository, a prompt that mentions a topic key of at least two characters can receive one matching fact. Project keys take priority over global keys. Hooks suppress repeat deliveries in the same session and skip archives.
-- `muninn status --short` prints the handoff preview in at most 600 characters. It stays silent without a pin, external edit, unresolved failure or uncommitted AI edit.
-- The pre-edit overwrite guard, cross-file caller checks, worktree warnings and undo still work. The transitional `cm` alias and legacy rule paths are covered in the [setup guide](./docs/ADE_SETUP.md).
-
-## Command Reference
-
-| Command | What It Does |
-|---|---|
-| `muninn init` | **Read-only preview** of monorepo sub-projects, languages, and detected harnesses (`0` files modified) |
-| `muninn init [--claude\|--codex\|--antigravity\|--project-rules]` | Opt-in integration setup (skips if already installed; backs up to `.muninn.bak` first) |
-| `muninn uninstall [--all\|--claude\|--codex\|--antigravity]` | Remove managed hooks and keep later edits. Restore original bytes when settings are unchanged |
-| `muninn doctor` | Verify local Git, global home (`~/.muninn`), legacy `~/.cm` read-compat hints, and active rule counts |
-| `muninn brief [paths...]` | Sub-project map, exported functions, import-proven callers, and active pinned note |
-| `muninn status [--short\|--json] [--path <worktree>]` | Read-only worktree signals (blackbox preview, external edits, failures, denials, sibling worktrees) |
-| `muninn check [files...] [--fast]` | Run TOML rules, import-proven cross-file caller checks, and touched sub-project checks |
-| `muninn undo [steps\|cp-id]` / `muninn redo` | Per-file blob / shadow-Git revert & lossless edit restore (`git log` untouched) |
-| `muninn checkpoint [label]` / `muninn timeline` | Record explicit shadow checkpoints and inspect undo/redo history |
-| `muninn pin ["<one-liner>"\|--show\|--clear]` | Pin a `<=120`-character branch note at top priority in the session blackbox (`<git-dir>/muninn/pin.json`) |
-| `muninn rules <list\|stats>` | Inspect `~/.muninn/rules.toml` & `.muninn/rules.toml` active rules |
-| `muninn lang <list\|detected\|add <name>>` | Inspect 7 built-in AST languages, detected extended languages, or prepare `~/.muninn/grammars` |
-
----
-
-## Pure-Rust Architecture & Further Reading
-
-All 6 workspace crates enable `#![forbid(unsafe_code)]`:
-- `muninn-protocol` · `muninn-recorder` · `muninn-polyglot` · `muninn-rules` · `muninn-timeline` · `muninn-cli`
-
-Deep-dive docs: **[Architecture](./ARCHITECTURE.md)** · **[Setup Guide](./docs/ADE_SETUP.md)** · **[Hook Protocol Facts](./docs/HOOK_FACTS.md)** · **[Status JSON Schema](./docs/STATUS_SCHEMA.md)** · **[Security](./SECURITY.md)** · **[Contributing](./CONTRIBUTING.md)**
-
----
-
-## Legacy v2.x Python Archive & License
-
-The legacy v2.x Python codebase (15,000+ lines removed from `main`) is permanently archived under Git tag [`v2.x-python-legacy`](https://github.com/sixlycos/huginn-muninn/tree/v2.x-python-legacy).
-
-Licensed under the [MIT License](./LICENSE).
+[CLI reference](./docs/CLI.md) · [Agent setup](./AGENTS.md) · [Architecture](./ARCHITECTURE.md) · [Status JSON](./docs/STATUS_SCHEMA.md) · [Contributing](./CONTRIBUTING.md) · [MIT](./LICENSE)

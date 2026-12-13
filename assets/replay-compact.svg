@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 246" width="440" height="246" role="img" aria-labelledby="title">
+  <title id="title">Two verified Rust fixes in A give B a matching hint</title>
+  <style>
+    text{font:22px Consolas,"Liberation Mono",monospace;fill:#e8edf5}
+    .badge{font:bold 18px "Segoe UI",sans-serif;text-anchor:middle}
+    .gold{fill:#f3c17b}.pass{fill:#91dfba}
+  </style>
+  <rect width="440" height="246" rx="14" fill="#0c131e"/>
+  <path d="M31 36V151M62 117H410" stroke="#35445a"/>
+  <circle cx="31" cy="36" r="16" fill="#192a3c" stroke="#53677e"/>
+  <circle cx="31" cy="151" r="16" fill="#312b25" stroke="#daab69"/>
+  <text x="31" y="42" class="badge">A</text>
+  <text x="31" y="157" class="badge gold">B</text>
+  <text x="62" y="44">cargo check</text>
+  <path d="m264 35 6 6 11-14m-6 10 5 4 12-14" fill="none" stroke="#91dfba" stroke-width="2.4"/>
+  <text x="301" y="42" class="pass" style="font-size:19px">2 passes</text>
+  <text x="62" y="86" class="pass">+ "muninn".to_owned()</text>
+  <text x="62" y="159"><tspan fill="#fa9f97">E0308</tspan>  &amp;str -&gt; String</text>
+  <text x="62" y="202" class="gold">global history: x.to_owned()</text>
+</svg>

@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1000" height="336" viewBox="0 0 1000 336" role="img" aria-labelledby="title desc">
+  <title id="title">Huginn and Muninn · one fix, two repositories</title>
+  <desc id="desc">After two verified edits in repository A, the same Rust type mismatch in repository B gets a one-line history hint.</desc>
+  <defs>
+    <radialGradient id="sky" cx=".19" cy=".49" r=".5">
+      <stop stop-color="#1b2a3a"/><stop offset=".84" stop-color="#0c131e"/>
+    </radialGradient>
+    <pattern id="grid" width="38" height="38" patternUnits="userSpaceOnUse">
+      <path d="M38 0H0V38" fill="none" stroke="#98aec6" stroke-opacity=".115"/>
+    </pattern>
+    <g id="raven" stroke="#0d1722" stroke-linejoin="round" stroke-width="1.3">
+      <path fill="currentColor" d="M7 240 45 173 21 194 60 123 92 97 108 64Q126 42 153 62L165 66 181 81 140 79 132 94 138 146 101 195 72 202 45 246 51 211Z"/>
+      <path fill="#0b192b" opacity=".44" d="M7 240 45 173 96 140ZM21 194 60 123 92 97 62 154ZM45 246 51 211 115 139 101 195 72 202Z"/>
+      <path fill="#0b192b" opacity=".2" d="M60 123 108 64 128 60 92 97ZM101 195 115 139 138 146ZM62 154 113 91 96 140Z"/>
+      <path d="M7 240 115 139 51 211M21 194 113 91 138 146M60 123 92 97 126 61M45 246 101 195 72 202M72 202 115 139M91 97 115 139 132 94M96 140 62 154M140 79 163 66M149 71 177 78" fill="none"/>
+      <path fill="#101b29" d="M112 94Q122 55 153 62L140 79 130 113 127 80Z"/>
+      <path fill="currentColor" stroke="none" d="M129 69 143 65Q138 75 129 69"/>
+      <circle cx="136" cy="68.4" r="1.65" fill="#0c131e" stroke="none"/>
+      <path stroke="currentColor" stroke-width="2" d="m115 178 12 19h15m-15 0-4 6m-4-13-10 7h-7" fill="none"/>
+    </g>
+  </defs>
+  <style>
+    text{font:23px "Cascadia Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace;fill:#edf1f7}
+    .sub{fill:#a3b3c6}.ok{fill:#91dfba}.gold{fill:#f3c17b}.bad{fill:#fa9f97}
+    .small{font-size:17px}.node{font:bold 18px "Segoe UI",sans-serif;text-anchor:middle}
+    @media (prefers-reduced-motion:no-preference){
+      .pulse{animation:beat 3.8s ease-out infinite;transform-origin:192px 149px}
+      @keyframes beat{0%{opacity:.7;transform:scale(.62)}65%,100%{opacity:0;transform:scale(2.25)}}
+    }
+  </style>
+
+  <rect width="1000" height="336" rx="16" fill="url(#sky)"/>
+  <path d="M16 0H392V336H16Q0 336 0 320V16Q0 0 16 0" fill="url(#grid)"/>
+  <rect x="340" width="54" height="336" fill="#0c131e" opacity=".5"/>
+  <g fill="none" stroke="#607990" stroke-width=".85">
+    <circle cx="192" cy="168" r="132" stroke-dasharray="2 5"/>
+    <circle cx="192" cy="168" r="106" opacity=".58"/>
+    <ellipse cx="192" cy="168" rx="171" ry="66" transform="rotate(-27 192 168)" opacity=".67"/>
+    <ellipse cx="192" cy="168" rx="171" ry="66" transform="rotate(27 192 168)" stroke="#caa464" opacity=".48"/>
+    <path d="M192 22V314M42 168H342" opacity=".45"/>
+    <path d="M192 36a132 132 0 0 1 106 53M192 300a132 132 0 0 1-106-53" stroke="#e6b572"/>
+    <circle cx="192" cy="36" r="4" fill="#efc27f" stroke="none"/>
+    <circle cx="192" cy="300" r="4" fill="#c3d6e9" stroke="none"/>
+  </g>
+  <use xlink:href="#raven" color="#e8edf0" transform="translate(22 32) scale(.86 .91)"/>
+  <use xlink:href="#raven" color="#e7ad63" transform="translate(362 32) scale(-.86 .91)"/>
+  <path d="m192 136 11 13-11 13-11-13Z" fill="#f3c17b"/>
+  <path d="m192 124 20 25-20 25-20-25Z" fill="none" stroke="#f3c17b" class="pulse" opacity=".38"/>
+  <path d="M397 52V207M435 167H969" stroke="#334255"/>
+  <g fill="#192a3c" stroke="#53677e">
+    <circle cx="397" cy="53" r="16"/>
+    <circle cx="397" cy="207" r="16" stroke="#daab69" fill="#312b25"/>
+  </g>
+  <text x="397" y="59" class="node">A</text>
+  <text x="397" y="213" class="node gold">B</text>
+  <text x="435" y="61">cargo check</text>
+  <path d="m789 54 6 6 12-14m-7 9 5 5 12-14" stroke="#91dfba" stroke-width="2.3" stroke-linejoin="round" fill="none"/>
+  <text x="829" y="59" class="small ok">passed twice</text>
+  <text x="435" y="100" class="bad">−  "muninn"</text>
+  <text x="435" y="134" class="ok">+  "muninn".to_owned()</text>
+  <text x="435" y="215">muninn run --focus -- cargo check</text>
+  <text x="435" y="255"><tspan class="bad">E0308</tspan><tspan class="sub"> src/lib.rs:2:5  </tspan>&amp;str -&gt; String</text>
+  <text x="435" y="296" class="gold">global history: x.to_owned()</text>
+</svg>
