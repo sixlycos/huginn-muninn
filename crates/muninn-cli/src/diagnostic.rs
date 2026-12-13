@@ -98,32 +98,36 @@ impl Report {
         self.no_tests |= line.contains("no tests ran")
             || line.contains("No tests found")
             || line.starts_with("Tests: 0 total");
-        if line.starts_with("error[E") || line.contains("error TS") {
+        if line.contains("error[E") || line.contains("error TS") {
             static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
-            let re = DIAGNOSTIC.get_or_init(|| Regex::new(
-                r"^(?:error\[(E[0-9]{4})\]:|(.+?\.tsx?)(?:\(([0-9]+),([0-9]+)\)|:([0-9]+):([0-9]+))\s*:\s*error (TS[0-9]{4}):)\s*(.*)$"
-            ).unwrap());
+            let re = DIAGNOSTIC.get_or_init(|| {
+                Regex::new(concat!(
+                    r"^(?:(.+?\.(?:rs|tsx?))(\([0-9]+,[0-9]+\)|:[0-9]+:[0-9]+)\s*[:-]\s*)?",
+                    r"error(?:\[(E[0-9]{4})\]| (TS[0-9]{4})):\s*(.*)$"
+                ))
+                .unwrap()
+            });
             if let Some(c) = re.captures(line) {
                 self.errors += 1;
                 if self.errors == 1 {
+                    let (row, col) = c
+                        .get(2)
+                        .and_then(|p| {
+                            p.as_str()
+                                .trim_matches(['(', ')', ':'])
+                                .split_once([',', ':'])
+                        })
+                        .unwrap_or_default();
                     self.issue = Some(Issue {
-                        code: c.get(1).or_else(|| c.get(7)).unwrap().as_str().into(),
+                        code: c.get(3).or_else(|| c.get(4)).unwrap().as_str().into(),
                         path: c
-                            .get(2)
+                            .get(1)
                             .map_or(String::new(), |p| p.as_str().replace('\\', "/")),
-                        line: c
-                            .get(3)
-                            .or_else(|| c.get(5))
-                            .and_then(|s| s.as_str().parse().ok())
-                            .unwrap_or(0),
-                        column: c
-                            .get(4)
-                            .or_else(|| c.get(6))
-                            .and_then(|s| s.as_str().parse().ok())
-                            .unwrap_or(0),
-                        types: mismatch(&c[8]).unwrap_or_default(),
+                        line: row.parse().unwrap_or_default(),
+                        column: col.parse().unwrap_or_default(),
+                        types: mismatch(&c[5]).unwrap_or_default(),
                     });
-                    self.headline = Some(c[8].into());
+                    self.headline = Some(c[5].into());
                 }
                 return;
             }

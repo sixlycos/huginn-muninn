@@ -226,6 +226,18 @@ fn validation_finishes_before_any_child_starts() {
 #[test]
 fn flood_both_pipes() {
     match std::env::var("MUNINN_RUN_FIXTURE").as_deref() {
+        Ok("pretty-ts") => {
+            println!("\x1b[96mcase.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m7\x1b[0m - \x1b[91merror\x1b[0m\x1b[90m TS2322: \x1b[0mType 'number' is not assignable to type 'string'.");
+            println!("1  const label: string = 7;");
+            process::exit(2);
+        }
+        Ok("short-rust") => {
+            eprintln!(
+                "label.rs:1:28: error[E0308]: mismatched types: expected `String`, found `&str`"
+            );
+            eprintln!("error: aborting due to 1 previous error");
+            process::exit(1);
+        }
         Ok("progress") => {
             eprint!("{}\rerror[E0308]: mismatched types\r\n  --> src/lib.rs:5:8\r\n   | expected `String`, found `&str`\r", "progress".repeat(4095));
             process::exit(101);
@@ -376,6 +388,18 @@ fn focus_prefers_specific_test_failures_and_flags_masked_exits() {
         .as_str()
         .unwrap()
         .contains("src/format.test.ts"));
+}
+
+#[test]
+fn terminal_and_short_diagnostics_use_the_same_budget() {
+    assert_eq!(
+        focused_fixture("pretty-ts", 60, 2)["stdout"],
+        "TS2322 case.ts:1:7  number -> string"
+    );
+    assert_eq!(
+        focused_fixture("short-rust", 60, 1)["stderr"],
+        "E0308 label.rs:1:28  &str -> String"
+    );
 }
 
 #[test]

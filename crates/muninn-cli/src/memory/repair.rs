@@ -350,7 +350,15 @@ fn identify(after: &[u8], issue: &Issue, before: &str) -> Option<String> {
     if line.len() > 2048 {
         return None;
     }
-    let anchor = offset + line.char_indices().nth(issue.column.checked_sub(1)?)?.0;
+    // tsc counts UTF-16 code units, rustc counts Unicode scalar values.
+    let utf16 = issue.code.starts_with("TS");
+    let mut column = 1;
+    let (index, _) = line.char_indices().find(|(_, ch)| {
+        let hit = column == issue.column;
+        column += if utf16 { ch.len_utf16() } else { 1 };
+        hit
+    })?;
+    let anchor = offset + index;
     let mut remaining = 32usize;
     for &(left, right) in edits(&issue.code) {
         for (idx, _) in line.match_indices(if left.is_empty() { right } else { left }) {

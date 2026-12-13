@@ -656,6 +656,35 @@ fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature
 }
 
 #[test]
+fn tsc_columns_are_utf16_offsets_even_with_an_astral_character_on_the_line() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let file = root.join("a/case.ts");
+    fs::write(root.join("a/package-lock.json"), "{}").unwrap();
+    fs::write(
+        root.join("a/package.json"),
+        r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#,
+    )
+    .unwrap();
+    let before = "const bird = '🐦'; const label: string = 7;";
+    fs::write(&file, before).unwrap();
+    let mut error = shell("ts", "npm run typecheck");
+    error["hook_event_name"] = json!("PostToolUseFailure");
+    error["error"]=json!("Exit code 2\ncase.ts(1,26): error TS2322: Type 'number' is not assignable to type 'string'.");
+    hook(&mut cli(root, "a"), "claude", error);
+    fs::write(file, before.replace("7;", "String(7);")).unwrap();
+    hook(
+        &mut cli(root, "a"),
+        "claude",
+        shell("ts", "npm run typecheck"),
+    );
+    assert_eq!(
+        recall(root, "a", &["TS2322"])[0]["repair"]["edit"],
+        "String(x)"
+    );
+}
+
+#[test]
 fn typescript_hook_recovery_keeps_private_names_and_unrelated_edits_out() {
     let tmp = workspace();
     let root = tmp.path();
