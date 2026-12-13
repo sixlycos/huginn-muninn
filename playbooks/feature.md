@@ -1,8 +1,6 @@
-# Playbook · Feature（最小垂直切片）
+# Playbook · 交付一项功能
 
-1. **改前摸底**：先调雾尼 `memory_impact_check` 检查涉及目录的硬规则（`profile: 项目`）与模块避坑卡（`modules/*.md`）。
-2. **最小垂直切片**：先打通 1 条端到端主路径（含空态、错误态、边界校验），不顺手重构无关文件。
-3. **验证与留痕**：
-   - 代码改动：跑 `cm check --typecheck`。
-   - 前端改动：改前 `cm ui /route --before`，改后 `cm ui /route --after` 产出 `<512KB` 双视口并排对比页。
-   - 收尾检视 `git status` / `git diff`，仅暂存本次改动并本地 commit（未经批准不 push）。
+1. 用 `muninn brief` 查看涉及的子项目、导出和调用方。需要核对规则时运行 `muninn rules list`。
+2. 先打通一条可验证的用户路径，覆盖空状态、失败和边界。先检查项目已有实现，避免无关重构。
+3. 运行与改动有关的检查。`muninn check --fast` 可快速核对规则和调用关系。实际构建与回归测试仍按项目要求运行，界面改动在真实视口复核。
+4. 检视 `git status` 和 `git diff`，隔离任务变更。遵循用户对本地提交和发布的授权。
