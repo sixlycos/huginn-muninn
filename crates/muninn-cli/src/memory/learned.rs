@@ -28,6 +28,10 @@ fn mode() -> Mode {
     }
 }
 
+pub(super) fn learning_enabled() -> bool {
+    mode() != Mode::Off
+}
+
 fn record(
     repo: &GitRepoPaths,
     home: &Path,
@@ -36,6 +40,10 @@ fn record(
     witness: &str,
     verification: Verification<'_>,
 ) {
+    let share = mode() == Mode::Shared && recipe.shareable();
+    if proof == Evidence::Observed && !recipe.shareable() {
+        return;
+    }
     let session = matches!(verification, Verification::Shell(_)).then_some(witness);
     let dir = repo.common_git_dir.join("muninn/memory");
     let now = Utc::now().timestamp_millis();
@@ -54,9 +62,9 @@ fn record(
         let Some(Recovery { code, text, repair }) = recovery else {
             return;
         };
-        if mode() == Mode::Shared {
+        if share {
             let share_command =
-                book.confirm(&code, recipe.command, Evidence::Recheck, witness, now);
+                book.confirm(&code, &recipe.command, Evidence::Recheck, witness, now);
             let shared = repair.as_ref().and_then(Repair::shared).filter(|r| {
                 let pattern = format!(
                     "{}|{}|{}",
@@ -78,17 +86,13 @@ fn record(
         }
         book.replace_with(&code, Some(&text), Evidence::Recovery, now, repair);
     });
-    if result.is_ok()
-        && (promoted || recheck.is_some())
-        && proof == Evidence::Passed
-        && mode() == Mode::Shared
-    {
+    if result.is_ok() && (promoted || recheck.is_some()) && proof == Evidence::Passed && share {
         let _ = Book::edit(&home.join("memory"), |book| {
             if promoted {
-                book.replace(recipe.key, Some(recipe.command), proof, now);
+                book.replace(&recipe.key, Some(&recipe.command), proof, now);
             }
             if let Some((code, repair)) = recheck {
-                book.replace_with(&code, Some(recipe.command), Evidence::Recheck, now, repair);
+                book.replace_with(&code, Some(&recipe.command), Evidence::Recheck, now, repair);
             }
         });
     }
@@ -310,7 +314,7 @@ pub(crate) fn observe_shell(
     None
 }
 
-pub(super) fn source_path(path: &str) -> bool {
+pub(super) fn safe_path(path: &str) -> bool {
     path.len() <= 96
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -319,6 +323,10 @@ pub(super) fn source_path(path: &str) -> bool {
                     .chars()
                     .all(|c| c.is_alphanumeric() || "-_.".contains(c))
         })
+}
+
+pub(super) fn source_path(path: &str) -> bool {
+    safe_path(path)
         && matches!(
             path.rsplit('.').next(),
             Some("rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "py")
@@ -368,7 +376,7 @@ pub(crate) fn observe_edits(repo: &GitRepoPaths, history: &CochangeCache, paths:
     });
 }
 
-fn test_path(path: &str) -> bool {
+pub(super) fn test_path(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.starts_with("test_")
         || name.contains("_test.")
@@ -439,15 +447,20 @@ pub(super) fn hits(
                 let valid =
                     match evidence {
                         Evidence::Passed | Evidence::Observed => recognize(&note.text, root)
-                            .is_some_and(|r| r.key == note.key && r.command == note.text),
+                            .is_some_and(|r| {
+                                r.key == note.key
+                                    && r.command == note.text
+                                    && (r.shareable() || (!global && evidence == Evidence::Passed))
+                            }),
                         Evidence::Cochange => {
                             source_path(&note.key)
                                 && source_path(&note.text)
                                 && root.join(&note.key).is_file()
                                 && root.join(&note.text).is_file()
                         }
-                        Evidence::Recheck => recognize(&note.text, root)
-                            .is_some_and(|r| r.command == note.text && code_matches(&note.key, &r)),
+                        Evidence::Recheck => recognize(&note.text, root).is_some_and(|r| {
+                            r.shareable() && r.command == note.text && code_matches(&note.key, &r)
+                        }),
                         Evidence::Recovery => note.text.split_once(" changed before ").is_some_and(
                             |(path, suffix)| {
                                 source_path(path)
@@ -490,6 +503,11 @@ pub(super) fn matches_topic(hit: &Hit, prompt: &str) -> bool {
     let key = hit.note.key.to_lowercase();
     match hit.evidence {
         Some(Evidence::Passed | Evidence::Observed) => {
+            if let Some(target) = key.strip_prefix("rust.test.") {
+                let test = target.rsplit('.').next().unwrap_or(target);
+                return topic_matches(prompt, &format!("{test}.rs"))
+                    || topic_matches(prompt, &format!("--test {test}"));
+            }
             for (stack, names) in [
                 ("rust", &["rust", "cargo", "clippy"][..]),
                 (
@@ -534,8 +552,9 @@ pub(super) fn hint(mem: &Memory, prompt: &str, original: &str, manual: &[Hit]) -
         })
         .collect();
     let priority = |h: &Hit| match h.evidence {
-        Some(Evidence::Recovery | Evidence::Recheck) => 2,
+        Some(Evidence::Recovery | Evidence::Recheck) => 3,
         Some(Evidence::Cochange) => 1,
+        Some(Evidence::Passed) if h.note.key.starts_with("rust.test.") => 2,
         _ => 0,
     };
     relevant.sort_by_key(|h| std::cmp::Reverse(priority(h)));
@@ -545,6 +564,21 @@ pub(super) fn hint(mem: &Memory, prompt: &str, original: &str, manual: &[Hit]) -
         .is_some_and(|h| priority(h) == priority(hit))
     {
         return None;
+    }
+    if hit.evidence == Some(Evidence::Cochange) {
+        if let Some(target) = super::target::for_file(mem.root.as_ref()?, &hit.note.text) {
+            let query = hit.note.text.rsplit('/').next()?.to_lowercase();
+            if let Some(check) = hits(mem, false, false, Some(&query)).into_iter().find(|h| {
+                h.note.key == target.key
+                    && h.evidence == Some(Evidence::Passed)
+                    && !manual.iter().any(|m| m.shadows(h))
+            }) {
+                let line = format!("[project passed] {} -> {}", hit.note.key, check.note.text);
+                if line.chars().count() <= 120 {
+                    return Some(line);
+                }
+            }
+        }
     }
     let line = hit.line();
     (line.chars().count() <= 120).then_some(line)

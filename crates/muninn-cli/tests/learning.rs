@@ -72,6 +72,79 @@ fn recall(root: &Path, repo: &str, words: &[&str]) -> Vec<Value> {
 }
 
 #[test]
+fn focused_tests_need_independent_passes_stay_local_and_expire_with_the_target() {
+    let temp = workspace();
+    let root = temp.path();
+    for repo in ["a", "b"] {
+        let dir = root.join(repo);
+        fs::write(dir.join("Cargo.toml"), "[workspace]\nmembers=['app']").unwrap();
+        fs::create_dir_all(dir.join("app/tests")).unwrap();
+        fs::write(
+            dir.join("app/Cargo.toml"),
+            "[package]\nname='my-app'\nversion='0.1.0'",
+        )
+        .unwrap();
+        fs::write(dir.join("app/tests/login.rs"), "").unwrap();
+    }
+    let cmd = "cargo test -p my-app --test login";
+    let pass = |sid: &str, command: &str| {
+        assert_eq!(
+            hook(&mut cli(root, "a"), "claude", shell(sid, command)),
+            json!({})
+        );
+    };
+    for sid in ["x", "y"] {
+        hook(&mut cli(root, "a"), "codex", shell(sid, cmd));
+        pass(sid, "cargo test -p my-app --test login -- --ignored");
+        pass(sid, "cargo test -p my-app --test login && echo private");
+        pass(sid, "cargo test -p my-app --test login --locked");
+        pass(sid, "cargo test -p my-app --test absent");
+        pass(sid, "cargo test -p other --test login");
+    }
+    pass("one", cmd);
+    pass("one", cmd);
+    assert!(recall(root, "a", &[]).is_empty());
+    let mut failure = shell("failed", cmd);
+    failure["hook_event_name"] = json!("PostToolUseFailure");
+    failure["error"] = json!("exit code 1");
+    hook(&mut cli(root, "a"), "claude", failure);
+    pass("two", cmd);
+    assert!(recall(root, "a", &[]).is_empty());
+    pass("three", cmd);
+    let local = recall(root, "a", &["test"]);
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0]["text"], cmd);
+    assert_eq!(local[0]["evidence"], "passed");
+    assert_eq!(local[0]["scope"], "project");
+    assert!(recall(root, "b", &[]).is_empty());
+    assert!(!root.join("private-home/memory/learned.json").exists());
+    pass("four", "cargo test --workspace");
+    pass("five", "cargo test --workspace");
+    assert_eq!(recall(root, "a", &["test"]).len(), 2);
+    assert!(prompts(root, "a", "run tests")
+        .to_string()
+        .contains("cargo test --workspace"));
+    assert!(prompts(root, "a", "run tests for login.rs")
+        .to_string()
+        .contains(cmd));
+    fs::write(root.join("a/Cargo.lock"), "").unwrap();
+    pass("six", "cargo test --locked -p my-app --test login");
+    pass("seven", "cargo test -p my-app --test login --locked");
+    assert_eq!(
+        recall(root, "a", &["login"])[0]["text"],
+        format!("{cmd} --locked")
+    );
+    assert!(
+        !fs::read_to_string(root.join("private-home/memory/learned.json"))
+            .unwrap()
+            .contains("login")
+    );
+    fs::remove_file(root.join("a/app/tests/login.rs")).unwrap();
+    assert!(recall(root, "a", &["login"]).is_empty());
+    assert_eq!(recall(root, "a", &["--archived", "login"]).len(), 2);
+}
+
+#[test]
 fn workflow_only_export_shows_archives_without_promoting_unverified_or_pending_commands() {
     let temp = workspace();
     let root = temp.path();
@@ -304,6 +377,11 @@ fn real_edits_reuse_cached_git_partners_and_retire_weaker_associations() {
     let tmp = workspace();
     let root = tmp.path();
     let repo = discover_git_repo(&root.join("a")).unwrap();
+    fs::write(
+        repo.repo_top.join("Cargo.toml"),
+        "[package]\nname='fixture'\nversion='0.1.0'\nedition='2021'",
+    )
+    .unwrap();
     let oid = "a".repeat(40);
     fs::write(repo.git_dir.join("HEAD"), &oid).unwrap();
     for file in ["src/parse.rs", "tests/syntax.rs"] {
@@ -338,10 +416,42 @@ fn real_edits_reuse_cached_git_partners_and_retire_weaker_associations() {
         .to_string()
         .contains("tests/syntax.rs"));
     assert!(!root.join("private-home").exists());
+    let run = || {
+        let output = cli(root, "a")
+            .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_NET_OFFLINE", "true")
+            .args([
+                "run",
+                "--focus",
+                "--receipt",
+                "--",
+                "cargo",
+                "test",
+                "--test",
+                "syntax",
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert!(run().contains("1 inconclusive"));
+    fs::write(
+        repo.repo_top.join("tests/syntax.rs"),
+        "#[test] fn parses() {}",
+    )
+    .unwrap();
+    assert!(run().contains("1 succeeded"));
+    assert_eq!(recall(root, "a", &[]), learned);
+    assert!(run().contains("1 succeeded"));
+    assert!(prompts(root, "a", "test parse.rs")
+        .to_string()
+        .contains("cargo test --test syntax"));
     cache.partners.clear();
     cache.save(&repo);
     edit("two");
-    assert!(recall(root, "a", &[]).is_empty());
+    assert!(recall(root, "a", &["parse.rs"]).is_empty());
+    assert_eq!(prompts(root, "a", "test parse.rs"), json!({}));
     assert_eq!(recall(root, "a", &["--archived"]), learned);
 }
 
@@ -468,7 +578,7 @@ fn check_fixture(root: &Path, dir: &str, success: bool) -> String {
         .env_remove("CARGO_TARGET_DIR")
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TERM_COLOR", "never")
-        .args(["run", "--focus", "--limit", "180", "--", "cargo", "check"])
+        .args(["run", "--receipt", "--limit", "180", "--", "cargo", "check"])
         .output()
         .unwrap();
     assert_eq!(out.status.success(), success, "{out:?}");
@@ -644,13 +754,17 @@ fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature
     fs::write(&other, "pub fn other() -> i32 {\n    \"different\"\n}\n").unwrap();
     let mismatch = check_fixture(root, "b", false);
     assert!(
-        mismatch.contains("E0308") && !mismatch.contains("x.to_owned()"),
+        mismatch.contains("E0308")
+            && !mismatch.contains("x.to_owned()")
+            && !mismatch.contains("history hint"),
         "{mismatch}"
     );
     fs::write(&other, "pub fn next() -> String {\n    \"another\"\n}\n").unwrap();
     let hit = check_fixture(root, "b", false);
     assert!(
-        hit.contains("x.to_owned()") && !hit.contains("internal_"),
+        hit.contains("x.to_owned()")
+            && !hit.contains("internal_")
+            && hit.contains("1 failed, 1 history hint shown"),
         "{hit}"
     );
 }

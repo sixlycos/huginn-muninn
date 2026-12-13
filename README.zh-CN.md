@@ -39,7 +39,9 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 > 运行一次 `muninn guide`，用它来跑当前任务需要的检查。把失败项和尚未验证的部分告诉我，不要改动 IDE 设置。
 
-内置 `muninn guide` 与 [Agent 技能](./skills/muninn/SKILL.md) 一致（`o200k_base` 下 155 tokens）。Hook 可选，先跑 `muninn init` 只读预览，再决定是否启用 [Claude Code、Codex 或 Antigravity Hook](./docs/ADE_SETUP.md)。
+第一次进项目，在仓库根目录运行 **`muninn init`**。雾尼会从近期 Git 提交里找出经常一起改的源码和测试、文档或配置，结合 GitHub Actions 和项目清单，尽量给出一条可试跑的检查。预览不写文件，也不执行项目命令。确认命令合适后再试跑，`--receipt` 会在结尾汇总结果。
+
+内置 `muninn guide` 与 [Agent 技能](./skills/muninn/SKILL.md) 一致（`o200k_base` 下 155 tokens）。[Claude Code、Codex 或 Antigravity Hook](./docs/ADE_SETUP.md) 可按需启用。
 
 ## 福金并行跑检查、精简日志
 
@@ -77,6 +79,7 @@ token 仅统计回传文本。该测试样本单次额外花约 11 ms。[复现�
 记忆只来自已启用的 Hook，或在 Git 根目录经 `muninn run` 执行的[受支持检查](./crates/muninn-cli/src/memory/recipe.rs)。普通终端不会被读取，也不会监听全局命令。
 
 - **常用命令** — 两次独立运行或会话确认同一项受支持检查后保存命令。新命令确认后会归档旧记录。
+- **项目专属测试** — 例如 `cargo test -p muninn-cli --test learning`，两次独立通过后可用 `muninn recall --auto learning` 查看。定向测试与全量检查分别保留，测试名只存在本项目。已有源文件关联时，新会话也能从文件名找到对应命令。
 - **修复线索** — Rust 或 TypeScript 检查失败，修改报错文件后再跑同一检查，通过后雾尼会在本地记下这次修复。两次独立验证相符后，才会把抽象改法连同错误码和常见类型对分享给本机兼容项目。跨项目共享的记录不含源码和路径。
 - **交接与测试关联** — 换 Agent 时，`muninn status --short` 最多显示一条来自 `run` 的待复查提示，只在同一工作树、分支和提交上保留至多一小时。源文件与测试文件反复共同提交会建立本地关联，关联变弱时自动归档。
 

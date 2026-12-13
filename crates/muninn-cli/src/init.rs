@@ -93,6 +93,9 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
         env!("CARGO_PKG_VERSION")
     ));
     out.push(format!("  Root: {}", scan.workspace_root));
+    if opts.is_read_only_preview() {
+        out.extend(crate::memory::first_check(cwd, &scan));
+    }
     if scan.zones.is_empty() {
         out.push("  Sub-projects: (none detected yet)".to_string());
     } else {

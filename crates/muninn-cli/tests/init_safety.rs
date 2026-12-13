@@ -11,6 +11,95 @@ const CLAUDE: &str = ".claude/settings.json";
 const CODEX: &str = ".codex/hooks.json";
 const AGY: &str = ".gemini/config/hooks.json";
 
+#[test]
+fn first_run_finds_a_focused_test_without_writing_or_running_it() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(root)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=disabled",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+    let preview = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_muninn"))
+            .current_dir(root)
+            .env("MUNINN_TEST_HOME", root)
+            .env("MUNINN_HOME", root.join("private-home"))
+            .arg("init")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q"]);
+    for dir in ["app/src", "app/tests", ".github/workflows"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    fs::write(root.join("Cargo.toml"), "[workspace]\nmembers=['app']").unwrap();
+    fs::write(
+        root.join("app/Cargo.toml"),
+        "[package]\nname='my-app'\nversion='0.1.0'",
+    )
+    .unwrap();
+    fs::write(
+        root.join(".github/workflows/ci.yml"),
+        "steps:\n  - run: cargo test && echo do-not-print\n  - run: cargo test --workspace",
+    )
+    .unwrap();
+    let cold = preview();
+    assert!(
+        cold.contains("muninn run --receipt -- cargo test --workspace"),
+        "{cold}"
+    );
+    assert!(!cold.contains("do-not-print"));
+    for i in 0..6 {
+        if i == 4 {
+            assert!(!preview().contains("--test login"));
+        }
+        fs::write(root.join("app/src/lib.rs"), format!("// {i}")).unwrap();
+        for file in ["README.md", "README.fr.md"] {
+            fs::write(root.join(file), format!("Revision {i}")).unwrap();
+        }
+        if i < 5 {
+            fs::write(root.join("app/tests/login.rs"), format!("// {i}")).unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "private-message"]);
+    }
+    let found = preview();
+    assert!(
+        found.contains("app/src/lib.rs")
+            && found.contains("app/tests/login.rs")
+            && found.contains("5/6")
+            && found.contains("README.fr.md")
+            && found.contains("6/6")
+            && !found.contains("private-message"),
+        "{found}"
+    );
+    assert!(
+        found.contains("muninn run --receipt -- cargo test -p my-app --test login"),
+        "{found}"
+    );
+    assert!(!root.join(".git/muninn").exists());
+    assert!(!root.join("private-home").exists());
+    assert!(!root.join("target").exists());
+    fs::remove_file(root.join("app/tests/login.rs")).unwrap();
+    assert!(!preview().contains("login"));
+}
+
 fn run(home: &Path, action: &str, flag: &str) -> bool {
     Command::new(env!("CARGO_BIN_EXE_muninn"))
         .current_dir(home)

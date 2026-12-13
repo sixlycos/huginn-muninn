@@ -2,7 +2,7 @@
 
 `muninn` is a single native Rust executable (`0` Python, `0` Node daemon, `0` resident MCP) focused on **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY CLI)**, and **Orca**. Every integration below is **100% opt-in**, offline at runtime, and reversible in one command.
 
-> **Read-only preview first**: Running `muninn init` with no flags modifies **0 files** on disk — it prints your auto-sensed repository layout and detected harnesses so you can opt in explicitly.
+> **Read-only preview first.** Running `muninn init` with no flags modifies **0 files**. It looks for [related files and a first check](./CLI.md#first-check), then lists your project layout and available integrations. No suggested check runs during setup.
 > **Legacy `cm` alias**: `cm` remains available as a transitional alias in v4.0 (printing `cm is renamed to muninn; this alias will be removed in v4.1` on stderr). Legacy `~/.cm/rules.toml` and `.cm/rules.toml` are still read without auto-migration (`muninn doctor` prints a migration hint when found).
 
 ---

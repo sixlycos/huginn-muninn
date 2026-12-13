@@ -39,7 +39,9 @@ If you grab a prebuilt binary from [releases](https://github.com/sixlycos/huginn
 
 > Run `muninn guide` once. Use it for the checks this task needs. Show me failures and anything left unverified. Leave IDE settings alone.
 
-Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155 tokens in `o200k_base`). Hooks are optional. Run `muninn init` to preview before enabling a [Claude Code, Codex, or Antigravity hook](./docs/ADE_SETUP.md).
+Start with **`muninn init`** at your Git root. Muninn looks for tests, docs and configuration files that tend to change together in recent commits. It also checks GitHub Actions and project manifests for a first command to try. The preview writes nothing and runs no project commands. Review the suggestion before running it. The suggested `--receipt` option adds a one-line summary.
+
+Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155 tokens in `o200k_base`). [Claude Code, Codex and Antigravity hooks](./docs/ADE_SETUP.md) are optional.
 
 ## Parallel checks and trimmed logs
 
@@ -77,6 +79,7 @@ Token counts measure returned text only. On that sample, Muninn added about 11 m
 Muninn learns only from enabled hooks or `muninn run` running a [supported check](./crates/muninn-cli/src/memory/recipe.rs) at a Git root. Plain terminals and global shell history are ignored.
 
 - **Commands** — Two independent runs or sessions save a command. Confirmed replacements archive older ones.
+- **Project tests** — After two independent passes of a command like `cargo test -p muninn-cli --test learning`, use `muninn recall --auto learning` to retrieve it. Each test stays in this repo alongside the full suite. A new agent session can also find the command by source filename when a local test link exists.
 - **Repairs** — When a Rust or TypeScript check fails, you edit the diagnosed file, and a rerun passes, Muninn saves a local fix. Once two independent verified fixes match, compatible repos with the same error code and type pair get a scoped edit pattern. Cross-repo learning stores no source code or paths.
 - **Handoffs and test links** — When you switch agents, `muninn status --short` shows at most one pending recheck hint from `run`, kept for up to one hour on the same worktree, branch, and commit. Repeated co-commits of a source file and a test file build a local link, archived when that pattern weakens.
 

@@ -106,10 +106,10 @@ impl Book {
     pub(super) fn reject(&mut self, recipe: &Recipe) {
         if self
             .pending
-            .get(recipe.key)
+            .get(&recipe.key)
             .is_some_and(|p| p.command == recipe.command)
         {
-            self.pending.remove(recipe.key);
+            self.pending.remove(&recipe.key);
         }
     }
 
@@ -180,7 +180,8 @@ impl Book {
         witness: &str,
         now: i64,
     ) -> bool {
-        let Recipe { key, command } = *recipe;
+        let key = recipe.key.as_str();
+        let command = recipe.command.as_str();
         if proof == Evidence::Observed
             && self.pending.get(key).is_some_and(|p| {
                 p.evidence == Evidence::Passed && now.saturating_sub(p.at) < 30 * DAY
@@ -257,8 +258,8 @@ mod tests {
     #[test]
     fn stale_evidence_cannot_promote_or_block_a_new_observation() {
         let recipe = Recipe {
-            key: "rust.test",
-            command: "cargo test",
+            key: "rust.test".into(),
+            command: "cargo test".into(),
         };
         let mut book = Book::default();
         assert!(!book.observe(&recipe, Evidence::Passed, "1", 0));

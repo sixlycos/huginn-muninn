@@ -14,7 +14,7 @@ use crate::diagnostic::{Issue, Report, Scan};
 const MAX_COMMANDS: usize = 16;
 const MAX_LIMIT: usize = 65_536;
 const USAGE: &str =
-    "muninn run [--flow] [--focus] [--jobs N] [--limit N] [--json] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
+    "muninn run [--flow] [--focus] [--jobs N] [--limit N] [--json | --receipt] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
 
 #[derive(Serialize)]
 pub(crate) struct Outcome {
@@ -29,6 +29,8 @@ pub(crate) struct Outcome {
     pub issue: Option<Issue>,
     #[serde(skip)]
     pub check: Option<crate::memory::Check>,
+    #[serde(skip)]
+    history_hint: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
 }
@@ -43,6 +45,7 @@ impl Outcome {
             };
             body.push('\n');
             body.push_str(hint);
+            self.history_hint = true;
         }
     }
 }
@@ -243,6 +246,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         stderr,
         issue,
         check,
+        history_hint: false,
         inconclusive,
     })
 }
@@ -300,12 +304,38 @@ pub(crate) fn execute(
     Ok(results)
 }
 
+fn receipt(results: &[Outcome], total: usize) -> String {
+    let failed = results.iter().filter(|r| r.exit != 0).count();
+    let uncertain = results.iter().filter(|r| r.inconclusive).count();
+    let hints = results.iter().filter(|r| r.history_hint).count();
+    let mut parts = vec![format!("{} succeeded", results.len() - failed - uncertain)];
+    for (count, label) in [
+        (failed, "failed"),
+        (uncertain, "inconclusive"),
+        (total - results.len(), "skipped"),
+        (
+            hints,
+            if hints == 1 {
+                "history hint shown"
+            } else {
+                "history hints shown"
+            },
+        ),
+    ] {
+        if count != 0 {
+            parts.push(format!("{count} {label}"));
+        }
+    }
+    format!("Huginn & Muninn | {}", parts.join(", "))
+}
+
 pub(crate) fn run(args: &[String]) -> Result<i32> {
     let mut jobs = 4;
     let mut limit = None;
     let mut focus = false;
     let mut flow = false;
     let mut json = false;
+    let mut show_receipt = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.as_slice().first() {
         match flag.as_str() {
@@ -319,10 +349,11 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
                     limit = Some(value);
                 }
             }
-            "--focus" | "--flow" | "--json" => {
+            "--focus" | "--flow" | "--json" | "--receipt" => {
                 focus |= flag == "--focus";
                 flow |= flag == "--flow";
                 json |= flag == "--json";
+                show_receipt |= flag == "--receipt";
                 rest.next();
             }
             "--" => {
@@ -338,6 +369,7 @@ only if the current group passes. Later commands are reported as skipped on fail
 --focus summarizes checks and prioritizes diagnostics (384 bytes instead of 2048).
 With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with exit 3.
 --limit 1..65536 sets the UTF-8 budget per command, shared by stdout and stderr.
+--receipt enables --focus and adds one line with command outcomes and history hints.
 --json includes original byte counts, elapsed time and truncation flags."
                 );
                 return Ok(0);
@@ -348,6 +380,8 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
             }
         }
     }
+    ensure!(!json || !show_receipt, "choose either --receipt or --json");
+    focus |= show_receipt;
     let limit = limit.unwrap_or(if focus { 384 } else { 2048 });
     let mut commands = Vec::new();
     let mut ends = Vec::new();
@@ -419,6 +453,9 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
         }
         if results.len() < commands.len() {
             println!("skipped [{}..={}]", results.len() + 1, commands.len());
+        }
+        if show_receipt {
+            println!("{}", receipt(&results, commands.len()));
         }
     }
     Ok(exit)

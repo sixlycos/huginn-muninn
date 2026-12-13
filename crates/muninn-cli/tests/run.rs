@@ -105,6 +105,57 @@ fn flow_validates_future_groups_before_launch_and_is_opt_in() {
 }
 
 #[test]
+fn receipt_distinguishes_failures_skips_and_inconclusive_results() {
+    let dir = tempdir().unwrap();
+    let conflict = Command::new(BIN)
+        .current_dir(dir.path())
+        .args(["run", "--receipt", "--json", "--", "git", "init", "marker"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(!dir.path().join("marker").exists());
+    let run = |extra: &[&str]| {
+        Command::new(BIN)
+            .current_dir(dir.path())
+            .env("MUNINN_RUN_FIXTURE", "success")
+            .args([
+                "run",
+                "--flow",
+                "--focus",
+                "--receipt",
+                "--",
+                "git",
+                "--version",
+                ":::",
+            ])
+            .args(extra)
+            .args([":then:", "git", "init", "marker"])
+            .output()
+            .unwrap()
+    };
+    let failed = run(&[MISSING]);
+    assert_eq!(failed.status.code(), Some(127));
+    let stdout = String::from_utf8(failed.stdout).unwrap();
+    assert!(
+        stdout.contains("1 succeeded, 1 failed, 1 skipped"),
+        "{stdout}"
+    );
+    let uncertain = run(&[
+        std::env::current_exe().unwrap().to_str().unwrap(),
+        "--exact",
+        "flood_both_pipes",
+        "--nocapture",
+    ]);
+    assert_eq!(uncertain.status.code(), Some(3));
+    let stdout = String::from_utf8(uncertain.stdout).unwrap();
+    assert!(
+        stdout.contains("1 succeeded, 1 inconclusive, 1 skipped"),
+        "{stdout}"
+    );
+    assert!(!dir.path().join("marker").exists());
+}
+
+#[test]
 fn focused_flow_stops_on_zero_tests_without_rewriting_the_child_exit() {
     let dir = tempdir().unwrap();
     let run = |json| {

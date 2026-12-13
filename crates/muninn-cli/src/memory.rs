@@ -1,9 +1,11 @@
 mod book;
+mod discovery;
 mod learned;
 mod recipe;
 mod repair;
 mod replay;
 mod store;
+mod target;
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
@@ -16,6 +18,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use book::Evidence;
+pub(crate) use discovery::first_check;
 pub(crate) use learned::{observe_batch, observe_edits, observe_shell, pending, start_run, Check};
 use repair::Repair;
 pub(crate) use replay::demo_report;
@@ -57,6 +60,7 @@ impl Hit {
 
     fn shadows(&self, automatic: &Self) -> bool {
         self.note.key == automatic.note.key.to_lowercase()
+            || (self.note.key == "test" && automatic.note.key.starts_with("rust.test."))
             || automatic
                 .note
                 .key

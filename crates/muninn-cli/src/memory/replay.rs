@@ -37,8 +37,8 @@ struct Case {
 
 #[derive(Serialize)]
 struct Workflow {
-    command: &'static str,
-    key: &'static str,
+    command: String,
+    key: String,
     evidence: Evidence,
     revision: u64,
     archived: bool,
@@ -103,14 +103,13 @@ fn report(mem: &Memory) -> Result<Report> {
                 continue;
             }
             // Revalidate even expired entries. Never export arbitrary text from the archive.
-            let Some(recipe) =
-                super::recipe::literal(&hit.note.text).filter(|r| r.key == hit.note.key)
+            let Some(recipe) = super::recipe::literal(&hit.note.text)
+                .or_else(|| super::target::parse(&hit.note.text))
+                .filter(|r| r.key == hit.note.key && r.command == hit.note.text)
             else {
                 continue;
             };
             commands.push(Workflow {
-                command: recipe.command,
-                key: recipe.key,
                 evidence,
                 archived,
                 revision: hit.note.revision,
@@ -121,6 +120,8 @@ fn report(mem: &Memory) -> Result<Report> {
                             && h.note.text == recipe.command
                             && !global_manual.iter().any(|m| m.shadows(h))
                     }),
+                command: recipe.command,
+                key: recipe.key,
             });
         }
     }

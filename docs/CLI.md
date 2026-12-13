@@ -13,6 +13,12 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 
 Choose a **new** HTML filename in an existing folder. Open the file locally. The example is synthetic. A project snapshot can reveal relative paths, diagnostic locations, dates and commands. It excludes manual notes, raw logs, source bytes, file hashes and pending candidates.
 
+## First check
+
+Run `muninn init` at the Git root. The read-only preview looks at file names in up to 300 recent commits and skips commits touching over 30 files. It shows up to one source/test pair and one documentation or Cargo manifest/lockfile pair. A pair needs at least five joint changes in at least 60% of the counted commits touching the first file. These are associations, not proof of a missing edit or passing test.
+
+The preview prefers a focused Cargo test when the associated test maps to a supported target. It also looks for a known single-line `run` test in GitHub Actions, then a compatible root manifest. It does not evaluate YAML, scripts or workflow conditions. Unavailable history and Git output over 2 MiB leave the CI and manifest checks available. Review the suggested command before trying it in a trusted checkout.
+
 ## Run checks
 
 ```sh
@@ -24,6 +30,7 @@ muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo
 - One batch accepts 1–16 programs, with 1–16 workers and a default of 4. The CLI validates batch syntax before launch. Children inherit the caller's environment, permissions and working directory. No interactive stdin or built-in timeout. Authorize each command separately.
 - `--limit` accepts 1–65,536 UTF-8 bytes per program across both output streams. Metadata and JSON escaping cost extra. Normal previews keep the head and tail within 2,048 bytes by default. Use normal mode for data.
 - `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
+- `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
 - `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
 - The first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
 
@@ -39,11 +46,15 @@ muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo
 
 Automatic learning uses [standard commands](../crates/muninn-cli/src/memory/recipe.rs) at a Git root. Use `MUNINN_LEARN=project` to keep learned evidence within the repository or `MUNINN_LEARN=off` to disable learning and automatic recall. Manual notes are independent and take priority. Hints are history. They never trigger edits, checks or retries.
 
+Focused Cargo tests use a [project-only grammar](../crates/muninn-cli/src/memory/target.rs) of `cargo test [-p PACKAGE] --test NAME [--locked]`. Two independent passes within 30 days confirm a target. An observed shell event alone never confirms it. A failure or inconclusive result clears pending evidence. Each target has a separate history from the full suite. Use `muninn recall --auto test` to inspect it. Package names and test names stay in project memory and may appear in local HTML exports.
+
+Discovery supports conventional `tests/NAME.rs` files in root packages and explicitly listed Cargo workspace members. Globs, custom test declarations, filters and arbitrary arguments are outside this grammar. Missing targets leave active recall. Agent hints require a matching test filename, explicit `--test NAME` or a source/test link already learned from an edit. A general request for tests keeps the full-suite suggestion.
+
 ## Project tools
 
 | Command | Result |
 | --- | --- |
-| `muninn init` | Preview project topology, detected languages and compatible IDEs without writing files |
+| `muninn init` | Preview related files, a first check when available, project topology and compatible IDEs without writing files |
 | `muninn init --claude\|--codex\|--antigravity\|--project-rules` | Explicitly enable the selected integration or starter project rules |
 | `muninn uninstall --claude\|--codex\|--antigravity\|--all` | Remove managed hooks, preserving later settings |
 | `muninn doctor` | Inspect local Git, the Muninn home, legacy config and rules |

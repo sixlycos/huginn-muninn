@@ -4,8 +4,16 @@ use std::path::Path;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Recipe {
-    pub key: &'static str,
-    pub command: &'static str,
+    pub key: String,
+    pub command: String,
+}
+
+impl Recipe {
+    pub fn shareable(&self) -> bool {
+        RECIPES
+            .iter()
+            .any(|(key, commands)| *key == self.key && commands.contains(&self.command.as_str()))
+    }
 }
 
 // Only literals from this table can cross the project boundary.
@@ -130,7 +138,7 @@ const RECIPES: &[(&str, &[&str])] = &[
     ),
 ];
 
-fn manifest(path: &Path) -> Option<String> {
+pub(super) fn manifest(path: &Path) -> Option<String> {
     const MAX: u64 = 256 * 1024;
     let meta = path.symlink_metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX {
@@ -186,16 +194,21 @@ pub(super) fn literal(command: &str) -> Option<Recipe> {
             .iter()
             .copied()
             .find(|s| s.split(' ').eq(words.clone()))
-            .map(|command| Recipe { key, command })
+            .map(|command| Recipe {
+                key: key.into(),
+                command: command.into(),
+            })
     })
 }
 
 pub(super) fn recognize(command: &str, root: &Path) -> Option<Recipe> {
-    let recipe = literal(command)?;
+    let Some(recipe) = literal(command) else {
+        return super::target::recognize(command, root);
+    };
     let tool = recipe
         .command
         .split_once(' ')
-        .map_or(recipe.command, |p| p.0);
+        .map_or(recipe.command.as_str(), |p| p.0);
     let applicable = match tool {
         "cargo" => {
             if recipe.command.contains("--locked") && !root.join("Cargo.lock").is_file() {
@@ -253,7 +266,13 @@ mod tests {
         for &(key, commands) in RECIPES {
             if !key.starts_with("node.") {
                 for &command in commands {
-                    assert_eq!(recognize(command, root), Some(Recipe { key, command }));
+                    assert_eq!(
+                        recognize(command, root),
+                        Some(Recipe {
+                            key: key.into(),
+                            command: command.into()
+                        })
+                    );
                 }
             }
         }

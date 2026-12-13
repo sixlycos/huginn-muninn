@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,72 @@ pub struct CochangeCache {
 }
 
 impl CochangeCache {
+    pub fn together(&self, a: &str, b: &str) -> u32 {
+        let (a, b) = if a < b { (a, b) } else { (b, a) };
+        self.pair_commits
+            .get(&format!("{a}\0{b}"))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Inspect a bounded window of HEAD without opening or updating the hook ledger.
+    pub fn preview(root: &Path) -> Option<Self> {
+        const MAX_BYTES: u64 = 2 * 1024 * 1024;
+        let mut child = Command::new("git")
+            .current_dir(root)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .args([
+                "log",
+                "--no-show-signature",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                "--format=%x00",
+                "-n",
+                COCHANGE_HISTORY_LIMIT,
+                "HEAD",
+                "--",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut log = String::new();
+        let read = child
+            .stdout
+            .take()?
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut log);
+        if read.is_err() || log.len() as u64 > MAX_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if !child.wait().ok()?.success() {
+            return None;
+        }
+        // A NUL in the format plus Git's record terminator separates commits.
+        let commits: Vec<_> = log
+            .split("\0\0\n")
+            .filter_map(|block| {
+                let files: Vec<_> = block
+                    .split_terminator('\0')
+                    .filter(|f| !f.is_empty())
+                    .take(MAX_FILES_PER_COMMIT + 1)
+                    .map(str::to_owned)
+                    .collect();
+                (!files.is_empty()).then_some(files)
+            })
+            .collect();
+        let mut cache = Self::default();
+        cache.ingest_commits(&commits);
+        Some(cache)
+    }
+
     pub fn path(repo: &GitRepoPaths) -> PathBuf {
         muninn_dir(repo).join("cochange.bin")
     }

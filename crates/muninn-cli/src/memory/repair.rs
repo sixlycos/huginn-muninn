@@ -142,7 +142,7 @@ fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
 pub(super) fn key(repo: &GitRepoPaths, recipe: &Recipe, session: Option<&str>) -> String {
     let (head, branch) = read_head_and_branch(repo);
     let git_dir = std::path::absolute(&repo.git_dir).unwrap_or_else(|_| repo.git_dir.clone());
-    let input = (git_dir, head, branch, recipe.command, session);
+    let input = (git_dir, head, branch, &recipe.command, session);
     blake3::hash(&serde_json::to_vec(&input).unwrap_or_default())
         .to_hex()
         .to_string()
@@ -183,7 +183,7 @@ impl Attempt {
             at,
             digest: blake3::hash(&bytes).to_hex().to_string(),
             started: None,
-            command: direct.then(|| recipe.command.into()),
+            command: direct.then(|| recipe.command.clone()),
         })
     }
 
