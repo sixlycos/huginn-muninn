@@ -57,8 +57,10 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn demo                              Try parallel commands and memory in temporary storage
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
-  muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
-  muninn archive [--global] KEY            Retire a fact without erasing its history
+  muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
+  muninn archive [--global] KEY            Retire a manual fact and keep its history
+  Run and IDE hooks learn repeated project commands locally. MUNINN_LEARN=project limits
+  automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)

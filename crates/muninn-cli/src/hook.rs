@@ -15,7 +15,7 @@ use muninn_protocol::{
     is_shell_tool, normalize, GateAction, GateVerdict, HarnessKind, HookLifecycle, HookResponse,
     NormalizedEvent,
 };
-use muninn_recorder::cochange::cochange_reminder_for_edit;
+use muninn_recorder::cochange::{cochange_reminder_from_cache, load_or_update_cochange};
 use muninn_recorder::drift::Hunk;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use muninn_recorder::ledger::{
@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::handoff::read_active_pin_note;
-use crate::memory::Memory;
+use crate::memory::{self, Memory};
 
 /// Decode hook stdin bytes resiliently across UTF-8, UTF-8 with BOM, and PowerShell 5.1 UTF-16LE/BE pipes.
 pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
@@ -371,20 +371,28 @@ pub fn handle_hook_command_full(
         HookLifecycle::PostToolUse => {
             // A. Shell command outcomes (strictly driven by capability table `can_capture_shell_failure`)
             if is_shell_tool(&ev.tool_name) {
-                if !caps.can_capture_shell_failure {
+                if ev.is_interrupt || ev.tool_args["run_in_background"].as_bool() == Some(true) {
                     return HookResponse::ok(format_post_tool_context(ev.harness, None));
                 }
                 if let (Some(repo), Some(cmd)) = (
                     discover_git_repo(&cwd),
                     extract_shell_command(&ev.tool_args),
                 ) {
+                    if cwd == repo.repo_top {
+                        memory::observe_shell(&repo, cm_home, &ev, &cmd);
+                    }
+                    if !caps.can_capture_shell_failure {
+                        return HookResponse::ok(format_post_tool_context(ev.harness, None));
+                    }
                     let now_ts = Utc::now().timestamp();
                     let now_ms = Utc::now().timestamp_millis();
                     let session_key = resolve_session_key(&ev);
                     let args_hash = event_args_hash(&ev);
                     match ev.harness {
                         HarnessKind::Claude => {
-                            clear_shell_failure_on_success(&repo, &cmd);
+                            if ev.error.is_none() {
+                                clear_shell_failure_on_success(&repo, &cmd);
+                            }
                         }
                         HarnessKind::Antigravity => {
                             let agy_failure: Option<(i32, String)> =
@@ -404,7 +412,9 @@ pub fn handle_hook_command_full(
                                         None
                                     }
                                 } else {
-                                    None
+                                    return HookResponse::ok(format_post_tool_context(
+                                        ev.harness, None,
+                                    ));
                                 };
 
                             if let Some((exit_code, err_text)) = agy_failure {
@@ -521,6 +531,7 @@ pub fn handle_hook_command_full(
             let mut all_breaks = Vec::new();
             let mut overwrite_warnings = Vec::new();
             let mut cochange_notes = Vec::new();
+            let mut history = HashMap::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
             let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
@@ -547,9 +558,16 @@ pub fn handle_hook_command_full(
                     overwrite_warnings.extend(warns);
                 }
 
-                if cochange_notes.is_empty() {
-                    if let Some(repo) = repo_opt {
-                        if let Some(note) = cochange_reminder_for_edit(repo, &session_key, rel_path)
+                if let Some(repo) = repo_opt {
+                    let (cache, _, edits) = history
+                        .entry(ws_root)
+                        .or_insert_with(|| (load_or_update_cochange(repo), repo, Vec::new()));
+                    if cache.file_commits.contains_key(rel_path) {
+                        edits.push(rel_path.as_str());
+                    }
+                    if cochange_notes.is_empty() {
+                        if let Some(note) =
+                            cochange_reminder_from_cache(repo, &session_key, rel_path, cache)
                         {
                             cochange_notes.push(note);
                         }
@@ -594,6 +612,9 @@ pub fn handle_hook_command_full(
                 }
                 all_diags.extend(file_diags);
                 all_breaks.extend(file_breaks);
+            }
+            for (cache, repo, paths) in history.into_values() {
+                memory::observe_edits(repo, &cache, &paths);
             }
 
             if all_diags.is_empty()
@@ -693,6 +714,9 @@ pub fn handle_hook_command_full(
             }
 
             let err_text = ev.error.as_deref().unwrap_or("");
+            if cwd == repo.repo_top {
+                memory::observe_shell(&repo, cm_home, &ev, &cmd);
+            }
             let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
             let warning = record_shell_failure(
                 &repo,

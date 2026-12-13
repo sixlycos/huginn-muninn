@@ -16,6 +16,26 @@ muninn recall --json test
 
 ## 记忆的生命周期
 
+### 正常开发时自动学习
+
+在 Git 仓库根目录使用已接入的 IDE，或通过 `muninn run` 运行原本要执行的命令。普通终端中的其他活动不可见。没有证据时查询为空。用 `muninn recall --auto --json` 查看自动经验，`--archived` 查退役记录。无需专门执行命令来训练。
+
+| JSON 的 `evidence` | 证据与用途 |
+|---|---|
+| `passed` | Claude 成功事件、Antigravity 明确的零退出码或 `run` 成功。兼容项目可复用 |
+| `observed` | Codex Shell 只证明命令被使用过。仅本项目可见，不能覆盖已验证的命令 |
+| `recovery` | 同一会话一小时内，Rust 或 TypeScript 诊断仅指向一个可识别的源文件，文件内容改变后同一命令通过。记录先后关系，无法断定根因 |
+| `recheck` | 两次独立恢复均以相同命令复查同一错误码。其他兼容项目仅能看到错误码和标准命令 |
+| `cochange` | 编辑时复用 Git 关联缓存。源文件与测试共同提交至少 5 次，且占该源文件计入统计的提交数至少 60%。只保留本项目的关联路径 |
+
+标准命令来自[固定列表](../crates/muninn-cli/src/memory/recipe.rs)，覆盖 Rust、Go、Python 和 Node.js。复用前再查项目清单。Node.js 还要匹配脚本、包管理器与锁文件。带任意参数或管道的命令不会进入自动记忆。收到建议仍应检查目标仓库的脚本及执行权限。
+
+命令在 30 天内获得两次独立证据才生效。同一会话或同一批次重复只算一次，已知失败清除该命令的待确认记录。新命令确认后替换旧版，重复使用不产生新版本。90 天未刷新或项目条件失效的本地经验只在归档查询中出现。项目与全局分别保留最多 64 条候选、64 条现行和 64 条历史记录，锁忙或数据损坏时跳过采集。
+
+默认在本机兼容项目间共享已验证的命令与复查提示。给 IDE 或命令进程设置 `MUNINN_LEARN=project` 可关闭自动经验的跨项目读写，`MUNINN_LEARN=off` 可停用自动经验。手写笔记和工作树交接独立生效。提示优先匹配错误码，再看文件及任务，歧义时静默。只补一条，自动经验不超过 120 字符，沿用 600 字符交接总预算。
+
+### 可选的手写决策
+
 ```bash
 muninn remember test "cargo test --lib"
 muninn remember test "cargo test --workspace"
@@ -30,6 +50,10 @@ muninn archive test
 - 安装 Hook 后，提问前 4,096 个字符出现完整主题名时最多补一条。先查项目，再查全局。相同作用域选更长的主题，长度相同选较新版本。最近 64 条会话投递记录用于去重。没有匹配时不增加提示文本。只需手动查询时无需安装 Hook。
 
 ## 复测方法
+
+在 Windows x86_64 上以 `7077a57` 为基线，两版 release 各预热一次后交替运行 31 轮。临时 Git 仓库仅含一个 Cargo 工作区，回放 Claude Hook，每次新建进程。已学会 `cargo test --workspace` 后，命令事件中位数由 7.68 ms 变为 8.16 ms，无关提问由 5.31 ms 变为 5.40 ms，首次相关提问由 5.24 ms 变为 6.26 ms。重复采集未重写两份自动记忆文件。
+
+单独计算 `additionalContext` 的 `o200k_base` token。示例 `[project passed] rust.test: cargo test --workspace` 和同内容的全局提示各 11 个。采集、无关提问、同会话重复提问和不兼容项目均为 0。此处未计 IDE 协议和其他工作树提醒，不代表每种命中都只用 11 个 token。可用 `cargo test --locked --test learning` 重跑行为测试。
 
 Windows x86_64，Rust 1.94.1，Git 2.44.0，release 构建。下列 4 条查询固定在仓库提交 `a8cd4a9`，可从仓库根目录复跑。
 

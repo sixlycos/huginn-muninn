@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- IDE hooks and `muninn run` now learn repeated verification commands automatically. Hooks also link compiler recoveries and frequently paired tests. Inspect with `recall --auto`. Set `MUNINN_LEARN=project` to prevent automatic cross-project reuse or `off` to disable learning and retrieval.
 - Added `muninn run` for bounded parallel execution with ordered results, JSON and per-command output budgets.
 - Added named project and shared facts with `remember`, `recall` and `archive`. Prompt hooks can deliver one relevant active fact within the existing handoff budget.
 - Added `muninn demo` and `status --short`. Status and session startup now batch Git object reads.

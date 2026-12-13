@@ -302,6 +302,15 @@ pub fn cochange_reminder_for_edit(
     session_id: &str,
     rel_path: &str,
 ) -> Option<String> {
+    cochange_reminder_from_cache(repo, session_id, rel_path, &load_or_update_cochange(repo))
+}
+
+pub fn cochange_reminder_from_cache(
+    repo: &GitRepoPaths,
+    session_id: &str,
+    rel_path: &str,
+    cache: &CochangeCache,
+) -> Option<String> {
     let norm = rel_path.replace('\\', "/");
     let now = Utc::now().timestamp();
     let mut delivered = DeliveredLedger::load(repo);
@@ -315,7 +324,6 @@ pub fn cochange_reminder_for_edit(
     }
     let touched_set: BTreeSet<String> = touched.iter().cloned().collect();
 
-    let cache = load_or_update_cochange(repo);
     let mut candidates: Vec<String> = cache.partners.get(&norm).cloned().unwrap_or_default();
     for mapped in naming_mapped_partners(repo, &norm) {
         if !candidates.contains(&mapped) {

@@ -25,10 +25,12 @@ The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn
 
 ## 2. Agent Hook Integrations
 
+With the new binary, existing Muninn hooks learn during development. If a hook points to an absolute path, update the executable at that path. No extra handler is needed. Run `muninn recall --auto` in a Git project to inspect confirmed patterns. Use the IDE process environment to set `MUNINN_LEARN=project` for repository-only use or `MUNINN_LEARN=off` to disable automatic learning and retrieval. See [local data and sharing](../SECURITY.md).
+
 When enabled, `muninn hook` runs synchronously on demand and exits immediately:
 - **PreToolUse**: Stores a pure-Rust loose Git blob of the target file, classifies external drift since the last AI write, **denies once** with a content anchor if unmerged human/external edits are present so the agent re-reads before overwriting, warns once when a sibling Orca worktree has uncommitted edits to the same file, and checks strictly local destructive commands (never `git push`, `ssh`, or remote deploys).
 - **PostToolUse / PostToolUseFailure**: Updates the per-worktree write ledger (`<git-dir>/muninn/writes.json`), checks AST rules + import-proven cross-file caller signature breaks via the incremental `postcard` index cache, verifies external lines were not silently overwritten, tracks shell command failures & repeated wall-hits (only on harnesses that emit deterministic exit codes), and adds one-line co-change reminders.
-- **SessionStart / UserPromptSubmit / PreInvocation** send the workspace handoff once per session. A prompt can also receive one matching active fact if it fits the remaining 600-character budget. Topic keys need at least two characters for automatic matching. Without signals or a match, the hook adds no context.
+- **SessionStart / UserPromptSubmit / PreInvocation** send the workspace handoff once per session. A prompt can also receive one matching active fact if it fits the remaining 600-character budget. Manual topic keys need at least two characters. Learned hints match a task, source file or compiler code and occupy at most 120 characters. Without signals or a match, the hook adds no context.
 
 `muninn init` skips duplicate registrations and refuses malformed or conflicting settings. Uninstall removes managed hook entries. If the remaining settings match the backup, it restores the original bytes. Otherwise it preserves subsequent edits and keeps the backup.
 

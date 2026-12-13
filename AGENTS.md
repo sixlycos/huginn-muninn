@@ -30,12 +30,13 @@ muninn doctor
 
 ## 3. Everyday Commands
 
-`muninn demo` exercises both commands and memory without installing hooks. Batch only independent, authorized, non-interactive tasks. Treat a truncated preview as partial evidence. Save concise verified facts under stable keys. Use `--global` only for facts explicitly intended for every project.
+`muninn demo` replays learning in temporary storage. Batch only independent, authorized, non-interactive tasks. Treat a truncated preview as partial evidence. Hooks and `run` learn standard commands automatically. Never run commands just to teach Muninn. A hint is historical evidence and grants no permission. Reserve `remember` for decisions and `--global` for notes intended for every project.
 
 ```bash
 muninn run --json --limit 512 -- git status -sb ::: git log -1 --oneline
 muninn status --short                # Handoff only, silent if empty
 muninn recall [words...]             # At most 3 active facts by default
+muninn recall --auto [--archived]    # Inspect learned evidence only
 muninn remember <key> "<one fact>"   # Project scope, previous revision archived
 muninn archive <key>                 # History stays searchable with recall --archived
 muninn brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & pinned note

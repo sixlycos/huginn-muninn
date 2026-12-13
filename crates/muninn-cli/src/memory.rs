@@ -1,3 +1,6 @@
+mod book;
+mod learned;
+mod recipe;
 mod store;
 
 use std::cmp::Reverse;
@@ -10,13 +13,16 @@ use muninn_rules::local_safety::find_live_secret_line;
 use regex::Regex;
 use serde::Serialize;
 
+use book::Evidence;
+pub(crate) use learned::{observe_batch, observe_edits, observe_shell};
 use store::Note;
 
 const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
-muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
+muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
 muninn archive [--global] KEY";
 
 pub(crate) struct Memory {
+    root: Option<PathBuf>,
     project: Option<PathBuf>,
     global: PathBuf,
 }
@@ -24,12 +30,32 @@ pub(crate) struct Memory {
 #[derive(Serialize)]
 struct Hit {
     scope: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    evidence: Option<Evidence>,
     #[serde(flatten)]
     note: Note,
 }
 
 impl Hit {
+    fn shadows(&self, automatic: &Self) -> bool {
+        self.note.key == automatic.note.key
+            || automatic
+                .note
+                .key
+                .split_once('.')
+                .is_some_and(|(_, task)| task == self.note.key)
+    }
+
     fn line(&self) -> String {
+        if let Some(proof) = self.evidence {
+            return format!(
+                "[{} {}] {}: {}",
+                self.scope,
+                proof.label(),
+                self.note.key,
+                self.note.text
+            );
+        }
         format!(
             "[{} #{}] {}: {}",
             self.scope, self.note.revision, self.note.key, self.note.text
@@ -40,6 +66,7 @@ impl Hit {
 impl Memory {
     pub(crate) fn new(repo: Option<&GitRepoPaths>, home: &Path) -> Self {
         Self {
+            root: repo.map(|r| r.repo_top.clone()),
             project: repo.map(|r| r.common_git_dir.join("muninn/memory")),
             global: home.join("memory"),
         }
@@ -51,6 +78,7 @@ impl Memory {
             for note in store::notes(dir, archived)? {
                 hits.push(Hit {
                     scope: "project",
+                    evidence: None,
                     note,
                 });
             }
@@ -61,6 +89,7 @@ impl Memory {
             if archived || !local_keys.contains(&note.key) {
                 hits.push(Hit {
                     scope: "global",
+                    evidence: None,
                     note,
                 });
             }
@@ -106,31 +135,38 @@ impl Memory {
     // Free text search is explicit. Hooks only match a named topic, never words in the fact.
     pub(crate) fn prompt_hint(&self, prompt: &str) -> Option<String> {
         let prompt = prompt.chars().take(4096).collect::<String>().to_lowercase();
+        let mut manual = Vec::new();
         for (scope, dir) in [
             ("project", self.project.as_ref()),
             ("global", Some(&self.global)),
         ] {
             let Some(dir) = dir else { continue };
-            if let Some(note) = store::notes(dir, false)
-                .ok()?
-                .into_iter()
-                .filter(|n| topic_matches(&prompt, &n.key))
-                .max_by_key(|n| (n.key.chars().count(), n.revision))
+            let notes = store::notes(dir, false).ok()?;
+            manual.extend(notes.into_iter().map(|note| Hit {
+                scope,
+                note,
+                evidence: None,
+            }));
+            if let Some(hit) = manual
+                .iter()
+                .filter(|h| topic_matches(&prompt, &h.note.key))
+                .max_by_key(|h| (h.note.key.chars().count(), h.note.revision))
             {
-                return Some(format!("Memory {}", Hit { scope, note }.line()));
+                return Some(format!("Memory {}", hit.line()));
             }
         }
-        None
+        learned::hint(self, &prompt, &manual)
     }
 
     fn recall(&self, args: &[String]) -> Result<()> {
-        let (mut global, mut archived, mut json) = (false, false, false);
+        let (mut global, mut archived, mut json, mut auto) = (false, false, false, false);
         let mut limit = 3usize;
         let mut terms = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--global" => global = true,
+                "--auto" => auto = true,
                 "--archived" => archived = true,
                 "--json" => json = true,
                 "--limit" => limit = args.next().context(USAGE)?.parse().context(USAGE)?,
@@ -139,16 +175,28 @@ impl Memory {
             }
         }
         ensure!((1..=20).contains(&limit), "--limit must be in 1..=20");
-        let mut hits = self.notes(global, archived)?;
+        let mut hits = if auto {
+            Vec::new()
+        } else {
+            self.notes(global, archived)?
+        };
+        for hit in learned::hits(self, global, archived, None) {
+            if archived || !hits.iter().any(|h| h.shadows(&hit)) {
+                hits.push(hit);
+            }
+        }
         hits.retain(|h| {
             let text = h.note.text.to_lowercase();
-            terms
-                .iter()
-                .all(|t| h.note.key.contains(t) || text.contains(t))
+            terms.iter().all(|t| {
+                h.note.key.to_lowercase().contains(t)
+                    || text.contains(t)
+                    || learned::matches_topic(h, t)
+            })
         });
         hits.sort_by_key(|h| {
             Reverse((
                 terms.contains(&h.note.key),
+                h.evidence.is_none(),
                 terms.iter().filter(|t| h.note.key.contains(*t)).count(),
                 h.scope == "project",
                 h.note.at,
@@ -202,24 +250,51 @@ fn topic_matches(prompt: &str, key: &str) -> bool {
 }
 
 pub(crate) fn demo() -> Result<()> {
+    use muninn_recorder::git_store::discover_git_repo;
+    use std::fs;
+
     let temp = tempfile::tempdir()?;
-    let project = |name: &str| Memory {
-        project: Some(temp.path().join(name)),
-        global: temp.path().join("shared"),
-    };
-    let a = project("a");
-    a.change(true, "test", Some("cargo test"))?;
-    a.change(false, "test", Some("cargo test --lib"))?;
-    a.change(false, "test", Some("cargo test --workspace"))?;
+    let home = temp.path().join("shared");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    for root in [&a, &b] {
+        fs::create_dir_all(root.join(".git"))?;
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+    }
+    for (i, cmd) in [
+        "cargo test",
+        "cargo test",
+        "cargo test --workspace",
+        "cargo test --workspace",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sample = serde_json::json!({"tool_name":"Bash","session_id":format!("demo-{i}"),"tool_input":{"command":cmd}});
+        crate::hook::handle_hook_command_full(
+            "claude",
+            "PostToolUse",
+            &serde_json::to_vec(&sample)?,
+            &a,
+            &home,
+        );
+    }
+    let project = |root: &Path| Memory::new(discover_git_repo(root).as_ref(), &home);
     let query = "How do I test this change?";
-    let current = a.prompt_hint(query).context("Missing project memory")?;
-    let other = project("b")
+    let Some(current) = project(&a).prompt_hint(query) else {
+        println!("No automatic memory available. Check MUNINN_LEARN.");
+        return Ok(());
+    };
+    let other = project(&b)
         .prompt_hint(query)
-        .context("Missing global memory")?;
-    let old = a.notes(false, true)?.pop().context("Missing archive")?;
+        .unwrap_or_else(|| "sharing disabled".into());
+    let old = learned::hits(&project(&a), false, true, None)
+        .into_iter()
+        .next()
+        .context("Missing archive")?;
     temp.close()?;
     println!(
-        "Temporary example    {query}\n  Repo A    {current}\n  Repo B    {other}\n  archived  {}",
+        "Replay of 4 successful sessions, no remember    {query}\n  Repo A    {current}\n  Repo B    {other}\n  archived  {}",
         old.line()
     );
     Ok(())

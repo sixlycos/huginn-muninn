@@ -10,6 +10,7 @@ fn demo_needs_no_git_and_leaves_home_and_workspace_untouched() {
         .current_dir(dir.path())
         .env("MUNINN_TEST_HOME", dir.path())
         .env("MUNINN_HOME", dir.path().join("home"))
+        .env_remove("MUNINN_LEARN")
         .env("PATH", "")
         .arg("demo")
         .output()
@@ -23,9 +24,10 @@ fn demo_needs_no_git_and_leaves_home_and_workspace_untouched() {
     for expected in [
         "2 commands",
         "bytes",
-        "project #2",
-        "global #1",
-        "archived",
+        "no remember",
+        "[project passed] rust.test: cargo test --workspace",
+        "[global passed] rust.test: cargo test --workspace",
+        "archived  [project passed] rust.test: cargo test\n",
         "muninn run",
     ] {
         assert!(report.contains(expected), "{report}");

@@ -13,16 +13,21 @@ Once muninn.exe is on PATH, try these in a Git repository.
 
     muninn run --limit 512 -- git status -sb ::: git log -1 --oneline
     muninn status --short
-    muninn remember test "Run cargo test --workspace before committing"
-    muninn recall test
-    muninn archive test
-    muninn recall --archived test
-
-请把示例中的测试命令换成项目实际使用的命令。用相同主题名更新，旧版自动归档。
-只有确定要共享给本机所有项目时才用 remember --global。记忆为本地明文，请勿写入凭据。
-Replace the example test command with your own. Reuse a key to archive its old value.
-Use remember --global only for facts shared across projects. Keep secrets out of plaintext notes.
+    muninn recall --auto
+    muninn recall --auto --archived
 
 只读预览用 muninn init。只有明确选择 --codex、--claude 或 --antigravity 才会安装 Hook。
 Preview with muninn init. Hooks require an explicit choice of --codex, --claude or --antigravity.
+
+在 Git 仓库根目录正常运行测试。已接入的 IDE 或 muninn run 自动学习常用验证命令。
+两个独立会话或两次 run 确认后生效。首次查询可能为空。不必执行 remember。
+Run tests at the Git root as usual. Hooks and muninn run learn supported commands
+after two independent sessions or runs. Empty results are normal at first.
+
+仅在本机兼容项目间共享已验证的标准命令和复查错误码。项目文件名留在原仓库。
+跨项目共享可用 MUNINN_LEARN=project 关闭。MUNINN_LEARN=off 停用自动学习和召回。
+Only verified standard commands and compiler codes transfer between compatible local
+projects. Set MUNINN_LEARN=project for project-only learning or off to disable it.
+手写决策可用 remember。记忆为本地明文，请勿写入凭据。
+Manual decisions are optional. Keep credentials out of local plaintext notes.
 Run muninn --help for the full command list.

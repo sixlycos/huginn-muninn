@@ -4,7 +4,7 @@
 
 # Huginn & Muninn
 
-**一个 Rust 可执行文件，让 AI 一次跑完多条命令，换会话也记得项目为什么这样做。**
+**一个 Rust 可执行文件，让 AI 并行执行命令，自动记住项目怎么验证、哪些测试要一起看。**
 
 [English](./README.md) · [使用示例](#一次调用执行多条命令) · [记忆与归档](#让决策跟着项目走) · [接入 IDE](./docs/ADE_SETUP.md) · [实测方法](./playbooks/code-mode.md)
 
@@ -24,10 +24,10 @@ muninn demo
 也可以运行 `cargo build --release`，直接使用 `target/release/muninn`。Windows 下运行 `.\target\release\muninn.exe demo`。上述新命令以当前源码为准，旧版可用 `muninn --help` 检查。
 
 ```text
-Temporary example    How do I test this change?
-  Repo A    Memory [project #2] test: cargo test --workspace
-  Repo B    Memory [global #1] test: cargo test
-  archived  [project #1] test: cargo test --lib
+Replay of 4 successful sessions, no remember    How do I test this change?
+  Repo A    [project passed] rust.test: cargo test --workspace
+  Repo B    [global passed] rust.test: cargo test --workspace
+  archived  [project passed] rust.test: cargo test
 ```
 
 ## 一次调用执行多条命令
@@ -45,24 +45,30 @@ muninn run --json --limit 256 -- git ls-files ::: git diff --stat
 
 ## 让决策跟着项目走
 
-用一个稳定的主题名记录一条已确认的结论。下次决策改变时沿用主题名，旧版自动归档。重复保存相同内容不会制造新版本。
+在 Git 仓库根目录正常开发即可。安装对应的 [IDE Hook](./docs/ADE_SETUP.md) 后，雾尼会从工具事件里学习。没有 Hook 时，`muninn run` 也能从退出码学习。无需执行 `remember`，不会监听普通终端或自动重跑命令。
+
+| 开发中发生的事 | 雾尼下次能提供什么 |
+|---|---|
+| 两个独立会话或两次 `run` 用同一条标准命令测试 | 询问怎么测试时补一行。新命令也要两次确认才替换旧版，旧版自动归档 |
+| 同一会话里编译失败，报错指向的唯一源文件发生变化，原命令重跑通过 | 再遇同一错误码时提示相关文件和复查命令。两个独立会话都验证过后，兼容项目可复用错误码和复查命令 |
+| 修改某个源文件，Git 历史中它和某个测试至少一起改过 5 次，且占比至少 60% | 下次提到该文件时提示关联测试。后续编辑发现关联减弱时自动归档 |
+
+默认仅在本机兼容项目之间共享已验证的标准命令和复查提示。Codex 原生 Shell 的使用记录只标记为本项目的 `observed`。提示一次最多一条，自动经验上限 120 字符，无关或有歧义时静默。设置环境变量 `MUNINN_LEARN=project` 可限于项目，`MUNINN_LEARN=off` 关闭自动学习和自动经验召回。详见[证据与边界](./playbooks/code-mode.md)。
 
 ```bash
-muninn remember 测试 "本地先跑 cargo test --lib"
-muninn remember 测试 "提交前跑 cargo test --workspace，覆盖 CLI 集成测试"
-muninn recall 测试
-muninn recall --archived 测试
-muninn archive 测试
+muninn recall --auto
+muninn recall --auto E0308
+muninn recall --auto --archived
 ```
 
 | 什么时候用 | 命令 | 可见范围 |
 |---|---|---|
 | 临时交接 | `muninn pin "下一步检查重试"` | 当前工作树的当前分支，最多 120 字符 |
 | 项目决策 | `muninn remember 退款 "先查幂等键，再提交退款"` | 同仓库的分支和工作树 |
-| 跨项目经验 | `muninn remember --global rust "先跑 cargo fmt --check"` | 同一用户的本机项目，需显式写入 |
+| 手写全局约定 | `muninn remember --global rust "先跑 cargo fmt --check"` | 同一用户的所有本机项目 |
 | 查找记录 | `muninn recall [--global] [--archived] [--limit N] [--json] [关键词...]` | 默认查项目和全局的现行记录，同名项目记录优先。默认 3 条，无匹配时文本静默 |
 
-每条记忆最多 160 个字符。长期记忆只保存显式提交的内容，不自动收集聊天、代码或命令日志。归档保留原文，不等于删除。请勿写入凭据。存储路径见[隐私说明](./SECURITY.md)。
+需要保留业务决策或原因时，可选用 `remember`。手写约定优先，每条最多 160 字符，同名更新自动归档，`muninn archive 退款` 可手动归档。请勿写入凭据。自动经验与手写内容分开存放，见[隐私说明](./SECURITY.md)。
 
 ## 按需接入 IDE
 

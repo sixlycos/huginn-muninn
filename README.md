@@ -4,7 +4,7 @@
 
 # Huginn & Muninn
 
-**One Rust binary for coding agents. Run independent commands together and recall project decisions across sessions.**
+**One Rust binary for coding agents. Run independent commands together and learn how each project is tested.**
 
 [简体中文](./README.zh-CN.md) · [Commands](#one-call-for-independent-commands) · [Memory](#keep-decisions-with-the-project) · [IDE setup](./docs/ADE_SETUP.md) · [Measurements](./playbooks/code-mode.md)
 
@@ -24,10 +24,10 @@ muninn demo
 To try the binary without installing, use `cargo build --release` and run `./target/release/muninn demo` or `.\target\release\muninn.exe demo` on Windows. These commands describe the current source tree. Check `muninn --help` if you have an older build.
 
 ```text
-Temporary example    How do I test this change?
-  Repo A    Memory [project #2] test: cargo test --workspace
-  Repo B    Memory [global #1] test: cargo test
-  archived  [project #1] test: cargo test --lib
+Replay of 4 successful sessions, no remember    How do I test this change?
+  Repo A    [project passed] rust.test: cargo test --workspace
+  Repo B    [global passed] rust.test: cargo test --workspace
+  archived  [project passed] rust.test: cargo test
 ```
 
 ## One call for independent commands
@@ -45,24 +45,30 @@ muninn run --json --limit 256 -- git ls-files ::: git diff --stat
 
 ## Keep decisions with the project
 
-Name a fact once. When a decision changes, save it under the same key to archive the old version. Saving identical text twice leaves the revision unchanged.
+Work at the root of a Git repository. [IDE hooks](./docs/ADE_SETUP.md) learn from the tool events you already generate. Without hooks, `muninn run` learns from its own exit codes. No `remember` step, terminal monitoring or automatic command execution.
+
+| Evidence | What you get next time |
+|---|---|
+| Two separate sessions or runner invocations agree on a standard command | Ask how to test and get one line. Replacing it takes two confirmations and archives the old version |
+| A compiler error names one source file, that file changes, and the same command passes in the same session | The error code recalls the file and check. Two independent recoveries can share just the code and command with compatible projects |
+| An edited source file changed alongside a test at least five times and in at least 60% of its commits | Mention the file to recall the test. A later edit retires the association if it weakens |
+
+By default only confirmed standard commands and recheck hints transfer between compatible projects on this machine. Native Codex shell usage stays local and is labeled `observed`. Automatic hints are capped at one line of 120 characters. Ambiguous or unrelated prompts get none. Set `MUNINN_LEARN=project` to keep learning local to the repository, or `MUNINN_LEARN=off` to disable automatic learning and retrieval.
 
 ```bash
-muninn remember test "Use cargo test --lib locally"
-muninn remember test "Run cargo test --workspace before committing to include CLI integration tests"
-muninn recall test
-muninn recall --archived test
-muninn archive test
+muninn recall --auto
+muninn recall --auto E0308
+muninn recall --auto --archived
 ```
 
 | Purpose | Command | Visibility |
 |---|---|---|
 | Temporary handoff | `muninn pin "Check retries next"` | Current branch in this worktree, up to 120 characters |
 | Project decision | `muninn remember refunds "Check the idempotency key before submitting a refund"` | Branches and worktrees of this repository |
-| Shared practice | `muninn remember --global rust "Run cargo fmt --check first"` | All projects under the same local user, by explicit request |
+| Manual global rule | `muninn remember --global rust "Run cargo fmt --check first"` | All projects under the same local user |
 | Search | `muninn recall [--global] [--archived] [--limit N] [--json] [words...]` | Defaults to three active results. A project key overrides its global namesake. No text on a miss |
 
-Facts are limited to 160 characters. Only explicit saves go into long-term memory. Prompts, code and command logs are never mined for facts. Archives retain the original text. Keep credentials out of notes. See [storage and privacy](./SECURITY.md).
+Use `remember` for decisions and rationale. Manual notes take priority and have a 160-character limit. Reusing a key archives its old value. Use `muninn archive refunds` to retire it explicitly. Keep credentials out of notes. See [storage and privacy](./SECURITY.md).
 
 ## Optional IDE hooks
 

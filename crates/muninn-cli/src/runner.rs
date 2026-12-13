@@ -193,6 +193,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
     let commands: Vec<_> = rest.as_slice().split(|arg| arg == ":::").collect();
     let start = Instant::now();
     let results = execute(&commands, jobs, limit)?;
+    crate::memory::observe_batch(&commands, &results);
     if json {
         println!(
             "{}",
