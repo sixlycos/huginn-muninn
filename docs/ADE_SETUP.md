@@ -19,7 +19,7 @@ cargo build --release
 muninn doctor
 ```
 
-Prebuilt GitHub Release binaries (from `v4.*` tags) are published as `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64`, and `muninn-windows-x86_64.exe` with `SHA256SUMS.txt`.
+The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64` and `muninn-windows-x86_64.exe`. For a release containing these features, check the file against `SHA256SUMS.txt`, rename it to `muninn` or `muninn.exe`, and place it on PATH before installing hooks. Use `muninn demo` to try the runner and memory in temporary storage.
 
 ---
 
@@ -28,9 +28,9 @@ Prebuilt GitHub Release binaries (from `v4.*` tags) are published as `muninn-lin
 When enabled, `muninn hook` runs synchronously on demand and exits immediately:
 - **PreToolUse**: Stores a pure-Rust loose Git blob of the target file, classifies external drift since the last AI write, **denies once** with a content anchor if unmerged human/external edits are present so the agent re-reads before overwriting, warns once when a sibling Orca worktree has uncommitted edits to the same file, and checks strictly local destructive commands (never `git push`, `ssh`, or remote deploys).
 - **PostToolUse / PostToolUseFailure**: Updates the per-worktree write ledger (`<git-dir>/muninn/writes.json`), checks AST rules + import-proven cross-file caller signature breaks via the incremental `postcard` index cache, verifies external lines were not silently overwritten, tracks shell command failures & repeated wall-hits (only on harnesses that emit deterministic exit codes), and adds one-line co-change reminders.
-- **SessionStart / UserPromptSubmit / PreInvocation**: Injects a compact `<=600`-character workspace blackbox once per new session (pinned note, external edit hunks, open failures, recent uncommitted AI edits) — emitting `{}` on a clean branch.
+- **SessionStart / UserPromptSubmit / PreInvocation** send the workspace handoff once per session. A prompt can also receive one matching active fact if it fits the remaining 600-character budget. Topic keys need at least two characters for automatic matching. Without signals or a match, the hook adds no context.
 
-Duplicate installation protection: `muninn init` scans existing hook entries first and skips writing if `muninn` / `cm` is already registered. `muninn uninstall` restores `.muninn.bak` (or legacy `.cm.bak`) and strips both `muninn hook` and legacy `cm hook` entries when no backup file is present.
+`muninn init` skips duplicate registrations and refuses malformed or conflicting settings. Uninstall removes managed hook entries. If the remaining settings match the backup, it restores the original bytes. Otherwise it preserves subsequent edits and keeps the backup.
 
 ### Claude Code
 ```bash

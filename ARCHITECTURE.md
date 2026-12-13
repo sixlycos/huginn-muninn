@@ -1,12 +1,19 @@
-# Architecture (`muninn` v4.0 — Pure-Rust Workspace State Recorder)
+# Huginn & Muninn architecture
 
-`muninn` is a single native Rust executable (`#![forbid(unsafe_code)]`) built specifically for **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY CLI)**, and **Orca** with **zero external runtime dependencies** (`0` Python, `0` Node daemon, `0` resident MCP server, `0` background daemons). A transitional `cm` alias binary is also built in v4.0 and prints `cm is renamed to muninn; this alias will be removed in v4.1` to stderr.
+One Rust executable exposes two independent operations to any IDE that can launch a process. Huginn runs explicit command batches. Muninn recalls named facts across sessions. Optional hooks supply short-lived workspace signals. The CLI needs neither a model nor an always-on service.
+
+## Execution and recall
+
+- [Command runner](./crates/muninn-cli/src/runner.rs) parses the whole batch before starting a child. The CLI dispatches `run` before repository discovery. A bounded worker pool drains stdout and stderr concurrently, retaining a head and rolling tail for each. The caller receives results in input order. No command cache, shell expansion or log files are involved.
+- [Memory](./crates/muninn-cli/src/memory.rs) resolves project storage from the common Git directory and global storage from the user's Muninn home. Same-key updates supersede prior facts. Project facts take precedence. Explicit search matches all query terms in the key or text. Hook matching uses only the first 4,096 prompt characters and the key. A prompt match never triggers a code scan.
+- [Storage](./crates/muninn-cli/src/memory/store.rs) keeps a 256 KiB active catalog per scope. A writer locks that scope, re-reads the catalog, saves the outgoing revision and atomically replaces the catalog. Readers ignore archive copies of still-active revisions. Replays of identical text are no-ops. A full catalog rejects new data until the user archives an entry. Only explicit history searches read old revisions.
+- [Workspace state](./crates/muninn-recorder/src/signals.rs) has a different lifetime. Pins, failed commands and uncommitted writes stay per worktree. Both the session handoff and read-only status reuse one lazy `git cat-file --batch` process per scan, falling back for paths containing line breaks or protocol errors. Only the session path prunes committed entries. A prompt hint must fit alongside higher-priority signals within 600 characters. The [adapter](./crates/muninn-cli/src/hook.rs) remembers up to 64 recent session and hint digests per worktree.
 
 ## 1. Three Hard Sovereignty Boundaries (Anti-Jobs)
 
-1. **Hands off remote workflows**: `muninn` **never** intercepts, wraps, or blocks `git push`, `ssh`, `gh`, `wrangler`, or deployment commands. Pushing and deploying belong strictly to the developer.
-2. **No silent config edits**: `muninn init` with no flags is 100% read-only (`0` files modified). Every hook write requires an explicit flag (`--claude`, `--codex`, `--antigravity`, `--project-rules`), skips if already installed, and saves a `.muninn.bak` backup before first modification. `muninn uninstall` restores `.muninn.bak` / legacy `.cm.bak` backups cleanly, strips both `muninn hook` and legacy `cm hook` entries when no backup is present, and never touches third-party groups like `orca-status`.
-3. **100% offline runtime & zero ghost processes**: `muninn hook` executes synchronously on demand and exits immediately.
+1. Hooks leave remote workflows alone. The explicit runner executes the programs supplied by the caller with the caller's permissions.
+2. Plain `muninn init` only previews. Hook installation requires explicit flags, validates the target configuration and backs up existing settings. Uninstall removes managed handlers and preserves later edits.
+3. Hooks and memory operate locally. Each invocation exits when its work is done. Programs started by a user can have their own network and filesystem effects.
 
 ## 2. Crate Layout (6 Workspace Crates, `#![forbid(unsafe_code)]`)
 
@@ -17,7 +24,7 @@
 | [`crates/muninn-polyglot`](./crates/muninn-polyglot) | Monorepo sub-project auto-sensing (`package.json`, `tsconfig.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, etc.), 7 built-in static Tree-sitter AST languages (`TS`, `TSX`, `JS`, `Vue/Svelte/Astro <script>`, `Python`, `Go`, `Rust`), extended language detection (including `C`, `C++`, `Java`, `C#` via local `~/.muninn/grammars` plugin dir), and `postcard` + `crc32fast` incremental reverse-import index cache (`<git-dir>/muninn/index.bin`) for import-proven cross-file caller checks. |
 | [`crates/muninn-rules`](./crates/muninn-rules) | Dual-layer readable TOML rules (`~/.muninn/rules.toml` + optional `.muninn/rules.toml`, with non-destructive read compatibility for legacy `~/.cm/rules.toml` & `.cm/rules.toml`), `$VAR` / `$$$` code templates (AST comment-masked), and strictly local file/command safety checks. |
 | [`crates/muninn-timeline`](./crates/muninn-timeline) | Working-tree shadow-Git checkpoints (`muninn checkpoint`, `muninn timeline`, and full-tree `muninn undo` / `muninn redo` fallback) via isolated `<git-dir>/muninn/temp.index` + `refs/muninn/checkpoints/<seq>` without touching `git log`. |
-| [`crates/muninn-cli`](./crates/muninn-cli) | Single-binary `muninn` entrypoint (+ transitional `cm` alias binary), `init`/`uninstall`/`doctor`/`brief`/`status --json`/`check`/`undo`/`redo`/`checkpoint`/`timeline`/`pin`/`rules`/`lang`/`hook`, and UTF-8 BOM / UTF-16LE resilient hook stdin/stdout handling. |
+| [`crates/muninn-cli`](./crates/muninn-cli) | Native runner, versioned memory, command routing, hook adapters, configuration and demo. The transitional `cm` alias uses the same entry point. |
 
 ## 3. Orca Integration
 

@@ -39,7 +39,7 @@ jobs:
           key: ${{ matrix.target }}
 
       - name: Build release binary
-        run: cargo build --release --bin muninn --target ${{ matrix.target }}
+        run: cargo build --release --locked --bin muninn --target ${{ matrix.target }}
 
       - name: Package asset & SHA-256 checksum
         shell: bash
@@ -57,6 +57,15 @@ jobs:
           else
             shasum -a 256 "${{ matrix.asset }}" > "${{ matrix.asset }}.sha256"
           fi
+
+      - name: Make a ready-to-run Windows ZIP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = 'dist/muninn-windows-x86_64.zip'
+          Compress-Archive -LiteralPath 'target/${{ matrix.target }}/release/muninn.exe', 'docs/START-HERE.txt', 'LICENSE' -DestinationPath $zip
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  muninn-windows-x86_64.zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:

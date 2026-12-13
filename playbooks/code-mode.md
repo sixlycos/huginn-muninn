@@ -1,31 +1,53 @@
-# Playbook · Code Mode（`cm` v3.2 进阶排障手册）
+# Muninn 命令执行与记忆接口
 
-仅在遇到 `USAGE_ERROR`、多步交互、自定义框架或排障时按需查阅。
+## IDE 调用约定
 
-## 命令速查与容错规则
-- `cm check [files...] [--files f1,f2] [--cwd dir] [--typecheck] [--unslop] [--report-only]`
-  - 无单测时自动按改动后缀降级为静态核验（`tsc --noEmit` / `py_compile` / `node --check` / `go vet` / `json.load`）并签发回执。
-- `cm ui <route_or_url> [--before|--after] [--cwd dir] [--port N] [--act 'click:sel' --act 'fill:sel=val'] [--allow-http-errors] [--browser chromium|webkit]`
-  - `--before` 恒返 `exit 0` 且 `verified: false`，只写 `%TEMP%/cm-ui-baseline-<sha1>/` 暂存区，绝不污染 Orca `chat-scratch`。
-  - `--after` 仅在双视口（`390×844` + `1440×900`）零 console error、零未豁免 `>=400`、零横向溢出（`>2px`）时晋升 `<512KB` 并排对比 HTML 至 `ORCA_CHAT_SCRATCH_DIR` 并签发回执。
-  - 选择器支持等号与属性引号（如 `--act 'fill:input[type="password"]=secret'`）。
-- `cm server [routes] [--cwd dir] [--port N] [--cmd "..."] [--seo] [--ui /route --after] [--check "..."] [--no-reuse]`
-  - 默认安全复用同仓已运行开发服（通过 `~/.cache/huginn-servers/` + macOS/Linux `lsof`/`ps` 或 Windows `netstat`/`CIM` 校验同仓且剔除 `9222/9223/9229/9230`）。
-  - 就绪探针秒退：连续 2 次 `4xx` 报 `READY_ROUTE_404`/`4XX`，连续 3 次 `5xx` 报 `COMPILE_OR_RUNTIME_ERROR`。
-- `cm batch --cmd 'label::cmd1' --cmd 'cmd2' [--seq] [--fail-fast] [--grep pat] [--cwd dir]`
-  - `label::cmd` 仅识别无代码后缀的短标签，完整保留 `pytest a.py::test_b`、`cargo a::b`、`[::1]`。
-  - `--fail-fast` 在首个命令失败 `<0.2s` 内通过进程组连根终止兄弟进程树（POSIX `killpg` / Windows `taskkill /F /T`）。
-- `cm http <url1,url2> [--seo]`：支持 `?ids=1,2` 不误切；逐跳复查 301/302/307/308 重定向红线；`--seo` 检查 title/description/canonical/noindex/`X-Robots-Tag`。
-- `cm unslop <files...> [--mode auto|general|reading]`：读 stdin 传 `-`。
-- `cm doctor [dir]` / `cm report [--days 7] [--precheck] [--json]` / `cm selftest`。
-
-## 仓库级 `.cm.json` 可选覆写
-```json
-{
-  "framework": "nextjs",
-  "dev_cmd": ["pnpm", "dev"],
-  "port": 3000,
-  "ready_path": "/",
-  "test_cmd": ["pnpm", "test"]
-}
+```bash
+muninn run --jobs 4 --limit 512 --json -- git status -sb ::: git log -1 --oneline
+muninn status --short
+muninn recall --json test
 ```
+
+把命令和参数逐个传给进程。独立的 `:::` 是保留分隔符，参数内的 `pkg::test` 不受影响。每批允许 1 至 16 条命令，`--jobs` 取 1 至 16，默认 4。启动前校验参数，所有子命令共享调用方的工作目录、环境和权限。标准输入关闭，没有内置超时，不适合常驻服务或交互命令。请逐条判断子命令权限，不要给整个执行器免审。
+
+`run --json` 返回 `elapsed_ms` 和按输入顺序排列的 `results`。每项包含从 1 开始的 `index`、`exit`、`elapsed_ms`、原始总字节数 `bytes`、`truncated`、`stdout` 和 `stderr`。批次退出码取输入顺序中首个非零值，全部成功返回 0，启动失败记 127，子进程没有退出码时记 1。
+
+`--limit` 取 1 至 65,536，每条命令默认 2,048 个 UTF-8 字节。双流同时读到结束，各自保留首尾，并让另一侧利用剩余空间。非 UTF-8 字节用替代字符显示。预算只算解码后的正文，JSON 转义、标题和元数据另计。输出只作预览，`truncated=true` 时中段可能包含关键错误。可用工具本身的过滤选项缩小范围。请勿为了看日志重放有副作用的命令。
+
+## 记忆的生命周期
+
+```bash
+muninn remember test "cargo test --lib"
+muninn remember test "cargo test --workspace"
+muninn recall test
+muninn recall --archived test
+muninn archive test
+```
+
+- 主题名最多 48 个字符，首字符为字母或数字，其余可包含点、短横线、下划线。支持中文，大小写归一。正文合并空白后最多 160 个字符。
+- 默认写入 Git 项目。同名更新自动归档旧版。要跨项目共享，写入和归档时把 `--global` 放在主题名前。归档项目记录后，同名全局记录会重新可见。
+- `recall` 搜索主题名和正文，多个词须全部命中。默认 3 条，`--limit` 取 1 至 20。加 `--global` 只查全局，加 `--archived` 只查归档。JSON 返回数组，每项含 `scope`、`key`、`text`、作用域版本号 `revision` 和毫秒时间戳 `at`。
+- 安装 Hook 后，提问前 4,096 个字符出现完整主题名时最多补一条。先查项目，再查全局。相同作用域选更长的主题，长度相同选较新版本。最近 64 条会话投递记录用于去重。没有匹配时不增加提示文本。只需手动查询时无需安装 Hook。
+
+## 复测方法
+
+Windows x86_64，Rust 1.94.1，Git 2.44.0，release 构建。下列 4 条查询固定在仓库提交 `a8cd4a9`，可从仓库根目录复跑。
+
+```bash
+muninn run --jobs 4 --limit 256 -- git log -50 --oneline a8cd4a9 ::: git ls-tree -r --name-only a8cd4a9 ::: git diff --stat a8cd4a9~10 a8cd4a9 ::: git grep -n "pub fn" a8cd4a9 -- crates/muninn-recorder/src
+```
+
+预热 1 次，交替测量 11 轮，每轮都启动新进程，计时包含启动。直接逐条执行 Git 的中位数为 122.0 ms（119.7 至 133.3），`--jobs 1` 为 130.4 ms（128.5 至 146.4），`--jobs 4` 为 66.0 ms（64.5 至 80.9）。四条均退出 0，并核对原始字节数与首尾。并发缩短了这组独立命令的等待时间。
+
+以 `o200k_base` 分别计算原始标准输出拼接文本和完整 CLI 文本预览。原始 18,691 字节、5,837 个 token，预览 1,152 字节、369 个 token。这个数字包含预览标题，未计入输入指令、宿主工具协议或模型内部开销。工具本身不加载分词器。
+
+同机另测打包后的 Git 仓库。16 条记录均分为已提交且换行变化、未提交、未跟踪、外部修改四类。对照构建为 `a8cd4a9`，每版预热后交替测 9 轮。每轮核对除时间戳外的状态输出、只读账本字节和会话清理结果。
+
+| 操作 | 原版中位数 | 新版中位数 |
+|---|---:|---:|
+| `status --json`，16 条，打包对象 | 565.60 ms | 31.50 ms |
+| Claude `SessionStart` 协议回放，同一组数据 | 567.82 ms | 32.52 ms |
+| `status --json`，16 条，松散对象 | 331.90 ms | 37.45 ms |
+| `status --json`，仅 1 条松散对象 | 26.04 ms | 26.22 ms |
+
+Git Trace2 记录的打包对象查询从 28 个 `cat-file` 进程减至 1 个。单条记录没有显著改善。协议回放未连接在线模型。结果随硬件、Git 对象布局、命令耗时与输出内容变化。

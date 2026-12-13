@@ -30,7 +30,14 @@ muninn doctor
 
 ## 3. Everyday Commands
 
+`muninn demo` exercises both commands and memory without installing hooks. Batch only independent, authorized, non-interactive tasks. Treat a truncated preview as partial evidence. Save concise verified facts under stable keys. Use `--global` only for facts explicitly intended for every project.
+
 ```bash
+muninn run --json --limit 512 -- git status -sb ::: git log -1 --oneline
+muninn status --short                # Handoff only, silent if empty
+muninn recall [words...]             # At most 3 active facts by default
+muninn remember <key> "<one fact>"   # Project scope, previous revision archived
+muninn archive <key>                 # History stays searchable with recall --archived
 muninn brief [paths...]              # Polyglot sub-projects, exports, import-proven callers & pinned note
 muninn status [--json] [--path <wt>] # Read-only worktree signals (external edits, failures, denials, sibling worktrees)
 muninn check [files...] [--fast]     # TOML code rules + import-proven caller signature checks + sub-project checks

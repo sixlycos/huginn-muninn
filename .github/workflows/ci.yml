@@ -54,6 +54,8 @@ jobs:
             ALIAS_BIN="./target/release/cm.exe"
           fi
           "$BIN" --version
+          "$BIN" demo
+          "$BIN" run --json -- git --version ::: "$BIN" --version
           "$BIN" doctor
           "$BIN" init
           "$BIN" lang list

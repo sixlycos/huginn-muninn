@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to Huginn & Muninn (`cm`) are documented in this file.
+## Unreleased
+
+- Added `muninn run` for bounded parallel execution with ordered results, JSON and per-command output budgets.
+- Added named project and shared facts with `remember`, `recall` and `archive`. Prompt hooks can deliver one relevant active fact within the existing handoff budget.
+- Added `muninn demo` and `status --short`. Status and session startup now batch Git object reads.
+- Hook setup rejects invalid or conflicting configuration. Uninstall preserves settings changed after installation.
 
 ## [3.1.1] - 2026-12-11
 

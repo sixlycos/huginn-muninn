@@ -3,14 +3,16 @@
 ## 1. Hard Sovereignty Boundaries
 
 - **Pure-Rust, zero `unsafe`**: All workspace crates enable `#![forbid(unsafe_code)]`.
-- **Hands off remote workflows**: `muninn` never intercepts, wraps, or prompts on `git push`, `ssh`, `gh`, `wrangler`, or deployment commands.
+- Hooks leave pushes, SSH and deployments under the developer's control. Treat `muninn run` as permission to run each supplied program. Do not blanket-approve the runner in an IDE. It inherits the calling user's environment and privileges and provides no sandbox or timeout. Command output can contain sensitive data. The runner does not save logs or redact its previews.
 - **Strictly local destructive command safety**: `muninn-rules` checks only local catastrophic commands (e.g., filesystem root wipes, hard working-tree resets, writing live private keys/API tokens into tracked files).
 - **100% offline runtime & zero daemons**: `muninn hook` executes synchronously on demand and exits immediately; no background network calls or resident servers.
 
 ## 2. Per-Worktree State & Secret Redaction
 
 - Worktree state is stored locally under `<git-dir>/muninn/` (`writes.json`, `failures.json`, `denials.json`, `reverts.json`, `pin.json`, `delivered.json`, `pin_delivered.json`, `timeline.json`, `cochange.bin`, `index.bin`) and is never staged into commits.
-- Recorded shell command failures (`failures.json`) scrub common secret patterns (tokens, bearer headers, key-value credentials, PEM blocks) before persisting or injecting into a new session's blackbox.
+- Recorded shell command failures (`failures.json`) scrub common token, bearer and key-value patterns. This is best effort. Host tools, shell history and installed hooks may record commands independently.
+- Explicit project facts live in `<common-git-dir>/muninn/memory/`, shared by worktrees. Explicit `--global` facts live in `~/.muninn/memory/` (or the configured Muninn home) and can appear in any local project. The CLI rejects common credential patterns on save. Keep secrets out of keys, facts and arguments.
+- `current.json` and `archive/*.json` are local plaintext. Archiving retires a fact from automatic recall and preserves the original. Removing hooks leaves these records intact. Hooks compare prompt text in memory and persist a delivery digest, never the prompt. A matching fact can become visible to the IDE and its model.
 - Automatic hook snapshots skip untracked files larger than 1 MiB and never push refs to any remote.
 
 ## 3. Secret Scanning in CI
