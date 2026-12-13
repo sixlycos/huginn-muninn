@@ -98,7 +98,7 @@ impl Report {
                             .or_else(|| c.get(6))
                             .and_then(|s| s.as_str().parse().ok())
                             .unwrap_or(0),
-                        types: mismatch(&c[8]),
+                        types: mismatch(&c[8]).unwrap_or_default(),
                     });
                     self.headline = Some(c[8].into());
                 }
@@ -121,7 +121,7 @@ impl Report {
                 }
             }
             if issue.types.is_none() && line.starts_with('|') && line.contains("expected ") {
-                issue.types = mismatch(line);
+                issue.types = mismatch(line).unwrap_or_default();
             }
         }
         if let Some(result) = line.strip_prefix("test result: ") {
@@ -169,6 +169,28 @@ impl Report {
         self.issue
             .as_ref()
             .filter(|i| self.errors == 1 && i.line > 0 && i.column > 0 && !i.path.is_empty())
+    }
+
+    // A shortened shell report can identify a file, but never proves a particular edit.
+    pub fn file_only(&self, body: &str) -> Option<Issue> {
+        let issue = self.issue.as_ref()?;
+        if self.errors != 1 || !issue.path.is_empty() || !issue.code.starts_with('E') {
+            return None;
+        }
+        static PATH: OnceLock<Regex> = OnceLock::new();
+        let path = PATH.get_or_init(|| Regex::new(r"(?m)(?:^|\s)([\w./\\-]+\.rs)\b").unwrap());
+        let mut mentions = path.captures_iter(body);
+        let file = mentions.next()?.get(1)?.as_str();
+        if mentions.next().is_some() || !self.headline.as_deref()?.contains(file) {
+            return None;
+        }
+        Some(Issue {
+            code: issue.code.clone(),
+            path: file.replace('\\', "/"),
+            line: 0,
+            column: 0,
+            types: None,
+        })
     }
 
     pub fn error_count(&self) -> usize {
@@ -220,22 +242,33 @@ impl Report {
 }
 
 // Include only public primitive and standard library type names in transferable evidence.
-pub(crate) fn mismatch(line: &str) -> Option<String> {
+// Distinguish a prompt without a signature from one containing private or ambiguous types.
+pub(crate) fn mismatch(line: &str) -> Result<Option<String>, ()> {
     if !line.contains("expected ") && !line.contains("not assignable to type") {
-        return None;
+        return Ok(None);
     }
     static TYPES: OnceLock<Regex> = OnceLock::new();
     let re=TYPES.get_or_init(||Regex::new(
         r"expected \x60([^\x60]+)\x60, found \x60([^\x60]+)\x60|Type '([^']+)' is not assignable to type '([^']+)'"
     ).unwrap());
-    let c = re.captures(line)?;
+    let mut pairs = re.captures_iter(line);
+    let Some(c) = pairs.next() else {
+        return if line.contains("expected \x60") || line.contains("not assignable to type") {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
+    if pairs.next().is_some() {
+        return Err(());
+    }
     let (found, expected) = if c.get(1).is_some() {
         (&c[2], &c[1])
     } else {
         (&c[3], &c[4])
     };
     let pair = format!("{found} -> {expected}");
-    known_types(&pair).then_some(pair)
+    known_types(&pair).then_some(Some(pair)).ok_or(())
 }
 
 pub(crate) fn known_types(pair: &str) -> bool {

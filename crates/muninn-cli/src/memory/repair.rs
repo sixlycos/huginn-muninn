@@ -50,6 +50,13 @@ pub(super) struct Attempt {
     exit: i32,
     at: i64,
     digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started: Option<String>,
+}
+
+pub(super) enum Verification<'a> {
+    Shell(&'a str),
+    Run(Option<String>),
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -147,8 +154,7 @@ impl Attempt {
         at: i64,
     ) -> Option<Self> {
         if !code_matches(&issue.code, recipe)
-            || issue.line == 0
-            || issue.column == 0
+            || (issue.line == 0) != (issue.column == 0)
             || exit == 0
             || !matches!(
                 (issue.code.starts_with("TS"), issue.path.rsplit('.').next()),
@@ -158,18 +164,21 @@ impl Attempt {
             return None;
         }
         let bytes = read_source(root, &issue.path)?;
-        let line = std::str::from_utf8(&bytes)
-            .ok()?
-            .lines()
-            .nth(issue.line - 1)?;
-        if issue.column > line.len() + 1 {
-            return None;
+        if issue.line != 0 {
+            let line = std::str::from_utf8(&bytes)
+                .ok()?
+                .lines()
+                .nth(issue.line - 1)?;
+            if issue.column > line.len() + 1 {
+                return None;
+            }
         }
         Some(Self {
             issue: issue.clone(),
             exit,
             at,
             digest: blake3::hash(&bytes).to_hex().to_string(),
+            started: None,
         })
     }
 
@@ -177,17 +186,70 @@ impl Attempt {
         (0..=HOUR).contains(&now.saturating_sub(self.at))
     }
 
-    pub fn resolve(self, root: &Path, recipe: &Recipe, now: i64) -> Option<Recovery> {
+    fn stamp(&self, digest: &str, call: &str) -> String {
+        blake3::hash(format!("{}:{}:{digest}:{call}", self.at, self.digest).as_bytes())
+            .to_hex()
+            .to_string()
+    }
+
+    // Direct commands carry the stamp in memory. Only separate pre/post hook processes
+    // need to persist it, and only for an outstanding matching failure.
+    pub fn begin(
+        repo: &GitRepoPaths,
+        recipe: &Recipe,
+        session: Option<&str>,
+        call: &str,
+    ) -> Option<String> {
+        let dir = repo.common_git_dir.join("muninn/memory");
+        let book = Book::load(&dir).ok()?;
+        if book.attempts.is_empty() {
+            return None;
+        }
+        let key = key(repo, recipe, session);
+        let attempt = book
+            .attempts
+            .get(&key)
+            .filter(|a| a.live(chrono::Utc::now().timestamp_millis()))?;
+        let bytes = read_source(&repo.repo_top, &attempt.issue.path)?;
+        let stamp = attempt.stamp(blake3::hash(&bytes).to_hex().as_str(), call);
+        if session.is_some() {
+            let _ = Book::edit(&dir, |book| {
+                if let Some(current) = book
+                    .attempts
+                    .get_mut(&key)
+                    .filter(|a| a.at == attempt.at && a.digest == attempt.digest)
+                {
+                    current.started = Some(stamp.clone());
+                }
+            });
+        }
+        Some(stamp)
+    }
+
+    pub fn resolve(
+        self,
+        root: &Path,
+        recipe: &Recipe,
+        now: i64,
+        verification: Verification<'_>,
+    ) -> Option<Recovery> {
         if !self.live(now) || !code_matches(&self.issue.code, recipe) {
             return None;
         }
         let issue = &self.issue;
         let bytes = read_source(root, &issue.path)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
-        if digest == self.digest {
+        let stable = match verification {
+            Verification::Shell(call) => self
+                .started
+                .as_ref()
+                .is_none_or(|stamp| *stamp == self.stamp(&digest, call)),
+            Verification::Run(stamp) => stamp? == self.stamp(&digest, ""),
+        };
+        if digest == self.digest || !stable {
             return None;
         }
-        let repair = Repair {
+        let repair = (issue.line != 0).then(|| Repair {
             edit: identify(&bytes, issue, &self.digest),
             types: issue.types.clone(),
             site: Some(Site {
@@ -197,14 +259,14 @@ impl Attempt {
                 failed_at: self.at,
                 digest,
             }),
-        };
-        if !repair.valid(&issue.code) {
+        });
+        if repair.as_ref().is_some_and(|r| !r.valid(&issue.code)) {
             return None;
         }
         Some(Recovery {
             code: issue.code.clone(),
             text: format!("{} changed before {} passed", issue.path, recipe.command),
-            repair: Some(repair),
+            repair,
         })
     }
 }

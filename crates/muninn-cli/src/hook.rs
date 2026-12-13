@@ -296,6 +296,18 @@ pub fn handle_hook_command_full(
                 return verdict.into_hook_response(ev.harness);
             }
 
+            if is_shell_tool(&ev.tool_name)
+                && caps.can_capture_shell_failure
+                && ev.tool_args["run_in_background"].as_bool() != Some(true)
+            {
+                if let (Some(repo), Some(cmd)) = (
+                    discover_git_repo(&cwd).filter(|r| r.repo_top == cwd),
+                    extract_shell_command(&ev.tool_args),
+                ) {
+                    memory::observe_shell(&repo, cm_home, &ev, &cmd);
+                }
+            }
+
             // 2. External drift guard (deny once) + per-file pure-Rust Git loose blob snapshot
             let mut pre_edit_note: Option<String> = None;
             if is_file_mutation_tool(&ev.tool_name) {

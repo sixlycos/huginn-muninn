@@ -1,20 +1,16 @@
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
-use std::sync::OnceLock;
 
 use crate::diagnostic::{Issue, Scan};
 use chrono::Utc;
 use muninn_protocol::{resolve_muninn_home, HarnessKind, HookLifecycle, NormalizedEvent};
 use muninn_recorder::cochange::CochangeCache;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
-use muninn_recorder::ledger::FailuresLedger;
 use muninn_recorder::signals::{parse_agy_command_result, parse_claude_exit_code};
-use regex::Regex;
 
 use super::book::{Book, Evidence, Fact, DAY};
 use super::recipe::{recognize, Recipe};
-use super::repair::{self, Attempt, Recovery, Repair};
+use super::repair::{self, Attempt, Recovery, Repair, Verification};
 use super::{topic_matches, Hit, Memory};
 
 #[derive(PartialEq)]
@@ -38,8 +34,9 @@ fn record(
     recipe: Recipe,
     proof: Evidence,
     witness: &str,
-    session: Option<&str>,
+    verification: Verification<'_>,
 ) {
+    let session = matches!(verification, Verification::Shell(_)).then_some(witness);
     let dir = repo.common_git_dir.join("muninn/memory");
     let now = Utc::now().timestamp_millis();
     let mut promoted = false;
@@ -49,15 +46,13 @@ fn record(
         if proof != Evidence::Passed {
             return;
         }
-        let attempt = if !book.attempts.is_empty() {
-            book.attempts.remove(&repair::key(repo, &recipe, session))
-        } else {
-            None
-        };
-        let recovery = match attempt {
-            Some(a) => a.resolve(&repo.repo_top, &recipe, now),
-            None => session.and_then(|s| recovered(repo, s, &recipe)),
-        };
+        if book.attempts.is_empty() {
+            return;
+        }
+        let recovery = book
+            .attempts
+            .remove(&repair::key(repo, &recipe, session))
+            .and_then(|a| a.resolve(&repo.repo_top, &recipe, now, verification));
         let Some(Recovery { code, text, repair }) = recovery else {
             return;
         };
@@ -132,63 +127,67 @@ fn similar(repo: &GitRepoPaths, home: &Path, issue: &Issue) -> Option<Hit> {
         .find(|h| h.lesson(&issue.code, types, &manual))
 }
 
-pub(crate) fn scan_command(cmd: &[String]) -> bool {
-    mode() != Mode::Off
-        && cmd.len() <= 12
-        && cmd.iter().all(|arg| arg.len() <= 128)
-        && super::recipe::literal(&cmd.join(" ")).is_some()
+pub(crate) struct Check {
+    repo: GitRepoPaths,
+    recipe: Recipe,
+    started: Option<String>,
+}
+
+pub(crate) fn start_run(cmd: &[String]) -> Option<Check> {
+    if mode() == Mode::Off
+        || cmd.len() > 12
+        || cmd
+            .iter()
+            .any(|arg| arg.is_empty() || arg.len() > 128 || arg.contains(char::is_whitespace))
+    {
+        return None;
+    }
+    let command = cmd.join(" ");
+    let cwd = std::env::current_dir().ok()?;
+    let recipe = recognize(&command, &cwd)?;
+    let repo = discover_git_repo(&cwd).filter(|r| r.repo_top == cwd)?;
+    let started = Attempt::begin(&repo, &recipe, None, "");
+    Some(Check {
+        repo,
+        recipe,
+        started,
+    })
 }
 
 pub(crate) fn observe_batch(
-    commands: &[&[String]],
+    witness: &str,
     results: &mut [crate::runner::Outcome],
     focus_limit: Option<usize>,
 ) {
-    if mode() == Mode::Off {
-        return;
-    }
-    let Ok(cwd) = std::env::current_dir() else {
-        return;
-    };
-    let witness = format!(
-        "run:{}:{}",
-        std::process::id(),
-        Utc::now().timestamp_micros()
-    );
-    for (cmd, result) in commands.iter().zip(results) {
-        if cmd
-            .iter()
-            .any(|s| s.is_empty() || s.contains(char::is_whitespace))
-        {
-            continue;
-        }
-        let Some(recipe) = recognize(&cmd.join(" "), &cwd) else {
+    for result in results {
+        let Some(Check {
+            repo,
+            recipe,
+            started,
+        }) = result.check.take()
+        else {
             continue;
         };
-        if let Some(repo) = discover_git_repo(&cwd).filter(|r| r.repo_top == cwd) {
-            if result.inconclusive {
-                reject(&repo, &recipe, None, 0, None);
-            } else if result.exit == 0 {
-                record(
-                    &repo,
-                    &resolve_muninn_home(),
-                    recipe,
-                    Evidence::Passed,
-                    &witness,
-                    None,
-                );
-            } else {
-                if let Some(issue) = &result.issue {
-                    if let Some(limit) = focus_limit {
-                        if let Some(hit) = similar(&repo, &resolve_muninn_home(), issue) {
-                            if let Some(edit) = hit.repair.and_then(|r| r.edit) {
-                                result.add_hint(&format!("{} history: {edit}", hit.scope), limit);
-                            }
-                        }
+        if result.inconclusive {
+            reject(&repo, &recipe, None, 0, None);
+        } else if result.exit == 0 {
+            record(
+                &repo,
+                &resolve_muninn_home(),
+                recipe,
+                Evidence::Passed,
+                witness,
+                Verification::Run(started),
+            );
+        } else {
+            if let (Some(issue), Some(limit)) = (&result.issue, focus_limit) {
+                if let Some(hit) = similar(&repo, &resolve_muninn_home(), issue) {
+                    if let Some(edit) = hit.repair.and_then(|r| r.edit) {
+                        result.add_hint(&format!("{} history: {edit}", hit.scope), limit);
                     }
                 }
-                reject(&repo, &recipe, None, result.exit, result.issue.as_ref());
             }
+            reject(&repo, &recipe, None, result.exit, result.issue.as_ref());
         }
     }
 }
@@ -215,12 +214,24 @@ pub(crate) fn observe_shell(
     }
     let session = ev.session_id.as_deref()?;
     let recipe = recognize(cmd, &repo.repo_top)?;
+    let call = ev.tool_use_id.as_deref().unwrap_or_default();
+    if ev.event == HookLifecycle::PreToolUse {
+        Attempt::begin(repo, &recipe, Some(session), call);
+        return None;
+    }
     let diagnostic = |exit: Option<i32>, body: &str| {
         let mut scan = Scan::default();
         scan.push(body.as_bytes());
         let report = scan.finish();
         if let Some(exit) = exit {
-            reject(repo, &recipe, Some(session), exit, report.single_issue());
+            let short = report.file_only(body);
+            reject(
+                repo,
+                &recipe,
+                Some(session),
+                exit,
+                report.single_issue().or(short.as_ref()),
+            );
         }
         let issue = report.single_issue()?;
         if !code_matches(&issue.code, &recipe) {
@@ -266,7 +277,14 @@ pub(crate) fn observe_shell(
         reject(repo, &recipe, Some(session), 0, None);
         return None;
     }
-    record(repo, home, recipe, proof, session, Some(session));
+    record(
+        repo,
+        home,
+        recipe,
+        proof,
+        session,
+        Verification::Shell(call),
+    );
     None
 }
 
@@ -283,62 +301,6 @@ pub(super) fn source_path(path: &str) -> bool {
             path.rsplit('.').next(),
             Some("rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "py")
         )
-}
-
-// Only a code and a single changed relative file survive the failure ledger.
-fn recovered(repo: &GitRepoPaths, session: &str, recipe: &Recipe) -> Option<Recovery> {
-    let command = recipe.command;
-    let ledger = FailuresLedger::load(repo);
-    let failure = ledger
-        .entries
-        .values()
-        .filter(|f| f.command == command && f.session_id == session)
-        .max_by_key(|f| f.at)?;
-    if failure.mentioned_file_hashes.len() != 1
-        || !(0..=3600).contains(&(Utc::now().timestamp().saturating_sub(failure.at)))
-    {
-        return None;
-    }
-    let (file, hash) = failure.mentioned_file_hashes.first_key_value()?;
-    if !source_path(file) {
-        return None;
-    }
-    let path = repo.repo_top.join(file);
-    let meta = fs::symlink_metadata(&path).ok()?;
-    if !meta.is_file()
-        || meta.len() > 300 * 1024
-        || !path
-            .canonicalize()
-            .ok()?
-            .starts_with(repo.repo_top.canonicalize().ok()?)
-    {
-        return None;
-    }
-    if blake3::hash(&fs::read(path).ok()?).to_hex().as_str() == hash {
-        return None;
-    }
-    static CODE: OnceLock<Regex> = OnceLock::new();
-    let re =
-        CODE.get_or_init(|| Regex::new(r"\berror(?:\[(E[0-9]{4})\]| (TS[0-9]{4})\b)").unwrap());
-    let mut codes = failure
-        .stderr_tail
-        .iter()
-        .flat_map(|l| re.captures_iter(l))
-        .filter_map(|c| c.get(1).or_else(|| c.get(2)))
-        .map(|m| m.as_str());
-    let code = codes.next()?;
-    if codes.any(|other| other != code)
-        || !code_matches(code, recipe)
-        || !(file.ends_with(".rs") && code.starts_with('E')
-            || (file.ends_with(".ts") || file.ends_with(".tsx")) && code.starts_with("TS"))
-    {
-        return None;
-    }
-    Some(Recovery {
-        code: code.into(),
-        text: format!("{file} changed before {command} passed"),
-        repair: None,
-    })
 }
 
 pub(super) fn code_matches(code: &str, recipe: &Recipe) -> bool {
@@ -537,7 +499,7 @@ pub(super) fn matches_topic(hit: &Hit, prompt: &str) -> bool {
 }
 
 pub(super) fn hint(mem: &Memory, prompt: &str, original: &str, manual: &[Hit]) -> Option<String> {
-    let types = crate::diagnostic::mismatch(original);
+    let types = crate::diagnostic::mismatch(original).ok()?;
     let mut relevant: Vec<_> = hits(mem, false, false, Some(prompt))
         .into_iter()
         .filter(|h| !manual.iter().any(|m| m.shadows(h)))

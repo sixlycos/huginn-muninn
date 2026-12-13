@@ -578,6 +578,101 @@ fn learn_cases(root: &Path, first: bool) {
 }
 
 #[test]
+fn recovery_cannot_cross_a_branch_or_revive_a_discarded_failure() {
+    for branch in [true, false] {
+        let tmp = workspace();
+        let root = tmp.path();
+        let path = root.join("a/f.rs");
+        let head = root.join("a/.git/HEAD");
+        fs::write(&path, "    x\n").unwrap();
+        fs::write(&head, "ref: refs/heads/one\n").unwrap();
+        let mut event = failure_event("s", "f.rs", true);
+        if !branch {
+            event["error"] = json!(format!(
+                "{}\n{}",
+                rust_error("f.rs", true),
+                rust_error("f.rs", true)
+            ));
+        }
+        hook(&mut cli(root, "a"), "claude", event);
+        if branch {
+            fs::write(&head, "ref: refs/heads/two\n").unwrap();
+        }
+        fs::write(path, "    x.to_owned()\n").unwrap();
+        hook(&mut cli(root, "a"), "claude", shell("s", "cargo check"));
+        let hits = recall(root, "a", &["E0308"]);
+        assert!(hits.is_empty(), "branch={branch} {hits:?}");
+    }
+}
+
+#[test]
+fn a_hook_retry_can_only_certify_a_file_already_edited_at_launch() {
+    for generated in [true, false] {
+        let tmp = workspace();
+        let root = tmp.path();
+        let path = root.join("a/name.rs");
+        fs::write(&path, "    x\n").unwrap();
+        hook(
+            &mut cli(root, "a"),
+            "claude",
+            failure_event("s", "name.rs", true),
+        );
+        if !generated {
+            fs::write(&path, "    x.to_owned()\n").unwrap();
+        }
+        let mut pre = shell("s", "cargo check");
+        pre["hook_event_name"] = json!("PreToolUse");
+        hook(&mut cli(root, "a"), "claude", pre);
+        if generated {
+            fs::write(path, "    x.to_owned()\n").unwrap();
+        }
+        hook(&mut cli(root, "a"), "claude", shell("s", "cargo check"));
+        assert_eq!(recall(root, "a", &["E0308"]).is_empty(), generated);
+    }
+}
+
+#[test]
+fn a_file_generated_while_rechecking_is_not_a_prior_edit() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let file = cargo_fixture(root, "a");
+    fs::write(&file, "pub fn label() -> String {\n    \"text\"\n}").unwrap();
+    fs::write(root.join("a/build.rs"),r#"
+        fn main() {
+            println!("cargo:rerun-if-env-changed=GENERATE_OUTPUT");
+            if std::env::var_os("GENERATE_OUTPUT").is_some() {
+                std::fs::write("src/lib.rs","pub fn label() -> String {\n    \"text\".to_owned()\n}").unwrap();
+            }
+        }
+    "#).unwrap();
+    assert!(check_fixture(root, "a", false).contains("E0308"));
+    let out = cli(root, "a")
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("GENERATE_OUTPUT", "1")
+        .args(["run", "--focus", "--", "cargo", "check"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(fs::read_to_string(file).unwrap().contains("to_owned"));
+    let hits = recall(root, "a", &["E0308"]);
+    assert!(hits.is_empty(), "{hits:?}");
+}
+
+#[test]
+fn private_or_conflicting_signatures_do_not_reuse_an_unrelated_edit() {
+    let tmp = workspace();
+    let root = tmp.path();
+    learn_cases(root, true);
+    for query in [
+        "E0308 expected `AppConfig`, found `&str`",
+        "E0308 expected `String`, found `&str`; expected `i32`, found `&str`",
+    ] {
+        assert_eq!(prompts(root, "b", query), json!({}), "{query}");
+    }
+}
+
+#[test]
 fn distinct_type_pairs_under_one_error_code_coexist_and_match_in_both_directions() {
     let tmp = workspace();
     let root = tmp.path();

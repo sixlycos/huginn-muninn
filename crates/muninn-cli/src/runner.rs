@@ -27,6 +27,8 @@ pub(crate) struct Outcome {
     pub stderr: String,
     #[serde(skip)]
     pub issue: Option<Issue>,
+    #[serde(skip)]
+    pub check: Option<crate::memory::Check>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
 }
@@ -166,7 +168,8 @@ fn package_shim(argv: &[String]) -> Option<std::path::PathBuf> {
 
 fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<Outcome> {
     let start = Instant::now();
-    let scan = focus || crate::memory::scan_command(argv);
+    let check = crate::memory::start_run(argv);
+    let scan = focus || check.is_some();
     let child = launch(&argv[0], argv);
     #[cfg(windows)]
     let child = child.or_else(|error| {
@@ -234,6 +237,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         stdout,
         stderr,
         issue,
+        check,
         inconclusive,
     })
 }
@@ -349,6 +353,11 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
     validate(&commands, jobs, limit)?;
     let start = Instant::now();
     let mut results = Vec::with_capacity(commands.len());
+    let witness = format!(
+        "run:{}:{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_micros()
+    );
     let mut exit = 0;
     for end in ends {
         let offset = results.len();
@@ -360,16 +369,12 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
         if exit == 0 && flow && focus && group.iter().any(|r| r.inconclusive) {
             exit = 3;
         }
+        crate::memory::observe_batch(&witness, &mut group, focus.then_some(limit));
         results.append(&mut group);
         if exit != 0 {
             break;
         }
     }
-    crate::memory::observe_batch(
-        &commands[..results.len()],
-        &mut results,
-        focus.then_some(limit),
-    );
     if json {
         let mut report =
             serde_json::json!({"elapsed_ms":start.elapsed().as_millis(), "results":results});
