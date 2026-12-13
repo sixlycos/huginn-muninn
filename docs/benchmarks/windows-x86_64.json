@@ -1,0 +1,217 @@
+{
+  "release_head": "f1e85a6",
+  "baseline": "e97875e",
+  "platform": "Windows x86_64, warm-cache, fresh processes, two warmups per case, alternating order",
+  "samples": 21,
+  "tokenizer": "o200k_base",
+  "token_scope": "complete CLI stdout + stderr including headers, or hook additionalContext; no wrapper protocol or model charges",
+  "binary_bytes": 9828864,
+  "noisy_failure": {
+    "raw_bytes": 6480150,
+    "raw_tokens": 720059,
+    "limit_bytes_per_child": 128,
+    "measurement": {
+      "legacy": {
+        "median_ms": 14.7,
+        "p95_ms": 15.4,
+        "tokens_median": 41,
+        "output_bytes": 172
+      },
+      "current": {
+        "median_ms": 14.76,
+        "p95_ms": 15.41,
+        "tokens_median": 41,
+        "output_bytes": 173
+      },
+      "focus": {
+        "median_ms": 17.8,
+        "p95_ms": 18.55,
+        "tokens_median": 24,
+        "output_bytes": 59
+      }
+    },
+    "old_text": "[1] exit=101 9ms 6480150B truncated\n\nrunning 1 test\nprogress progr…ss progress progress progress \nstderr: progress progress progress pro…ss progress progress progress",
+    "focus_text": "[1] exit=101 summary\nE0308 src/lib.rs:7:19  &str -> String"
+  },
+  "passing_tests": {
+    "samples": 11,
+    "scenario": "250 real Rust unit tests in a generated local crate; warmed cargo test; default learning enabled",
+    "measurement": {
+      "raw": {
+        "median_ms": 105.03,
+        "p95_ms": 119.48,
+        "tokens_median": 2139,
+        "output_bytes": 6907
+      },
+      "normal": {
+        "median_ms": 116.31,
+        "p95_ms": 136.8,
+        "tokens_median": 660,
+        "output_bytes": 2088
+      },
+      "focus": {
+        "median_ms": 115.89,
+        "p95_ms": 130.91,
+        "tokens_median": 11,
+        "output_bytes": 30
+      }
+    },
+    "focus_text": "[1] exit=0 summary\n250 passed"
+  },
+  "hook_replay": {
+    "pre_unrelated": {
+      "legacy": {
+        "median_ms": 7.86,
+        "p95_ms": 8.14,
+        "tokens_median": 0,
+        "output_bytes": 0
+      },
+      "current": {
+        "median_ms": 7.99,
+        "p95_ms": 8.95,
+        "tokens_median": 0,
+        "output_bytes": 0
+      }
+    },
+    "prompt_unrelated": {
+      "legacy": {
+        "median_ms": 5.84,
+        "p95_ms": 7.33,
+        "tokens_median": 0,
+        "output_bytes": 0
+      },
+      "current": {
+        "median_ms": 6.06,
+        "p95_ms": 7.73,
+        "tokens_median": 0,
+        "output_bytes": 0
+      }
+    },
+    "pre_known": {
+      "legacy": {
+        "median_ms": 8.0,
+        "p95_ms": 8.77,
+        "tokens_median": 0,
+        "output_bytes": 0
+      },
+      "current": {
+        "median_ms": 8.3,
+        "p95_ms": 8.76,
+        "tokens_median": 0,
+        "output_bytes": 0
+      }
+    },
+    "post_known": {
+      "legacy": {
+        "median_ms": 8.51,
+        "p95_ms": 9.23,
+        "tokens_median": 0,
+        "output_bytes": 0
+      },
+      "current": {
+        "median_ms": 8.98,
+        "p95_ms": 9.29,
+        "tokens_median": 0,
+        "output_bytes": 0
+      }
+    }
+  },
+  "repository": {
+    "scenario": "Raw test log versus focused CLI including fmt, diff --check and workspace tests, separate executions",
+    "test_count": 110,
+    "raw_test_log_tokens": 3808,
+    "flow_focus_tokens": 50,
+    "flow_focus_text": "[1] exit=0\n[2] exit=0\n[3] exit=0 summary\n110 passed\nwarning: in the working copy of 'README.md', LF will be replaced by CRLF the next time Git touches it"
+  },
+  "example_hint_tokens": {
+    "E0308": [
+      {
+        "compatible": 0,
+        "project": 24,
+        "unrelated": 0
+      },
+      {
+        "compatible": 20,
+        "project": 24,
+        "unrelated": 0
+      }
+    ],
+    "TS2322": [
+      {
+        "compatible": 0,
+        "project": 26,
+        "unrelated": 0
+      },
+      {
+        "compatible": 21,
+        "project": 26,
+        "unrelated": 0
+      }
+    ]
+  },
+  "git_queries": {
+    "commands": [
+      [
+        "git",
+        "log",
+        "-50",
+        "--oneline",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "diff",
+        "--stat",
+        "a8cd4a9~10",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "grep",
+        "-n",
+        "pub fn",
+        "a8cd4a9",
+        "--",
+        "crates/muninn-recorder/src"
+      ]
+    ],
+    "timing": {
+      "direct": {
+        "p50": 127.192,
+        "low": 125.633,
+        "high": 130.758,
+        "n": 11
+      },
+      "jobs1": {
+        "p50": 136.039,
+        "low": 134.671,
+        "high": 141.897,
+        "n": 11
+      },
+      "jobs4": {
+        "p50": 70.503,
+        "low": 67.133,
+        "high": 74.655,
+        "n": 11
+      }
+    },
+    "raw": {
+      "bytes": 18691,
+      "tokens": 5837
+    },
+    "preview": {
+      "bytes": 1152,
+      "tokens": 369
+    },
+    "warmups": 1,
+    "limit_bytes_per_child": 256,
+    "timing_unit": "ms"
+  }
+}

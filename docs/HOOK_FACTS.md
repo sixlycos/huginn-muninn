@@ -1,5 +1,7 @@
 # Hook 协议事实核实记录（阶段 0 · F1–F7）
 
+> 本文保留核实当时的路径与版本。v4 的协议实现在 [muninn-protocol](../crates/muninn-protocol/src/lib.rs)，回放样本在 [muninn-cli/tests/fixtures](../crates/muninn-cli/tests/fixtures)。实际接入请看 [IDE 指南](./ADE_SETUP.md)。
+
 > 核实日期：2026-12-11  
 > 核实方法：全部采用各家一手官方文档 Markdown（`.md`）、上游开源仓库 Rust 源码与集成测试、本地内置官方协议文档，以及 Wayback Machine 原版官方 Markdown 存档；**未修改本机任何 `~/.claude`、`~/.codex`、`~/.gemini`、`~/.cursor` 配置**。  
 > 关联计划：Muninn v3.1.1 → v4.0 执行计划（阶段 0 事实核实）

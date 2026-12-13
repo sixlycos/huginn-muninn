@@ -12,20 +12,28 @@
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
 cd huginn-muninn
-cargo build --release
+cargo build --release --locked
 
 # Copy `target/release/muninn` (or `target\release\muninn.exe` on Windows) onto your PATH,
 # e.g. `~/.local/bin/` or `C:\Users\<you>\.local\bin\`, then verify:
 muninn doctor
 ```
 
-The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64` and `muninn-windows-x86_64.exe`. For a release containing these features, check the file against `SHA256SUMS.txt`, rename it to `muninn` or `muninn.exe`, and place it on PATH before installing hooks. Use `muninn demo` to try the runner and memory in temporary storage.
+The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64`, `muninn-windows-x86_64.exe` and a Windows ZIP. Choose a [release](https://github.com/sixlycos/huginn-muninn/releases) with the features you need. Verify its checksum against `SHA256SUMS.txt`. Rename a standalone binary to `muninn` or `muninn.exe` before placing it on PATH.
+
+On Windows, extract the ZIP and open `OPEN-ME.html`. The replay runs offline and needs no installation. Try `.\muninn.exe demo` and `.\muninn.exe guide` in PowerShell. In a checkout, `cargo run --quiet --locked --bin muninn -- demo` works without installation.
+
+### Use with any local coding agent
+
+Ask the agent to run `muninn guide` once when it needs the CLI. It prints this [portable skill](../skills/muninn/SKILL.md). Hosts that accept project skills can use that file directly. The guide needs no server, installer or project config. Consult [the command reference](./CLI.md) for flags and [the runner protocol](../playbooks/code-mode.md) for integration details.
 
 ---
 
 ## 2. Agent Hook Integrations
 
-With the new binary, existing Muninn hooks learn during development. If a hook points to an absolute path, update the executable at that path. No extra handler is needed. Run `muninn recall --auto` in a Git project to inspect confirmed patterns. Use the IDE process environment to set `MUNINN_LEARN=project` for repository-only use or `MUNINN_LEARN=off` to disable automatic learning and retrieval. See [local data and sharing](../SECURITY.md).
+Existing hooks pick up the new features when their binary is updated. If a hook points to an absolute path, use that path. No new handler is required. Run checks at the Git root. `muninn run` sees its own exit codes. A native Codex shell event without an exit code only provides local usage evidence. Ordinary terminals outside the runner and hooks stay invisible.
+
+Use `muninn recall --auto` to inspect learned facts or `muninn recall --html new-report.html` for a private offline snapshot. The file may include source paths. Set `MUNINN_LEARN=project` for repository-only learning or `MUNINN_LEARN=off` to disable automatic learning and retrieval in the CLI or IDE process. See [local data and sharing](../SECURITY.md).
 
 When enabled, `muninn hook` runs synchronously on demand and exits immediately:
 - **PreToolUse**: Stores a pure-Rust loose Git blob of the target file, classifies external drift since the last AI write, **denies once** with a content anchor if unmerged human/external edits are present so the agent re-reads before overwriting, warns once when a sibling Orca worktree has uncommitted edits to the same file, and checks strictly local destructive commands (never `git push`, `ssh`, or remote deploys).

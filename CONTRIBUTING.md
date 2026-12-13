@@ -12,10 +12,13 @@
 Run the full Rust verification suite before opening a PR:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo run --quiet --locked --bin muninn -- demo
 ```
+
+The CLI embeds [the agent skill](./skills/muninn/SKILL.md) at build time. Keep its examples short, authorized and runnable. The [benchmark notes](./docs/BENCHMARKS.md) explain how to compare runtime and output separately.
 
 When changing the read-only Orca sidebar plugin (`adapters/orca-plugin`):
 

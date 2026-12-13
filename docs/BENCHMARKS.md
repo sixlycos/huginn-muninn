@@ -1,0 +1,80 @@
+# Reproducing the numbers
+
+These are local samples from the release binary built from `f1e85a6` on Windows x86_64 with Rust 1.94.1 and Git 2.44.0. Each measurement starts a new process. Times include startup. We alternate the order after warmup and report the median. [Machine-readable results](./benchmarks/windows-x86_64.json) include p95 or range and sample counts.
+
+## Parallel execution
+
+Four independent Git queries read the same commit every time. After one warmup and 11 measured runs, sequential Git took **127.19 ms**, the runner with one worker took **136.04 ms**, and four workers took **70.50 ms**. The 256-byte allowance per child reduced the combined result from 5,837 to 369 tokens. The JSON check compared exit codes, order, original output lengths and both ends of each preview.
+
+```sh
+muninn run --jobs 4 --limit 256 -- git log -50 --oneline a8cd4a9 ::: git ls-tree -r --name-only a8cd4a9 ::: git diff --stat a8cd4a9~10 a8cd4a9 ::: git grep -n "pub fn" a8cd4a9 -- crates/muninn-recorder/src
+```
+
+Run from a checkout with history. Repeat with `--jobs 1` and time the four Git commands separately. A single command can take longer through the wrapper.
+
+## How much output reaches the agent
+
+We generated a small Rust crate with 250 passing unit tests. Cargo ran offline with a warm cache. Automatic learning was enabled in an isolated home. Each variant ran twice to warm up and 11 more times for measurement.
+
+| Invocation | Output tokens | Median | p95 |
+| --- | ---: | ---: | ---: |
+| `cargo test` | 2,139 | 105.03 ms | 119.48 ms |
+| `muninn run -- cargo test` | 660 | 116.31 ms | 136.80 ms |
+| `muninn run --focus -- cargo test` | **11** | 115.89 ms | 130.91 ms |
+
+The 11 tokens include both lines of stdout. This run saved 99.49% of the output tokens and cost 10.86 ms of additional wall time. Input, IDE protocol framing and model processing are outside the count. The CLI does not load a tokenizer or call a model.
+
+```text
+[1] exit=0 summary
+250 passed
+```
+
+The following optional measurement script needs Python with `tiktoken` and the `o200k_base` encoding available. Run from the checkout after `cargo build --release --locked --bin muninn`. It uses a temporary directory and local Git. No Python dependency ships with the CLI.
+
+```python
+import os, pathlib, statistics, subprocess, tempfile, time
+import tiktoken
+
+encoder = tiktoken.get_encoding("o200k_base")
+exe = pathlib.Path("target/release", "muninn.exe" if os.name == "nt" else "muninn").resolve()
+with tempfile.TemporaryDirectory() as tmp:
+    repo = pathlib.Path(tmp) / "tests"
+    (repo / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / "Cargo.toml").write_text("[workspace]\n[package]\nname='fixture'\nversion='1.0.0'\nedition='2021'")
+    (repo / "src/lib.rs").write_text("\n".join(
+        "#[test] fn test_case_%03d(){assert_eq!(2+2,4);}" % i for i in range(250)
+    ))
+    env = dict(os.environ, MUNINN_HOME=str(repo.parent / "home"), MUNINN_LEARN="shared",
+               CARGO_NET_OFFLINE="true", CARGO_TERM_COLOR="never")
+    env.pop("CARGO_TARGET_DIR", None)
+    prefixes = [[], [exe, "run", "--"], [exe, "run", "--focus", "--"]]
+    samples = [[], [], []]
+    for i in range(-2, 11):
+        for k in ([0, 1, 2] if i % 2 == 0 else [2, 1, 0]):
+            start = time.perf_counter()
+            p = subprocess.run(prefixes[k] + ["cargo", "test"], cwd=repo, env=env,
+                               capture_output=True, check=True)
+            ms = (time.perf_counter() - start) * 1000
+            text = (p.stdout + p.stderr).decode()
+            if k != 1:
+                assert "250 passed" in text
+            if i >= 0:
+                samples[k].append((len(encoder.encode_ordinary(text)), ms))
+    for label, runs in zip(["raw", "normal", "focus"], samples):
+        tokens, times = zip(*runs)
+        print(label, statistics.median(tokens), "tokens", round(statistics.median(times), 2), "ms")
+```
+
+## Harder cases
+
+- **Buried error.** A [test fixture](../crates/muninn-cli/tests/run.rs) wrote 6,480,150 bytes across both pipes with a colored Rust diagnostic in the middle. At 128 bytes per command, the normal preview showed progress only. `--focus` returned the exit code, `E0308`, location and type pair in 24 tokens. Median time was 17.80 ms versus 14.76 ms for the normal preview over 21 runs.
+- **This repository.** A raw `cargo test --workspace --offline --locked` run produced 3,808 tokens. A separate focused flow including format and diff checks returned 50 tokens with the same 110 passes and a Git warning. Learning was disabled for this comparison. Test counts and warnings will change over time.
+- **Quiet hooks.** In a temporary project, the Claude hook replay added zero context tokens on unrelated prompts and ordinary pre/post command events. The compatible project previews in `demo --html` used 20 tokens for Rust and 21 for TypeScript after two matching repairs. These counts cover just the additional context. This was a local payload replay without a live IDE or model.
+- **Learning checks.** `cargo test --locked --test learning --test run --test demo` exercises real Cargo failures and recoveries, replayed tool events, compatibility checks, archiving, masked failures, report privacy and byte budgets.
+
+```sh
+muninn run --flow --focus -- cargo fmt --all -- --check ::: git diff --check :then: cargo test --workspace --offline --locked
+```
+
+Hardware, caches, versions and the text being summarized affect these results. A condensed response is partial evidence. Inspect details with a narrower command when needed.

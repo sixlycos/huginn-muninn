@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `muninn run --focus` distills long logs into diagnostics and test counts. `--flow` chains parallel groups and reports skipped steps. In combination, the flags also stop on recognized empty tests or failures masked by a zero exit.
+- Rust and TypeScript checks can learn a verified edit from a single diagnostic, source change and passing retry. Repeated type-specific fixes become reusable in compatible local projects. A pending direct check can appear in the next worktree handoff for up to one hour.
+- `muninn guide` prints the portable agent skill. `demo --html` and `recall --html` create offline replays for examples and local project evidence. Windows ZIPs include `OPEN-ME.html`.
+
 - IDE hooks and `muninn run` now learn repeated verification commands automatically. Hooks also link compiler recoveries and frequently paired tests. Inspect with `recall --auto`. Set `MUNINN_LEARN=project` to prevent automatic cross-project reuse or `off` to disable learning and retrieval.
 - Added `muninn run` for bounded parallel execution with ordered results, JSON and per-command output budgets.
 - Added named project and shared facts with `remember`, `recall` and `archive`. Prompt hooks can deliver one relevant active fact within the existing handoff budget.
