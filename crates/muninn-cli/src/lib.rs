@@ -58,6 +58,7 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
+  muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
   muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
   muninn recall --html FILE.html           Export local compiler recoveries to a new file

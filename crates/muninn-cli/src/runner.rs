@@ -14,7 +14,7 @@ use crate::diagnostic::{Issue, Report, Scan};
 const MAX_COMMANDS: usize = 16;
 const MAX_LIMIT: usize = 65_536;
 const USAGE: &str =
-    "muninn run [--focus] [--jobs N] [--limit N] [--json] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
+    "muninn run [--flow] [--focus] [--jobs N] [--limit N] [--json] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
 
 #[derive(Serialize)]
 pub(crate) struct Outcome {
@@ -27,7 +27,7 @@ pub(crate) struct Outcome {
     pub stderr: String,
     #[serde(skip)]
     pub issue: Option<Issue>,
-    #[serde(skip)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
 }
 
@@ -238,12 +238,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
     })
 }
 
-pub(crate) fn execute(
-    commands: &[&[String]],
-    jobs: usize,
-    limit: usize,
-    focus: bool,
-) -> Result<Vec<Outcome>> {
+fn validate(commands: &[&[String]], jobs: usize, limit: usize) -> Result<()> {
     ensure!(
         (1..=MAX_COMMANDS).contains(&jobs),
         "--jobs must be in 1..={MAX_COMMANDS}"
@@ -262,6 +257,15 @@ pub(crate) fn execute(
             "empty command: {USAGE}"
         );
     }
+    Ok(())
+}
+
+pub(crate) fn execute(
+    commands: &[&[String]],
+    jobs: usize,
+    limit: usize,
+    focus: bool,
+) -> Result<Vec<Outcome>> {
     if jobs == 1 || commands.len() == 1 {
         return commands
             .iter()
@@ -291,6 +295,7 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
     let mut jobs = 4;
     let mut limit = None;
     let mut focus = false;
+    let mut flow = false;
     let mut json = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.as_slice().first() {
@@ -305,21 +310,27 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
                     limit = Some(value);
                 }
             }
-            "--focus" => {
-                focus = true;
+            "--focus" | "--flow" | "--json" => {
+                focus |= flag == "--focus";
+                flow |= flag == "--flow";
+                json |= flag == "--json";
                 rest.next();
-            }
-            "--json" => {
-                json = true;
-                rest.next();
-                continue;
             }
             "--" => {
                 rest.next();
                 break;
             }
             "-h" | "--help" => {
-                println!("{USAGE}\nRun up to 16 independent, non-interactive commands with 4 workers by default.\nEach command shares 2048 UTF-8 bytes across stdout and stderr, plus report metadata.\n--focus is for checks: summarize success, prioritize diagnostics on failure (384 bytes).\nUse --limit 1..65536 to change that budget. No stdin or timeout. Reserve ::: for separators.");
+                println!(
+                    "{USAGE}
+Up to 16 commands, 4 workers by default. No stdin or timeout.
+Separate independent commands with :::. With --flow, :then: starts the next group
+only if the current group passes. Later commands are reported as skipped on failure.
+--focus summarizes checks and prioritizes diagnostics (384 bytes instead of 2048).
+With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with exit 3.
+--limit 1..65536 sets the UTF-8 budget per command, shared by stdout and stderr.
+--json includes original byte counts, elapsed time and truncation flags."
+                );
                 return Ok(0);
             }
             _ => {
@@ -329,17 +340,61 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
         }
     }
     let limit = limit.unwrap_or(if focus { 384 } else { 2048 });
-    let commands: Vec<_> = rest.as_slice().split(|arg| arg == ":::").collect();
+    let mut commands = Vec::new();
+    let mut ends = Vec::new();
+    for group in rest.as_slice().split(|arg| flow && arg == ":then:") {
+        commands.extend(group.split(|arg| arg == ":::"));
+        ends.push(commands.len());
+    }
+    validate(&commands, jobs, limit)?;
     let start = Instant::now();
-    let mut results = execute(&commands, jobs, limit, focus)?;
-    crate::memory::observe_batch(&commands, &mut results, focus.then_some(limit));
+    let mut results = Vec::with_capacity(commands.len());
+    let mut exit = 0;
+    for end in ends {
+        let offset = results.len();
+        let mut group = execute(&commands[offset..end], jobs, limit, focus)?;
+        for row in &mut group {
+            row.index += offset;
+        }
+        exit = group.iter().find(|r| r.exit != 0).map_or(0, |r| r.exit);
+        if exit == 0 && flow && focus && group.iter().any(|r| r.inconclusive) {
+            exit = 3;
+        }
+        results.append(&mut group);
+        if exit != 0 {
+            break;
+        }
+    }
+    crate::memory::observe_batch(
+        &commands[..results.len()],
+        &mut results,
+        focus.then_some(limit),
+    );
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"elapsed_ms":start.elapsed().as_millis(), "results":results})
-        );
+        let mut report =
+            serde_json::json!({"elapsed_ms":start.elapsed().as_millis(), "results":results});
+        if flow {
+            report["skipped"] = (results.len() + 1..=commands.len())
+                .collect::<Vec<_>>()
+                .into();
+        }
+        println!("{report}");
     } else {
         for r in &results {
+            if focus {
+                let note = if r.inconclusive {
+                    " inconclusive"
+                } else if r.truncated {
+                    " summary"
+                } else {
+                    ""
+                };
+                println!("[{}] exit={}{note}", r.index, r.exit);
+                for part in [&r.stdout, &r.stderr].into_iter().filter(|s| !s.is_empty()) {
+                    println!("{}", part.trim_end_matches(['\n', '\r']));
+                }
+                continue;
+            }
             let cut = if r.truncated { " truncated" } else { "" };
             println!(
                 "[{}] exit={} {}ms {}B{cut}",
@@ -352,10 +407,9 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
                 println!("stderr: {}", r.stderr.trim_end_matches(['\n', '\r']));
             }
         }
+        if results.len() < commands.len() {
+            println!("skipped [{}..={}]", results.len() + 1, commands.len());
+        }
     }
-    Ok(results
-        .iter()
-        .map(|r| r.exit)
-        .find(|&e| e != 0)
-        .unwrap_or(0))
+    Ok(exit)
 }

@@ -10,6 +10,142 @@ const BIN: &str = env!("CARGO_BIN_EXE_muninn");
 const MISSING: &str = "muninn-nonexistent-for-tests-3cb8fc";
 
 #[test]
+fn flow_waits_for_the_whole_group_and_skips_the_rest_on_failure() {
+    let dir = tempdir().unwrap();
+    let output = Command::new(BIN)
+        .current_dir(dir.path())
+        .args([
+            "run",
+            "--flow",
+            "--json",
+            "--",
+            "git",
+            "init",
+            "-q",
+            ".",
+            ":then:",
+            "git",
+            "rev-parse",
+            "--is-inside-work-tree",
+            ":::",
+            BIN,
+            "--bad-command",
+            ":::",
+            BIN,
+            "--version",
+            ":then:",
+            "git",
+            "init",
+            "marker",
+            ":then:",
+            MISSING,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!dir.path().join("marker").exists());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = value["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[1]["stdout"].as_str().unwrap().trim(), "true");
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], i + 1);
+        assert_eq!(row["exit"], if i == 2 { 1 } else { 0 });
+    }
+    assert_eq!(value["skipped"], serde_json::json!([5, 6]));
+}
+
+#[test]
+fn flow_validates_future_groups_before_launch_and_is_opt_in() {
+    let dir = tempdir().unwrap();
+    for bad in [
+        vec![":then:"],
+        vec![":then:", ":::", BIN],
+        vec![":then:", BIN, ":::"],
+        vec![":then:", BIN, ":then:", ":then:", BIN],
+        [":then:", BIN].repeat(16),
+    ] {
+        let out = Command::new(BIN)
+            .current_dir(dir.path())
+            .args(["run", "--flow", "--", "git", "init", "marker"])
+            .args(bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!dir.path().join("marker").exists());
+    }
+    let out = Command::new(BIN)
+        .args(["run", "--json", "--", BIN, "--version", ":then:", MISSING])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(value["results"].as_array().unwrap().len(), 1);
+    assert!(value.get("skipped").is_none());
+    let ok = Command::new(BIN)
+        .args([
+            "run",
+            "--flow",
+            "--json",
+            "--jobs",
+            "1",
+            "--",
+            BIN,
+            "--version",
+            ":then:",
+            BIN,
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(ok.status.success(), "{ok:?}");
+    let parsed: Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(parsed["results"][1]["index"], 2);
+    assert_eq!(parsed["skipped"], serde_json::json!([]));
+}
+
+#[test]
+fn focused_flow_stops_on_zero_tests_without_rewriting_the_child_exit() {
+    let dir = tempdir().unwrap();
+    let run = |json| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(dir.path())
+            .env("MUNINN_RUN_FIXTURE", "success")
+            .args(["run", "--flow", "--focus"]);
+        if json {
+            cmd.arg("--json");
+        }
+        cmd.arg("--")
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "flood_both_pipes",
+                "--nocapture",
+                ":then:",
+                "git",
+                "init",
+                "marker",
+            ])
+            .output()
+            .unwrap()
+    };
+    let json = run(true);
+    assert_eq!(json.status.code(), Some(3));
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["results"][0]["exit"], 0);
+    assert_eq!(value["results"][0]["inconclusive"], true);
+    assert_eq!(value["skipped"], serde_json::json!([2]));
+    let output = String::from_utf8(run(false).stdout).unwrap();
+    assert!(
+        output.contains("inconclusive")
+            && output.contains("skipped")
+            && output.contains("0 passed"),
+        "{output}"
+    );
+    assert!(!dir.path().join("marker").exists());
+}
+
+#[test]
 fn ordered_results_propagate_the_first_nonzero_exit() {
     let out = Command::new(BIN)
         .args([
