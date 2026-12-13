@@ -8,18 +8,21 @@ use std::sync::OnceLock;
 use chrono::Utc;
 use regex::Regex;
 
-use crate::drift::{classify_drift, format_hunk_range, hunk_survives_in_source, Drift, Hunk};
+use crate::drift::{
+    bytes_equal_exact_or_lf, classify_content, classify_drift, format_hunk_range,
+    hunk_survives_in_source, normalize_lf, Drift, Hunk,
+};
 use crate::git_store::{
-    compute_blob_oid, discover_sibling_worktrees, read_head_and_branch, read_head_file_blob,
-    read_loose_head_blob_oid, GitRepoPaths,
+    compute_blob_oid, discover_sibling_worktrees, read_head_and_branch, read_loose_head_blob_oid,
+    BlobReader, GitRepoPaths,
 };
 use crate::ledger::{
     repo_relative_path, DeliveredLedger, FailureRecord, FailuresLedger, RevertRecord,
-    RevertsLedger, WritesLedger,
+    RevertsLedger, WriteEntry, WritesLedger,
 };
 
 const DENY_REASON_MAX_CHARS: usize = 400;
-const BLACKBOX_MAX_CHARS: usize = 600;
+pub const BLACKBOX_MAX_CHARS: usize = 600;
 const PIN_MAX_CHARS: usize = 120;
 const FAILURE_LINE_MAX_CHARS: usize = 200;
 const FAILURE_TTL_SECS: i64 = 24 * 3600;
@@ -35,21 +38,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
-}
-
-fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            out.push(b'\n');
-            i += 2;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    out
 }
 
 fn hunks_hash(hunks: &[Hunk]) -> String {
@@ -695,6 +683,31 @@ pub fn clear_branch_pin(repo: &GitRepoPaths) -> anyhow::Result<bool> {
 // 3.4 New-session blackbox (<= 600 chars, clean branch = None / `{}`)
 // ============================================================================
 
+/// Missing or committed paths are no longer active. Unlike the pre-edit guard,
+/// a status scan must never change the ledger as a side effect of classification.
+fn inspect_write(
+    repo: &GitRepoPaths,
+    blobs: &mut BlobReader<'_>,
+    rel: &str,
+    entry: &WriteEntry,
+    session_id: Option<&str>,
+) -> Option<Drift> {
+    let disk = fs::read(repo.repo_top.join(rel)).ok()?;
+    if blobs
+        .head(rel)
+        .is_some_and(|head| bytes_equal_exact_or_lf(&disk, &head))
+    {
+        return None;
+    }
+    if session_id == Some(&entry.session_id) {
+        return Some(Drift::None);
+    }
+    Some(match blobs.blob(&entry.agent_blob_oid) {
+        Some(agent) => classify_content(rel, &disk, &agent),
+        None => Drift::None,
+    })
+}
+
 /// Build the first-appearance session blackbox for `session_id`.
 /// - Returns `None` if `session_id` was already initialized or if no cross-session signals exist.
 /// - Evicts committed files (`disk == HEAD:path`) and wipes ledger if untouched >= 72h & HEAD moved.
@@ -731,40 +744,19 @@ pub fn build_session_blackbox(
         }
     }
 
-    let mut to_remove = Vec::new();
     let mut ext_items: Vec<(i64, String)> = Vec::new();
     let mut recent_files: Vec<(i64, String, String)> = Vec::new(); // (at, harness, rel)
 
-    let snapshot_entries: Vec<(String, crate::ledger::WriteEntry)> = writes
-        .entries
-        .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
-    for (rel, entry) in snapshot_entries {
-        let full = repo.repo_top.join(&rel);
-        let Ok(disk) = fs::read(&full) else {
-            to_remove.push(rel);
-            continue;
+    let mut blobs = BlobReader::new(repo);
+    writes.entries.retain(|rel, entry| {
+        let Some(drift) = inspect_write(repo, &mut blobs, rel, entry, Some(session_id)) else {
+            writes_dirty = true;
+            return false;
         };
-
-        // Committed check: disk == HEAD:path -> delete ledger entry!
-        if let Some(head_bytes) = read_head_file_blob(repo, &rel) {
-            if disk == head_bytes || normalize_lf(&disk) == normalize_lf(&head_bytes) {
-                to_remove.push(rel);
-                continue;
-            }
-        }
-
-        // Never echo back entries written by the same session
         if entry.session_id == session_id {
-            continue;
+            return true;
         }
-
-        match classify_drift(&rel, &disk, &entry, repo) {
-            Drift::GitOp => {
-                to_remove.push(rel);
-            }
+        match drift {
             Drift::External(hunks) if !hunks.is_empty() => {
                 let first = &hunks[0];
                 let range = format_hunk_range(first);
@@ -772,17 +764,11 @@ pub fn build_session_blackbox(
                 ext_items.push((entry.at, format!("- Ext `{rel}` {range}: {snippet}")));
             }
             _ => {
-                recent_files.push((entry.at, entry.harness.clone(), rel));
+                recent_files.push((entry.at, entry.harness.clone(), rel.clone()));
             }
         }
-    }
-
-    if !to_remove.is_empty() {
-        for k in to_remove {
-            writes.entries.remove(&k);
-        }
-        writes_dirty = true;
-    }
+        true
+    });
     if writes_dirty {
         let _ = writes.save(repo);
     }
@@ -979,18 +965,12 @@ pub fn collect_worktree_status(
     let mut recent_preview_items: Vec<(i64, String, String)> = Vec::new();
 
     if !stale_wiped {
+        let mut blobs = BlobReader::new(repo);
         for (rel, entry) in &writes.entries {
-            let full = repo.repo_top.join(rel);
-            let Ok(disk) = fs::read(&full) else {
+            let Some(drift) = inspect_write(repo, &mut blobs, rel, entry, None) else {
                 continue;
             };
-            if let Some(head_bytes) = read_head_file_blob(repo, rel) {
-                if disk == head_bytes || normalize_lf(&disk) == normalize_lf(&head_bytes) {
-                    continue;
-                }
-            }
-            match classify_drift(rel, &disk, entry, repo) {
-                Drift::GitOp => continue,
+            match drift {
                 Drift::External(hunks) if !hunks.is_empty() => {
                     let ranges: Vec<String> = hunks.iter().map(format_hunk_range).collect();
                     let snippet = truncate_chars(&hunks[0].first_line, 100);

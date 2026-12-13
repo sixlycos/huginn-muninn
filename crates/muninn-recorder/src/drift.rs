@@ -113,13 +113,21 @@ pub fn classify_drift(
         }
     }
 
+    classify_content(&norm_rel, disk, &agent_bytes)
+}
+
+/// Pure comparison once the caller has checked HEAD.
+pub(crate) fn classify_content(norm_rel: &str, disk: &[u8], agent_bytes: &[u8]) -> Drift {
+    if disk == agent_bytes {
+        return Drift::None;
+    }
     // CRLF <-> LF line-ending-only change is never a real logic edit.
-    if normalize_lf(disk) == normalize_lf(&agent_bytes) {
+    if normalize_lf(disk) == normalize_lf(agent_bytes) {
         return Drift::FormatOnly;
     }
 
     // Decode UTF-8 (binary files fall back to single-hunk External)
-    let (Ok(old_raw), Ok(new_raw)) = (std::str::from_utf8(&agent_bytes), std::str::from_utf8(disk))
+    let (Ok(old_raw), Ok(new_raw)) = (std::str::from_utf8(agent_bytes), std::str::from_utf8(disk))
     else {
         let h = Hunk {
             anchor: blake3::hash(disk).to_hex().to_string(),
@@ -134,7 +142,7 @@ pub fn classify_drift(
     };
 
     // Steps 3, 4, 5: AST-aware classification for supported Tree-sitter languages
-    if let Some(lang) = BuiltinLang::from_path(Path::new(&norm_rel)) {
+    if let Some(lang) = BuiltinLang::from_path(Path::new(norm_rel)) {
         let old_code = prepare_ast_source(lang, old_raw);
         let new_code = prepare_ast_source(lang, new_raw);
 
@@ -189,7 +197,7 @@ fn remove_gitop_ledger_entry(repo: &GitRepoPaths, norm_rel: &str, expected_agent
     }
 }
 
-fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -204,7 +212,7 @@ fn normalize_lf(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn bytes_equal_exact_or_lf(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn bytes_equal_exact_or_lf(a: &[u8], b: &[u8]) -> bool {
     a == b || normalize_lf(a) == normalize_lf(b)
 }
 

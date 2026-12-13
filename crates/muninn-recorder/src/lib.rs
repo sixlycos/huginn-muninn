@@ -884,6 +884,59 @@ mod tests {
     }
 
     #[test]
+    fn status_and_session_agree_on_mixed_loose_and_packed_blobs() {
+        use crate::signals::collect_worktree_status;
+
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        let dir = ws.path();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        // A reply longer than a pipe buffer and embedded line breaks must not
+        // desynchronise the next lookup, even when that lookup is missing.
+        let binary = [0, 255, b'\n', 1].repeat(65536);
+        record_ai_write_and_get_entry(dir, "a.bin", &binary);
+        record_ai_write_and_get_entry(dir, "c empty", b"");
+        record_ai_write_and_get_entry(dir, "d 跨项目.txt", b"agent\n");
+        record_ai_write_and_get_entry(dir, "e.txt", b"line\n");
+        #[cfg(unix)]
+        record_ai_write_and_get_entry(dir, "f\nREADME.md", b"embedded newline\n");
+        git(&["add", "."]);
+        git(&["commit", "-m", "tracked blobs"]);
+        let (repo, _) = record_ai_write_and_get_entry(dir, "b missing", b"new\n");
+        fs::write(dir.join("d 跨项目.txt"), b"external\n").unwrap();
+        fs::write(dir.join("e.txt"), b"line\r\n").unwrap();
+
+        let path = WritesLedger::path(&repo);
+        let original = fs::read(&path).unwrap();
+        let now = Utc::now().timestamp();
+        for session in ["loose", "packed"] {
+            if session == "packed" {
+                git(&["repack", "-ad"]);
+                fs::write(&path, &original).unwrap();
+            }
+            let report = collect_worktree_status(&repo, "test", now);
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(report.uncommitted_ai_writes.len(), 2);
+            assert_eq!(report.external_changes.len(), 1);
+            assert_eq!(report.external_changes[0].path, "d 跨项目.txt");
+            let context = build_session_blackbox(&repo, session, now).unwrap();
+            assert!(context.contains("b missing") && context.contains("external"));
+            assert_eq!(WritesLedger::load(&repo).entries.len(), 2);
+        }
+    }
+
+    #[test]
     fn phase3_new_session_blackbox_clean_priority_cap_and_cross_harness() {
         let ws = TempDir::new().unwrap();
         init_repo(ws.path());

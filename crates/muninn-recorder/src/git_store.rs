@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
@@ -220,6 +220,7 @@ pub fn read_blob(repo: &GitRepoPaths, oid: &str) -> Result<Option<Vec<u8>>> {
 
     // Fallback for packed objects (after `git gc`)
     let out = Command::new("git")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args([
             "--git-dir",
             &repo.common_git_dir.to_string_lossy(),
@@ -390,11 +391,100 @@ pub fn discover_sibling_worktrees(repo: &GitRepoPaths) -> Vec<SiblingWorktreeInf
     out
 }
 
-/// Read `HEAD:<rel_path>` bytes from Git (used only when HEAD changed during drift attribution).
+/// One lazy cat-file process per scan. Send one request and consume its entire
+/// reply before the next, so neither pipe can fill while waiting for the other.
+pub(crate) struct BlobReader<'a> {
+    repo: &'a GitRepoPaths,
+    child: Option<Child>,
+}
+
+impl<'a> BlobReader<'a> {
+    pub(crate) fn new(repo: &'a GitRepoPaths) -> Self {
+        Self { repo, child: None }
+    }
+
+    pub(crate) fn head(&mut self, path: &str) -> Option<Vec<u8>> {
+        // Newlines are valid in Git paths but delimit requests in --batch.
+        if path.contains(['\n', '\r']) {
+            return read_head_file_blob(self.repo, path);
+        }
+        self.read(&format!("HEAD:{}", path.replace('\\', "/")))
+            .unwrap_or_else(|_| read_head_file_blob(self.repo, path))
+    }
+
+    pub(crate) fn blob(&mut self, oid: &str) -> Option<Vec<u8>> {
+        if !is_hex_oid(oid) {
+            return None;
+        }
+        self.read(oid)
+            .unwrap_or_else(|_| read_blob(self.repo, oid).ok().flatten())
+    }
+
+    fn read(&mut self, spec: &str) -> Result<Option<Vec<u8>>> {
+        let child = match &mut self.child {
+            Some(child) => child,
+            None => self.child.insert(
+                Command::new("git")
+                    .current_dir(&self.repo.repo_top)
+                    .args(["cat-file", "--batch"])
+                    .env("GIT_NO_LAZY_FETCH", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()?,
+            ),
+        };
+        let result = Self::request(child, spec);
+        if result.is_err() {
+            // A partial reply cannot be reused for the next path.
+            self.close();
+        }
+        result
+    }
+
+    fn request(child: &mut Child, spec: &str) -> Result<Option<Vec<u8>>> {
+        writeln!(child.stdin.as_mut().unwrap(), "{spec}")?;
+        let mut out = BufReader::new(child.stdout.as_mut().unwrap());
+        let mut header = String::new();
+        out.read_line(&mut header)?;
+        if header.ends_with(" missing\n") {
+            return Ok(None);
+        }
+        let mut fields = header.split_ascii_whitespace();
+        let _oid = fields.next().context("missing cat-file oid")?;
+        let kind = fields.next().context("missing cat-file type")?;
+        let size: u64 = fields.next().context("missing cat-file size")?.parse()?;
+        let mut body = Vec::new();
+        let n = out.by_ref().take(size).read_to_end(&mut body)?;
+        let mut end = [0];
+        out.read_exact(&mut end)?;
+        if n as u64 != size || end != [b'\n'] {
+            bail!("invalid cat-file response");
+        }
+        Ok((kind == "blob").then_some(body))
+    }
+
+    fn close(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // Drop the output pipe even on protocol errors before waiting.
+            drop(child.stdout.take());
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for BlobReader<'_> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Read `HEAD:<rel_path>` bytes from Git.
 pub fn read_head_file_blob(repo: &GitRepoPaths, rel_path: &str) -> Option<Vec<u8>> {
     let norm = rel_path.replace('\\', "/");
     let spec = format!("HEAD:{norm}");
     let out = Command::new("git")
+        .env("GIT_NO_LAZY_FETCH", "1")
         .args([
             "-C",
             &repo.repo_top.to_string_lossy(),
