@@ -35,7 +35,22 @@ struct Case {
     steps: Vec<Step>,
 }
 
-fn cases(mem: &Memory) -> Result<Vec<Case>> {
+#[derive(Serialize)]
+struct Workflow {
+    command: &'static str,
+    key: &'static str,
+    evidence: Evidence,
+    revision: u64,
+    archived: bool,
+    shared: bool,
+}
+
+struct Report {
+    cases: Vec<Case>,
+    commands: Vec<Workflow>,
+}
+
+fn report(mem: &Memory) -> Result<Report> {
     let hits = learned::hits(mem, false, false, None);
     let shared = learned::hits(mem, true, false, None);
     let manual = mem.notes(false, false)?;
@@ -78,16 +93,48 @@ fn cases(mem: &Memory) -> Result<Vec<Case>> {
         });
     }
     cases.sort_by_key(|c| std::cmp::Reverse(c.at));
-    Ok(cases)
+    let mut commands = Vec::new();
+    for (archived, list) in [(false, hits), (true, learned::hits(mem, false, true, None))] {
+        for hit in list {
+            let Some(evidence @ (Evidence::Passed | Evidence::Observed)) = hit.evidence else {
+                continue;
+            };
+            if hit.scope != "project" {
+                continue;
+            }
+            // Revalidate even expired entries. Never export arbitrary text from the archive.
+            let Some(recipe) =
+                super::recipe::literal(&hit.note.text).filter(|r| r.key == hit.note.key)
+            else {
+                continue;
+            };
+            commands.push(Workflow {
+                command: recipe.command,
+                key: recipe.key,
+                evidence,
+                archived,
+                revision: hit.note.revision,
+                shared: !archived
+                    && evidence == Evidence::Passed
+                    && shared.iter().any(|h| {
+                        h.note.key == recipe.key
+                            && h.note.text == recipe.command
+                            && !global_manual.iter().any(|m| m.shadows(h))
+                    }),
+            });
+        }
+    }
+    commands.sort_by_key(|c| std::cmp::Reverse(c.revision));
+    Ok(Report { cases, commands })
 }
 
-fn write(path: &Path, demo: bool, cases: Vec<Case>) -> Result<()> {
+fn write(path: &Path, demo: bool, Report { cases, commands }: Report) -> Result<()> {
     ensure!(
         path.extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html")),
         "Choose a new .html file"
     );
-    let data = serde_json::to_string(&json!({"demo":demo,"cases":cases}))?
+    let data = serde_json::to_string(&json!({"demo":demo,"cases":cases,"commands":commands}))?
         .replace('&', r"\u0026")
         .replace('<', r"\u003c")
         .replace('>', r"\u003e");
@@ -104,7 +151,12 @@ fn write(path: &Path, demo: bool, cases: Vec<Case>) -> Result<()> {
     output
         .persist_noclobber(path)
         .context("Cannot create report. Choose an unused filename in an existing directory")?;
-    println!("{} recoveries · {}", cases.len(), path.display());
+    println!(
+        "{} recoveries · {} command revisions · {}",
+        cases.len(),
+        commands.len(),
+        path.display()
+    );
     Ok(())
 }
 
@@ -113,7 +165,7 @@ pub(super) fn snapshot(mem: &Memory, path: &Path) -> Result<()> {
         mem.project.is_some(),
         "Run inside a Git project to export its recoveries"
     );
-    write(path, false, cases(mem)?)
+    write(path, false, report(mem)?)
 }
 
 pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
@@ -132,7 +184,7 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
     }
     fs::write(
         root.join("Cargo.toml"),
-        "[package]\nname='example'\nversion='0.1.0'",
+        "[workspace]\n[package]\nname='example'\nversion='0.1.0'",
     )?;
     fs::write(root.join("pnpm-lock.yaml"), "")?;
     fs::write(
@@ -140,7 +192,8 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
         r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#,
     )?;
     let mem = Memory::new(discover_git_repo(&root).as_ref(), &home);
-    let mut examples = Vec::new();
+    super::demo_commands(&root, &home)?;
+    let mut first = std::collections::BTreeMap::new();
     let rust = (
         "E0308", "src/lib.rs", "cargo check",
         "Exit code 101\nerror[E0308]: mismatched types\n  --> src/lib.rs:2:5\n   | expected \x60String\x60, found \x60&str\x60",
@@ -154,13 +207,16 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
         "const label: string = String(7);",
     );
     for (code, path, command, error, before, after) in [rust, typescript] {
-        let mut previous = None;
         for turn in 1..=2 {
             let session = format!("demo-{code}-{turn}");
-            for (event, source) in [("PostToolUseFailure", before), ("PostToolUse", after)] {
+            for (event, source) in [
+                ("PostToolUseFailure", before),
+                ("PreToolUse", after),
+                ("PostToolUse", after),
+            ] {
                 fs::write(root.join(path), source)?;
                 let mut input = json!({
-                    "tool_name":"Bash", "session_id":session, "tool_use_id":format!("{session}-{event}"),
+                    "tool_name":"Bash", "session_id":session, "tool_use_id":format!("{session}-{}",event=="PostToolUseFailure"),
                     "tool_input":{"command":command}
                 });
                 if event == "PostToolUseFailure" {
@@ -174,16 +230,22 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
                     &home,
                 );
             }
-            let mut case = cases(&mem)?
-                .into_iter()
-                .find(|c| c.code == code)
-                .context("No automatic learning available. Check MUNINN_LEARN.")?;
-            if let Some(step) = previous.take() {
-                case.steps.insert(0, step);
-                examples.push(case);
-            } else {
-                previous = case.steps.pop();
+            if turn == 1 {
+                let case = report(&mem)?
+                    .cases
+                    .into_iter()
+                    .find(|c| c.code == code)
+                    .context("No automatic learning available. Check MUNINN_LEARN.")?;
+                first.insert(code, case.steps);
             }
+        }
+    }
+    let mut examples = report(&mem)?;
+    examples.cases.sort_by(|a, b| a.code.cmp(&b.code));
+    for case in &mut examples.cases {
+        if let Some(mut steps) = first.remove(case.code.as_str()) {
+            steps.append(&mut case.steps);
+            case.steps = steps;
         }
     }
     write(Path::new(file), true, examples)?;

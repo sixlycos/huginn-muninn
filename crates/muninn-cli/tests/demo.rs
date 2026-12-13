@@ -39,6 +39,15 @@ fn standalone_replay_uses_real_learning_decisions_and_does_not_clobber_files() {
     );
     let report = payload(&html);
     assert_eq!(report["demo"], true);
+    let commands = report["commands"].as_array().unwrap();
+    assert!(commands
+        .iter()
+        .any(|c| c["command"] == "cargo test --workspace"
+            && c["shared"] == true
+            && c["archived"] == false));
+    assert!(commands
+        .iter()
+        .any(|c| c["command"] == "cargo test" && c["archived"] == true));
     for (idx, code, action) in [(0, "E0308", "x.to_owned()"), (1, "TS2322", "String(x)")] {
         let case = &report["cases"][idx];
         assert_eq!(case["code"], code);
@@ -81,6 +90,7 @@ fn empty_report_is_offline_and_excludes_manual_notes() {
     let data = payload(&html);
     assert_eq!(data["demo"], false);
     assert!(data["cases"].as_array().unwrap().is_empty());
+    assert!(data["commands"].as_array().unwrap().is_empty());
     assert!(!tmp.path().join(".git/muninn/memory/learned.json").exists());
 }
 

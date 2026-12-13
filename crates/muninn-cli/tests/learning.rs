@@ -72,6 +72,52 @@ fn recall(root: &Path, repo: &str, words: &[&str]) -> Vec<Value> {
 }
 
 #[test]
+fn workflow_only_export_shows_archives_without_promoting_unverified_or_pending_commands() {
+    let temp = workspace();
+    let root = temp.path();
+    for (i, cmd) in [
+        "cargo test",
+        "cargo test",
+        "cargo test --workspace",
+        "cargo test --workspace",
+        "cargo build",
+    ]
+    .iter()
+    .enumerate()
+    {
+        hook(&mut cli(root, "a"), "claude", shell(&format!("p-{i}"), cmd));
+    }
+    for sid in ["q-1", "q-2"] {
+        hook(&mut cli(root, "a"), "codex", shell(sid, "cargo check"));
+    }
+    let out = cli(root, "a")
+        .args(["recall", "--html", "commands.html"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let html = fs::read_to_string(root.join("a/commands.html")).unwrap();
+    let raw = html
+        .split_once(r#"id="evidence">"#)
+        .unwrap()
+        .1
+        .split_once("</script>")
+        .unwrap()
+        .0;
+    let value: Value = serde_json::from_str(raw).unwrap();
+    let commands = value["commands"].as_array().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert_eq!(commands[0]["command"], "cargo check");
+    assert_eq!(commands[0]["evidence"], "observed");
+    assert_eq!(commands[0]["shared"], false);
+    assert_eq!(commands[1]["command"], "cargo test --workspace");
+    assert_eq!(commands[1]["shared"], true);
+    assert_eq!(commands[2]["archived"], true);
+    assert!(
+        !raw.contains("cargo build") && !raw.contains("private-output") && !raw.contains("q-1")
+    );
+}
+
+#[test]
 fn confirmation_sharing_replacement_and_manual_priority_need_no_training_command() {
     let tmp = workspace();
     let root = tmp.path();

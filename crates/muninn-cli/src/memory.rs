@@ -297,18 +297,7 @@ fn topic_matches(prompt: &str, key: &str) -> bool {
     })
 }
 
-pub(crate) fn demo() -> Result<()> {
-    use muninn_recorder::git_store::discover_git_repo;
-    use std::fs;
-
-    let temp = tempfile::tempdir()?;
-    let home = temp.path().join("shared");
-    let a = temp.path().join("a");
-    let b = temp.path().join("b");
-    for root in [&a, &b] {
-        fs::create_dir_all(root.join(".git"))?;
-        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
-    }
+fn demo_commands(root: &Path, home: &Path) -> Result<()> {
     for (i, cmd) in [
         "cargo test",
         "cargo test",
@@ -323,10 +312,26 @@ pub(crate) fn demo() -> Result<()> {
             "claude",
             "PostToolUse",
             &serde_json::to_vec(&sample)?,
-            &a,
-            &home,
+            root,
+            home,
         );
     }
+    Ok(())
+}
+
+pub(crate) fn demo() -> Result<()> {
+    use muninn_recorder::git_store::discover_git_repo;
+    use std::fs;
+
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("shared");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    for root in [&a, &b] {
+        fs::create_dir_all(root.join(".git"))?;
+        fs::write(root.join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+    }
+    demo_commands(&a, &home)?;
     let project = |root: &Path| Memory::new(discover_git_repo(root).as_ref(), &home);
     let query = "How do I test this change?";
     let Some(current) = project(&a).prompt_hint(query) else {

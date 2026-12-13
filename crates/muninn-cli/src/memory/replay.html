@@ -43,7 +43,7 @@ svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke
 .choices{gap:5px}
 #tabs{gap:10px}
 #tabs button,.controls button,select{border-color:var(--line)}
-#tabs button[aria-pressed=true],.stage button[aria-pressed=true]{color:var(--gold);background:var(--tint);border-color:var(--gold)}
+#tabs button[aria-pressed=true],.stage button[aria-pressed=true],#history button[aria-pressed=true]{color:var(--gold);background:var(--tint);border-color:var(--gold)}
 #tabs button{padding:6px 17px}
 select{max-width:100%;color:var(--text);background:var(--panel)}
 h1,h2,p,ol{margin:0}
@@ -60,7 +60,7 @@ h2{font-size:20px;letter-spacing:-.03em;line-height:1.45;font-weight:630}
 .evidence{padding:12px 0}
 ol{list-style:none;padding:0;margin:23px 0 0}
 li{display:flex;gap:15px;position:relative;padding-bottom:26px}
-li:not(:last-child):before{content:"";position:absolute;top:33px;left:14px;height:calc(100% - 36px);width:1px;background:var(--bold)}
+ol li:not(:last-child):before{content:"";position:absolute;top:33px;left:14px;height:calc(100% - 36px);width:1px;background:var(--bold)}
 li:last-child{padding-bottom:0}
 .icon{width:29px;height:29px;display:grid;place-items:center;border:1px solid currentColor;border-radius:50%;flex:none}
 li>div{flex:1;min-width:0}
@@ -86,6 +86,18 @@ footer code{color:var(--text);font-size:13px}
 #empty{padding:24px 0 48px;max-width:580px}
 #empty p{margin:12px 0;font-size:16px}
 #empty code{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 16px}
+#history{padding:26px 0 30px;border-top:1px solid var(--line)}
+#history .head{flex-wrap:wrap}
+#history p{margin:9px 0 15px}
+#history button{border-color:var(--line)}
+ul{list-style:none;padding:0;margin:0}
+#versions li{border-top:1px solid var(--line);padding:14px 0;display:grid;grid-template-columns:1.7fr 1.1fr .8fr .9fr;align-items:center}
+#versions code{font-size:15px}
+#versions span{color:var(--sub);font-size:14px}
+#versions .pass{color:var(--pass)}
+#versions span:last-child{text-align:right}
+#versions .topic{font:13px/1.6 var(--mono)}
+#versions .topic:before{content:"#";color:var(--gold)}
 @media(max-width:900px){
   .wrap{width:92%}.preview{padding:19px}.grid{gap:4%}.title{display:none}
   .hero{min-height:235px}.art{width:40%;object-fit:contain}.light .art{max-height:18vw}
@@ -102,6 +114,11 @@ footer code{color:var(--text);font-size:13px}
   #scope{margin:13px 0 12px}.terminal{min-height:100px;padding:12px 13px}#reason{min-height:0}
   .label{font-size:12px}ol{margin-top:16px}li{padding-bottom:20px}footer{gap:8px}
   .mobile-type{display:block;color:var(--gold);font-size:13px;margin-bottom:9px}
+  #versions li{grid-template-columns:minmax(0,1fr) auto;gap:4px 12px}
+  #versions .topic{text-align:right;font-size:12px}
+  #versions code{font-size:14px}
+  #versions span{font-size:13px}
+  #history button{padding:5px 9px}
 }
 @media(max-width:410px){
   .art{width:118px;top:9px}.preview{padding:15px}.details,button{font-size:13px}
@@ -190,6 +207,17 @@ footer code{color:var(--text);font-size:13px}
     <h2 data-t="start"></h2><p data-t="how"></p>
     <code>muninn run --focus -- cargo check</code>
   </div>
+  <section id="history" hidden>
+    <div class="head">
+      <h2 data-t="versions"></h2>
+      <div class="choices" role="group" id="period">
+        <button type="button" id="active"></button>
+        <button type="button" id="archive"></button>
+      </div>
+    </div>
+    <p id="lifecycle"></p>
+    <ul aria-live="polite" id="versions"></ul>
+  </section>
 </main>
 <footer class="wrap">
   <span class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><span data-t="privacy"></span></span>
@@ -200,7 +228,10 @@ footer code{color:var(--text);font-size:13px}
 'use strict';
 const el = id => document.getElementById(id);
 const all = selector => document.querySelectorAll(selector);
-const {demo, cases} = JSON.parse(el('evidence').textContent);
+const {demo, cases, commands} = JSON.parse(el('evidence').textContent);
+const current = commands.filter(row => !row.archived);
+const previous = commands.filter(row => row.archived);
+let archived = !current.length;
 let language = 0, index = 0, step = demo ? 1 : 0, scope = demo ? 'compatible' : 'project';
 const strings = {
   title: ['诊断回放','Diagnostic replay'],
@@ -237,6 +268,17 @@ const strings = {
   privacy: ['离线报告，不含源码、原始日志和手写笔记。','Offline report. No source, raw logs or manual notes.'],
   export: ['导出自己的项目','Export your project'],
   empty: ['还没有诊断记录','No recoveries yet'],
+  workflows: ['项目验证流程','Project checks'],
+  versions: ['命令记忆','Command history'],
+  active: ['现行','Current'],
+  archive: ['归档','Archived'],
+  passedCheck: ['已通过','Passed'],
+  observed: ['仅用过，结果未知','Exit unknown'],
+  available: ['兼容项目可用','Reusable'],
+  localOnly: ['仅本项目','Local only'],
+  retired: ['已停止提示','No longer suggested'],
+  dedup: ['两次独立记录一致才更新命令。重复使用沿用原版本，仅有使用记录时保留在本项目。','Two independent observations establish a command. Repeats keep the same revision. Usage without a confirmed exit stays local.'],
+  whyArchived: ['命令被替换、超过 90 天未刷新或不再适用时，旧版本只供回查。','Replaced commands, commands inactive for 90 days and incompatible checks remain here for review.'],
   start: ['在项目根目录运行日常检查','Run regular checks from the project root'],
   how: ['Rust 或 TypeScript 检查报错后，修改对应文件，重跑同一条命令。再次导出即可查看雾尼学到的经验。','When a Rust or TypeScript check fails, edit the file and rerun the same check. Export again to see what Muninn learned.']
 };
@@ -258,9 +300,9 @@ function showCase() {
   const empty = !item;
   document.body.classList.toggle('empty',empty);
   el('tabs').hidden = !demo;
-  el('empty').hidden = !empty;
+  el('empty').hidden = !empty || commands.length > 0;
   el('report').hidden = el('info').hidden = empty;
-  el('code').textContent = empty ? t('empty') : item.code;
+  el('code').textContent = empty ? t(commands.length ? 'workflows' : 'empty') : item.code;
   if (empty) return;
   all('#tabs button').forEach((b,i) => pressed(b,i === index));
   el('pair').textContent = (item.types || '').replace(' -> ',' → ');
@@ -273,6 +315,37 @@ function showCase() {
   el('proof').textContent = t(item.edit ? 'proof' : 'uncertain');
   el('stage').hidden = item.steps.length < 2;
   preview();
+}
+function historyList() {
+  if (!commands.length) return;
+  el('history').hidden = false;
+  label(el('period'),t('versions'));
+  for (const [key,rows,on] of [['active',current,!archived],['archive',previous,archived]]) {
+    const button = el(key);
+    button.textContent = t(key) + '  ' + rows.length;
+    button.hidden = !rows.length;
+    pressed(button,on);
+  }
+  el('lifecycle').textContent = t(archived ? 'whyArchived' : 'dedup');
+  const list = el('versions');
+  list.replaceChildren();
+  for (const row of archived ? previous : current) {
+    const li = document.createElement('li');
+    const passed = row.evidence === 'passed';
+    const fields = [
+      ['code',row.command,''],
+      ['span',row.revision + ' · ' + row.key,'topic'],
+      ['span',t(passed ? 'passedCheck' : 'observed'),passed && !archived ? 'pass' : ''],
+      ['span',t(archived ? 'retired' : row.shared ? 'available' : 'localOnly'),'']
+    ];
+    for (const [tag,text,style] of fields) {
+      const cell = document.createElement(tag);
+      cell.className = style;
+      cell.textContent = text;
+      li.append(cell);
+    }
+    list.append(li);
+  }
 }
 function render() {
   document.documentElement.lang = language ? 'en' : 'zh-CN';
@@ -287,6 +360,7 @@ function render() {
   label(el('scope'),t('destination'));
   label(el('stage'),t('count'));
   showCase();
+  historyList();
 }
 cases.forEach((item,i) => {
   if (demo) {
@@ -300,6 +374,8 @@ cases.forEach((item,i) => {
   }
 });
 el('cases').onchange = e => { index = Number(e.target.value); showCase(); };
+el('active').onclick = () => { archived = false; historyList(); };
+el('archive').onclick = () => { archived = true; historyList(); };
 el('language').onclick = () => { language = 1 - language; render(); };
 el('theme').onclick = () => { document.documentElement.classList.toggle('light'); render(); };
 all('[data-scope]').forEach(b => b.onclick = () => { scope = b.dataset.scope; preview(); });
