@@ -458,6 +458,7 @@ dependencies = [
  "base64",
  "blake3",
  "chrono",
+ "memchr",
  "muninn-polyglot",
  "muninn-protocol",
  "muninn-recorder",

@@ -19,6 +19,7 @@ anyhow.workspace = true
 base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+memchr.workspace = true
 muninn-polyglot = { path = "../muninn-polyglot" }
 muninn-protocol = { path = "../muninn-protocol" }
 muninn-recorder = { path = "../muninn-recorder" }

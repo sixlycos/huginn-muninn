@@ -226,6 +226,19 @@ fn validation_finishes_before_any_child_starts() {
 #[test]
 fn flood_both_pipes() {
     match std::env::var("MUNINN_RUN_FIXTURE").as_deref() {
+        Ok("progress") => {
+            eprint!("{}\rerror[E0308]: mismatched types\r\n  --> src/lib.rs:5:8\r\n   | expected `String`, found `&str`\r", "progress".repeat(4095));
+            process::exit(101);
+        }
+        Ok("passed") => {
+            println!("test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+            println!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+            process::exit(0);
+        }
+        Ok("partial") => {
+            println!("test result: ok. 9 passed; 0 failed; 2 ignored; 0 measured; 14 filtered out");
+            process::exit(0);
+        }
         Ok("pytest") => {
             println!("FAILED tests/test_amount.py::test_round - AssertionError: private assertion");
             eprintln!("error: script ended with code 1");
@@ -363,6 +376,21 @@ fn focus_prefers_specific_test_failures_and_flags_masked_exits() {
         .as_str()
         .unwrap()
         .contains("src/format.test.ts"));
+}
+
+#[test]
+fn progress_overwrites_and_empty_suites_preserve_signal_without_noise() {
+    let output = focused_fixture("progress", 80, 101);
+    let msg = output["stderr"].as_str().unwrap();
+    assert!(
+        msg.contains("E0308 src/lib.rs:5:8") && msg.contains("&str -> String"),
+        "{msg}"
+    );
+    let ok = focused_fixture("passed", 80, 0);
+    assert_eq!(ok["stdout"], "13 passed");
+    assert!(ok.get("inconclusive").is_none());
+    let part = focused_fixture("partial", 80, 0);
+    assert_eq!(part["stdout"], "9 passed, 2 ignored, 14 filtered");
 }
 
 #[test]

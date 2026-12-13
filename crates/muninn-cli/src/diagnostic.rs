@@ -36,27 +36,31 @@ pub(crate) struct Report {
 
 impl Scan {
     pub fn push(&mut self, bytes: &[u8]) {
-        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
-            let room = MAX_LINE - self.partial.len();
-            self.oversized |= chunk.len() > room;
-            self.partial
-                .extend_from_slice(&chunk[..room.min(chunk.len())]);
-            if chunk.ends_with(b"\n") {
+        let mut start = 0;
+        for end in memchr::memchr2_iter(b'\n', b'\r', bytes) {
+            let line = &bytes[start..end];
+            if self.partial.is_empty() && !self.oversized {
+                self.report.inspect(line);
+            } else {
+                self.extend(line);
                 self.flush();
             }
+            start = end + 1;
+        }
+        self.extend(&bytes[start..]);
+    }
+
+    // Only copy the line that crosses a read boundary.
+    fn extend(&mut self, fragment: &[u8]) {
+        self.oversized |= fragment.len() > MAX_LINE - self.partial.len();
+        if !self.oversized {
+            self.partial.extend_from_slice(fragment);
         }
     }
 
     fn flush(&mut self) {
         if !self.oversized {
-            let line = String::from_utf8_lossy(&self.partial);
-            if line.contains('\x1b') {
-                static ANSI: OnceLock<Regex> = OnceLock::new();
-                let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap());
-                self.report.line(ansi.replace_all(&line, "").trim());
-            } else {
-                self.report.line(line.trim());
-            }
+            self.report.inspect(&self.partial);
         }
         self.oversized = false;
         self.partial.clear();
@@ -69,6 +73,24 @@ impl Scan {
 }
 
 impl Report {
+    fn inspect(&mut self, bytes: &[u8]) {
+        if bytes.is_empty()
+            || bytes.len() > MAX_LINE
+            || bytes.starts_with(b"    Checking ")
+            || bytes.starts_with(b"   Compiling ")
+            || (bytes.starts_with(b"test ") && bytes.ends_with(b" ... ok"))
+        {
+            return;
+        }
+        let line = String::from_utf8_lossy(bytes);
+        if line.contains('\x1b') {
+            static ANSI: OnceLock<Regex> = OnceLock::new();
+            let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap());
+            self.line(ansi.replace_all(&line, "").trim());
+        } else {
+            self.line(line.trim());
+        }
+    }
     fn line(&mut self, line: &str) {
         if line.is_empty() {
             return;
@@ -287,9 +309,17 @@ impl Report {
     pub fn summary(&self) -> String {
         let mut lines = Vec::new();
         if let Some([passed, failed, ignored, filtered]) = self.tests {
-            lines.push(format!(
-                "{passed} passed, {failed} failed, {ignored} ignored, {filtered} filtered"
-            ));
+            let mut total = format!("{passed} passed");
+            for (n, label) in [
+                (failed, "failed"),
+                (ignored, "ignored"),
+                (filtered, "filtered"),
+            ] {
+                if n != 0 {
+                    total.push_str(&format!(", {n} {label}"));
+                }
+            }
+            lines.push(total);
         } else if let Some(summary) = &self.summary {
             lines.push(summary.clone());
         }
@@ -361,4 +391,30 @@ pub(crate) fn known_types(pair: &str) -> bool {
     };
     pair.split_once(" -> ")
         .is_some_and(|(from, to)| known(from) && known(to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_boundaries_never_change_a_diagnostic_or_split_utf8() {
+        let text = format!(
+            "{}\r\n\x1b[31msrc/类型.ts(12,7): error TS2322: Type 'number' is not assignable to type 'string'.\x1b[0m",
+            "x".repeat(MAX_LINE + 1)
+        );
+        for chunk in [1, 2, 3, 19, MAX_LINE, MAX_LINE + 2, text.len()] {
+            let mut scan = Scan::default();
+            for bytes in text.as_bytes().chunks(chunk) {
+                scan.push(bytes);
+                assert!(scan.partial.len() <= MAX_LINE);
+            }
+            let report = scan.finish();
+            assert_eq!(report.single_issue().unwrap().path, "src/类型.ts");
+            assert_eq!(
+                report.highlight().unwrap(),
+                "TS2322 src/类型.ts:12:7  number -> string"
+            );
+        }
+    }
 }
