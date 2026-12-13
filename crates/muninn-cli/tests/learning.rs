@@ -406,6 +406,272 @@ fn repeated_recoveries_share_only_a_validated_recheck_command() {
         .starts_with("secret_project.rs"));
 }
 
+fn cargo_fixture(root: &Path, dir: &str) -> std::path::PathBuf {
+    let repo = root.join(dir);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname='local_case'\nversion='0.1.0'\nedition='2021'",
+    )
+    .unwrap();
+    repo.join("src/lib.rs")
+}
+
+fn check_fixture(root: &Path, dir: &str, success: bool) -> String {
+    let out = cli(root, dir)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_TERM_COLOR", "never")
+        .args(["run", "--focus", "--limit", "180", "--", "cargo", "check"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), success, "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let file = cargo_fixture(root, "a");
+    let other = cargo_fixture(root, "b");
+    for n in 1..=2 {
+        let bad = format!("pub fn internal_{n}() -> String {{\n    \"private-value-{n}\"\n}}\n");
+        fs::write(&file, &bad).unwrap();
+        let output = check_fixture(root, "a", false);
+        assert!(
+            output.contains("E0308") && output.contains("src/lib.rs:2:5"),
+            "{output}"
+        );
+        assert!(!output.contains("private-value"));
+        assert_eq!(output.contains("x.to_owned()"), n == 2, "{output}");
+        let good = bad.replace("\"\n", "\".to_owned()\n");
+        fs::write(&file, &good).unwrap();
+        check_fixture(root, "a", true);
+        let local = recall(root, "a", &["E0308"]);
+        assert_eq!(local.len(), 1, "{local:?}");
+        assert_eq!(local[0]["repair"]["edit"], "x.to_owned()");
+        assert_eq!(local[0]["repair"]["types"], "&str -> String");
+        assert_eq!(local[0]["repair"]["site"]["line"], 2);
+        assert_eq!(local[0]["repair"]["site"]["exit"], 101);
+        assert_eq!(local[0]["file_state"], "same");
+        if n == 1 {
+            assert!(recall(root, "b", &["E0308"]).is_empty());
+        }
+    }
+    let shared = recall(root, "b", &["E0308"]);
+    assert_eq!(shared[0]["repair"]["edit"], "x.to_owned()");
+    assert!(shared[0]["repair"].get("site").is_none());
+    assert!(prompts(root, "b", "E0308")
+        .to_string()
+        .contains("x.to_owned()"));
+    fs::write(&file, "pub fn changed_after_check() {}").unwrap();
+    assert_eq!(recall(root, "a", &["E0308"])[0]["file_state"], "changed");
+    for relative in [
+        "a/.git/muninn/memory/learned.json",
+        "private-home/memory/learned.json",
+    ] {
+        let record = fs::read_to_string(root.join(relative)).unwrap();
+        assert!(!record.contains("private-value") && !record.contains("internal_"));
+        if relative.starts_with("private") {
+            assert!(!record.contains("src/") && !record.contains("site"));
+        }
+    }
+    fs::write(&other, "pub fn other() -> i32 {\n    \"different\"\n}\n").unwrap();
+    let mismatch = check_fixture(root, "b", false);
+    assert!(
+        mismatch.contains("E0308") && !mismatch.contains("x.to_owned()"),
+        "{mismatch}"
+    );
+    fs::write(&other, "pub fn next() -> String {\n    \"another\"\n}\n").unwrap();
+    let hit = check_fixture(root, "b", false);
+    assert!(
+        hit.contains("x.to_owned()") && !hit.contains("internal_"),
+        "{hit}"
+    );
+}
+
+#[test]
+fn typescript_hook_recovery_keeps_private_names_and_unrelated_edits_out() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let file = root.join("a/form.ts");
+    fs::write(root.join("a/pnpm-lock.yaml"), "").unwrap();
+    fs::write(
+        root.join("a/package.json"),
+        r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#,
+    )
+    .unwrap();
+    for (sid, extra) in [("one", ""), ("two", "\nconst unrelated = 2;")] {
+        fs::write(&file, "const privateField: string = 123;").unwrap();
+        let mut failed = shell(sid, "pnpm typecheck");
+        failed["hook_event_name"] = json!("PostToolUseFailure");
+        failed["tool_use_id"] = json!(sid);
+        failed["error"]=json!("Exit code 2\nform.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.");
+        hook(&mut cli(root, "a"), "claude", failed);
+        fs::write(
+            &file,
+            format!("const privateField: string = String(123);{extra}"),
+        )
+        .unwrap();
+        hook(&mut cli(root, "a"), "claude", shell(sid, "pnpm typecheck"));
+        let local = recall(root, "a", &["TS2322"]);
+        assert_eq!(local.len(), 1);
+        if extra.is_empty() {
+            assert_eq!(local[0]["repair"]["edit"], "String(x)");
+        } else {
+            assert!(local[0]["repair"].get("edit").is_none());
+        }
+    }
+    assert!(
+        !fs::read_to_string(root.join("private-home/memory/learned.json"))
+            .unwrap()
+            .contains("String(x)")
+    );
+}
+
+fn rust_error(file: &str, first: bool) -> String {
+    let pair = if first {
+        "expected \x60String\x60, found \x60&str\x60"
+    } else {
+        "expected \x60&str\x60, found \x60String\x60"
+    };
+    format!("Exit code 101\nerror[E0308]: mismatched types\n  --> {file}:1:5\n   | {pair}")
+}
+
+fn failure_event(sid: &str, file: &str, first: bool) -> Value {
+    let mut failed = shell(sid, "cargo check");
+    failed["hook_event_name"] = json!("PostToolUseFailure");
+    failed["tool_use_id"] = json!(sid);
+    failed["error"] = json!(rust_error(file, first));
+    failed
+}
+
+fn learn_cases(root: &Path, first: bool) {
+    let file = if first { "owned.rs" } else { "borrowed.rs" };
+    let edit = if first { ".to_owned()" } else { ".as_str()" };
+    for n in 0..2 {
+        let sid = format!("{file}-{n}");
+        fs::write(root.join("a").join(file), "    x\n").unwrap();
+        hook(
+            &mut cli(root, "a"),
+            "claude",
+            failure_event(&sid, file, first),
+        );
+        fs::write(root.join("a").join(file), format!("    x{edit}\n")).unwrap();
+        hook(&mut cli(root, "a"), "claude", shell(&sid, "cargo check"));
+    }
+}
+
+#[test]
+fn distinct_type_pairs_under_one_error_code_coexist_and_match_in_both_directions() {
+    let tmp = workspace();
+    let root = tmp.path();
+    learn_cases(root, true);
+    learn_cases(root, false);
+    for dir in ["a", "b"] {
+        assert_eq!(recall(root, dir, &["E0308"]).len(), 2);
+        assert_eq!(prompts(root, dir, "E0308"), json!({}));
+        let one = prompts(root, dir, &rust_error("other.rs", true)).to_string();
+        let two = prompts(root, dir, &rust_error("other.rs", false)).to_string();
+        assert!(
+            one.contains("x.to_owned()") && !one.contains(".as_str()"),
+            "{one}"
+        );
+        assert!(
+            two.contains("x.as_str()") && !two.contains(".to_owned()"),
+            "{two}"
+        );
+    }
+}
+
+#[test]
+fn failure_hook_surfaces_a_matching_lesson_once_without_prompt_or_manual_recall() {
+    let tmp = workspace();
+    let root = tmp.path();
+    learn_cases(root, true);
+    fs::write(root.join("b/new.rs"), "    y\n").unwrap();
+    let mut event = failure_event("new-user", "new.rs", true);
+    let first = hook(&mut cli(root, "b"), "claude", event.clone());
+    let line = first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        line.contains("x.to_owned()") && !line.contains("owned.rs") && line.chars().count() <= 120,
+        "{line}"
+    );
+    event["tool_use_id"] = json!("another");
+    assert_eq!(hook(&mut cli(root, "b"), "claude", event), json!({}));
+    let mut codex = shell("new-codex", "cargo check");
+    codex["tool_response"] = json!(rust_error("new.rs", true));
+    assert!(hook(&mut cli(root, "b"), "codex", codex)
+        .to_string()
+        .contains("x.to_owned()"));
+    let unrelated = failure_event("unrelated", "new.rs", false);
+    let wall = hook(&mut cli(root, "b"), "claude", unrelated).to_string();
+    assert!(
+        !wall.contains("to_owned") && wall.contains("Same failure 3x"),
+        "{wall}"
+    );
+    assert!(recall(root, "b", &[])
+        .iter()
+        .all(|h| h["scope"] == "global"));
+}
+
+#[test]
+fn only_a_real_expression_at_the_diagnostic_can_become_a_lesson() {
+    for (before, after) in [
+        ("    x // text", "    x // text.to_owned()"),
+        ("    x; unrelated();", "    x; unrelated().to_owned();"),
+        ("    \"text\"", "    \"text.to_owned()\""),
+    ] {
+        let tmp = workspace();
+        let root = tmp.path();
+        let file = root.join("a/f.rs");
+        fs::write(&file, before).unwrap();
+        hook(
+            &mut cli(root, "a"),
+            "claude",
+            failure_event("private", "f.rs", true),
+        );
+        fs::write(&file, after).unwrap();
+        hook(
+            &mut cli(root, "a"),
+            "claude",
+            shell("private", "cargo check"),
+        );
+        let local = recall(root, "a", &["E0308"]);
+        assert!(
+            local[0]["repair"].get("edit").is_none(),
+            "{after}: {local:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_tests_or_diagnostics_with_success_status_never_confirm_a_workflow() {
+    let tmp = workspace();
+    let root = tmp.path();
+    for sid in ["one", "two"] {
+        for (command, body) in [
+            (
+                "cargo test",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out",
+            ),
+            (
+                "cargo check",
+                "error[E0308]: mismatched types\n  --> src/lib.rs:2:3",
+            ),
+        ] {
+            let mut event = shell(sid, command);
+            event["tool_response"] = json!({"stdout":body,"stderr":""});
+            hook(&mut cli(root, "a"), "claude", event);
+        }
+    }
+    assert!(recall(root, "a", &[]).is_empty());
+    assert!(recall(root, "b", &[]).is_empty());
+}
+
 #[test]
 fn invalid_or_busy_automatic_storage_never_blocks_commands_or_overwrites_notes() {
     let tmp = workspace();

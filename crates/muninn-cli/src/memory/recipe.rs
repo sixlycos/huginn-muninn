@@ -167,7 +167,7 @@ fn node_matches(root: &Path, manager: &str, script: &str) -> Option<bool> {
     }))
 }
 
-pub(super) fn recognize(command: &str, root: &Path) -> Option<Recipe> {
+pub(super) fn literal(command: &str) -> Option<Recipe> {
     if command.len() > 128 || command.contains(['\r', '\n', '\x0b', '\x0c']) {
         return None;
     }
@@ -181,14 +181,21 @@ pub(super) fn recognize(command: &str, root: &Path) -> Option<Recipe> {
         cmd => cmd,
     };
     let words = command.split_ascii_whitespace();
-    let tool = words.clone().next()?;
-    let recipe = RECIPES.iter().find_map(|&(key, candidates)| {
+    RECIPES.iter().find_map(|&(key, candidates)| {
         candidates
             .iter()
             .copied()
             .find(|s| s.split(' ').eq(words.clone()))
             .map(|command| Recipe { key, command })
-    })?;
+    })
+}
+
+pub(super) fn recognize(command: &str, root: &Path) -> Option<Recipe> {
+    let recipe = literal(command)?;
+    let tool = recipe
+        .command
+        .split_once(' ')
+        .map_or(recipe.command, |p| p.0);
     let applicable = match tool {
         "cargo" => {
             if recipe.command.contains("--locked") && !root.join("Cargo.lock").is_file() {

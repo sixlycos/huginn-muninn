@@ -1,0 +1,272 @@
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+const MAX_LINE: usize = 2048;
+
+/// One unambiguous compiler location. The diagnostic body never leaves the process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Issue {
+    pub code: String,
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub types: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    partial: Vec<u8>,
+    oversized: bool,
+    pub report: Report,
+}
+
+#[derive(Default)]
+pub(crate) struct Report {
+    pub issue: Option<Issue>,
+    errors: usize,
+    headline: Option<String>,
+    warning: Option<String>,
+    tests: Option<[usize; 4]>,
+    summary: Option<String>,
+    no_tests: bool,
+}
+
+impl Scan {
+    pub fn push(&mut self, bytes: &[u8]) {
+        for chunk in bytes.split_inclusive(|b| *b == b'\n') {
+            let room = MAX_LINE - self.partial.len();
+            self.oversized |= chunk.len() > room;
+            self.partial
+                .extend_from_slice(&chunk[..room.min(chunk.len())]);
+            if chunk.ends_with(b"\n") {
+                self.flush();
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.oversized {
+            let line = String::from_utf8_lossy(&self.partial);
+            if line.contains('\x1b') {
+                static ANSI: OnceLock<Regex> = OnceLock::new();
+                let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap());
+                self.report.line(ansi.replace_all(&line, "").trim());
+            } else {
+                self.report.line(line.trim());
+            }
+        }
+        self.oversized = false;
+        self.partial.clear();
+    }
+
+    pub fn finish(mut self) -> Report {
+        self.flush();
+        self.report
+    }
+}
+
+impl Report {
+    fn line(&mut self, line: &str) {
+        if line.is_empty() {
+            return;
+        }
+        self.no_tests |= line.contains("no tests ran")
+            || line.contains("No tests found")
+            || line.starts_with("Tests: 0 total");
+        if line.starts_with("error[E") || line.contains("error TS") {
+            static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
+            let re = DIAGNOSTIC.get_or_init(|| Regex::new(
+                r"^(?:error\[(E[0-9]{4})\]:|(.+?\.tsx?)(?:\(([0-9]+),([0-9]+)\)|:([0-9]+):([0-9]+))\s*:\s*error (TS[0-9]{4}):)\s*(.*)$"
+            ).unwrap());
+            if let Some(c) = re.captures(line) {
+                self.errors += 1;
+                if self.errors == 1 {
+                    self.issue = Some(Issue {
+                        code: c.get(1).or_else(|| c.get(7)).unwrap().as_str().into(),
+                        path: c
+                            .get(2)
+                            .map_or(String::new(), |p| p.as_str().replace('\\', "/")),
+                        line: c
+                            .get(3)
+                            .or_else(|| c.get(5))
+                            .and_then(|s| s.as_str().parse().ok())
+                            .unwrap_or(0),
+                        column: c
+                            .get(4)
+                            .or_else(|| c.get(6))
+                            .and_then(|s| s.as_str().parse().ok())
+                            .unwrap_or(0),
+                        types: mismatch(&c[8]),
+                    });
+                    self.headline = Some(c[8].into());
+                }
+                return;
+            }
+        }
+        if let Some(issue) = self.issue.as_mut().filter(|_| self.errors == 1) {
+            if let Some(place) = line.strip_prefix("--> ") {
+                let mut parts = place.rsplitn(3, ':');
+                if let (Some(col), Some(row), Some(file)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if !issue.path.is_empty() {
+                        self.errors += 1;
+                        return;
+                    }
+                    issue.path = file.replace('\\', "/");
+                    issue.line = row.parse().unwrap_or_default();
+                    issue.column = col.parse().unwrap_or_default();
+                }
+            }
+            if issue.types.is_none() && line.starts_with('|') && line.contains("expected ") {
+                issue.types = mismatch(line);
+            }
+        }
+        if let Some(result) = line.strip_prefix("test result: ") {
+            static TESTS: OnceLock<Regex> = OnceLock::new();
+            let re=TESTS.get_or_init(||Regex::new(r"^(?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out").unwrap());
+            if let Some(c) = re.captures(result) {
+                for (i, n) in self.tests.get_or_insert([0; 4]).iter_mut().enumerate() {
+                    *n = n.saturating_add(c[i + 1].parse().unwrap_or(0));
+                }
+                return;
+            }
+        }
+        if self.headline.is_none()
+            && (line.starts_with("error")
+                || line.starts_with("Error:")
+                || line.starts_with("FAIL")
+                || line.starts_with("npm ERR!")
+                || line.starts_with("fatal:")
+                || line.contains("panicked at ")
+                || line.contains("Error: ")
+                || line.ends_with("... FAILED"))
+        {
+            self.headline = Some(line.into());
+        }
+        if self.warning.is_none()
+            && (line.starts_with("warning")
+                || line.starts_with("WARN")
+                || line.starts_with("Warning:")
+                || line.starts_with("npm warn")
+                || line.contains("no tests ran")
+                || line.contains("No tests found"))
+        {
+            self.warning = Some(line.into());
+        }
+        if line.starts_with("Tests:")
+            || line.starts_with("Test Suites:")
+            || (line.contains(" passed")
+                && (line.starts_with('=') || line.starts_with(|c: char| c.is_ascii_digit())))
+        {
+            self.summary = Some(line.into());
+        }
+    }
+
+    pub fn single_issue(&self) -> Option<&Issue> {
+        self.issue
+            .as_ref()
+            .filter(|i| self.errors == 1 && i.line > 0 && i.column > 0 && !i.path.is_empty())
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.errors
+    }
+
+    pub fn contradicts_success(&self) -> bool {
+        self.errors != 0
+            || self.no_tests
+            || self
+                .tests
+                .is_some_and(|[passed, failed, ..]| passed == 0 || failed != 0)
+    }
+
+    pub fn highlight(&self) -> Option<String> {
+        let message = self.headline.as_deref()?;
+        let Some(issue) = &self.issue else {
+            return Some(message.into());
+        };
+        let mut text = issue.code.clone();
+        if !issue.path.is_empty() {
+            text.push_str(&format!(" {}:{}:{}", issue.path, issue.line, issue.column));
+        }
+        if let Some(pair) = &issue.types {
+            text.push_str(&format!("  {pair}"));
+        } else {
+            text.push_str(&format!("  {message}"));
+        }
+        if self.errors > 1 {
+            text.push_str(&format!(" (+{} more)", self.errors - 1));
+        }
+        Some(text)
+    }
+
+    pub fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        if let Some([passed, failed, ignored, filtered]) = self.tests {
+            lines.push(format!(
+                "{passed} passed, {failed} failed, {ignored} ignored, {filtered} filtered"
+            ));
+        } else if let Some(summary) = &self.summary {
+            lines.push(summary.clone());
+        }
+        if let Some(warning) = &self.warning {
+            lines.push(warning.clone());
+        }
+        lines.join("\n")
+    }
+}
+
+// Include only public primitive and standard library type names in transferable evidence.
+pub(crate) fn mismatch(line: &str) -> Option<String> {
+    if !line.contains("expected ") && !line.contains("not assignable to type") {
+        return None;
+    }
+    static TYPES: OnceLock<Regex> = OnceLock::new();
+    let re=TYPES.get_or_init(||Regex::new(
+        r"expected \x60([^\x60]+)\x60, found \x60([^\x60]+)\x60|Type '([^']+)' is not assignable to type '([^']+)'"
+    ).unwrap());
+    let c = re.captures(line)?;
+    let (found, expected) = if c.get(1).is_some() {
+        (&c[2], &c[1])
+    } else {
+        (&c[3], &c[4])
+    };
+    let pair = format!("{found} -> {expected}");
+    known_types(&pair).then_some(pair)
+}
+
+pub(crate) fn known_types(pair: &str) -> bool {
+    let known = |name: &str| {
+        matches!(
+            name,
+            "String"
+                | "&str"
+                | "&String"
+                | "usize"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "f32"
+                | "f64"
+                | "bool"
+                | "char"
+                | "string"
+                | "boolean"
+                | "number"
+                | "undefined"
+                | "null"
+                | "unknown"
+        )
+    };
+    pair.split_once(" -> ")
+        .is_some_and(|(from, to)| known(from) && known(to))
+}

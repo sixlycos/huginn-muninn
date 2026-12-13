@@ -1,6 +1,7 @@
 mod book;
 mod learned;
 mod recipe;
+mod repair;
 mod store;
 
 use std::cmp::Reverse;
@@ -14,7 +15,8 @@ use regex::Regex;
 use serde::Serialize;
 
 use book::Evidence;
-pub(crate) use learned::{observe_batch, observe_edits, observe_shell};
+pub(crate) use learned::{observe_batch, observe_edits, observe_shell, scan_command};
+use repair::Repair;
 use store::Note;
 
 const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
@@ -32,13 +34,17 @@ struct Hit {
     scope: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     evidence: Option<Evidence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair: Option<Repair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_state: Option<&'static str>,
     #[serde(flatten)]
     note: Note,
 }
 
 impl Hit {
     fn shadows(&self, automatic: &Self) -> bool {
-        self.note.key == automatic.note.key
+        self.note.key == automatic.note.key.to_lowercase()
             || automatic
                 .note
                 .key
@@ -48,6 +54,24 @@ impl Hit {
 
     fn line(&self) -> String {
         if let Some(proof) = self.evidence {
+            if let Some(repair) = &self.repair {
+                let mut line = format!("[{} {}] {}", self.scope, proof.label(), self.note.key);
+                if let Some(types) = &repair.types {
+                    line.push_str(&format!(" ({types})"));
+                }
+                if let Some(edit) = &repair.edit {
+                    line.push_str(&format!(" {edit}"));
+                }
+                if let Some((path, command)) = self.note.text.split_once(" changed before ") {
+                    let changed = if self.file_state == Some("changed") {
+                        " [changed]"
+                    } else {
+                        ""
+                    };
+                    return format!("{line} | {path}{changed} | {command}");
+                }
+                return format!("{line} | {}", self.note.text);
+            }
             return format!(
                 "[{} {}] {}: {}",
                 self.scope,
@@ -79,6 +103,8 @@ impl Memory {
                 hits.push(Hit {
                     scope: "project",
                     evidence: None,
+                    repair: None,
+                    file_state: None,
                     note,
                 });
             }
@@ -90,6 +116,8 @@ impl Memory {
                 hits.push(Hit {
                     scope: "global",
                     evidence: None,
+                    repair: None,
+                    file_state: None,
                     note,
                 });
             }
@@ -134,7 +162,8 @@ impl Memory {
 
     // Free text search is explicit. Hooks only match a named topic, never words in the fact.
     pub(crate) fn prompt_hint(&self, prompt: &str) -> Option<String> {
-        let prompt = prompt.chars().take(4096).collect::<String>().to_lowercase();
+        let original = prompt.chars().take(4096).collect::<String>();
+        let prompt = original.to_lowercase();
         let mut manual = Vec::new();
         for (scope, dir) in [
             ("project", self.project.as_ref()),
@@ -146,6 +175,8 @@ impl Memory {
                 scope,
                 note,
                 evidence: None,
+                repair: None,
+                file_state: None,
             }));
             if let Some(hit) = manual
                 .iter()
@@ -155,7 +186,7 @@ impl Memory {
                 return Some(format!("Memory {}", hit.line()));
             }
         }
-        learned::hint(self, &prompt, &manual)
+        learned::hint(self, &prompt, &original, &manual)
     }
 
     fn recall(&self, args: &[String]) -> Result<()> {
@@ -181,7 +212,7 @@ impl Memory {
             self.notes(global, archived)?
         };
         for hit in learned::hits(self, global, archived, None) {
-            if archived || !hits.iter().any(|h| h.shadows(&hit)) {
+            if archived || !hits.iter().any(|h| h.evidence.is_none() && h.shadows(&hit)) {
                 hits.push(hit);
             }
         }

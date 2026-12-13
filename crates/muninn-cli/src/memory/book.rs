@@ -8,6 +8,7 @@ use muninn_recorder::ledger::MAX_LEDGER_BYTES;
 use serde::{Deserialize, Serialize};
 
 use super::recipe::Recipe;
+use super::repair::{Attempt, Repair};
 use super::store::{self, Note};
 
 pub(super) const DAY: i64 = 86_400_000;
@@ -38,6 +39,8 @@ impl Evidence {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Fact {
     pub(super) evidence: Evidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) repair: Option<Repair>,
     #[serde(flatten)]
     pub(super) note: Note,
 }
@@ -53,6 +56,8 @@ struct Candidate {
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Book {
     revision: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) attempts: BTreeMap<String, Attempt>,
     pending: BTreeMap<String, Candidate>,
     pub(super) active: VecDeque<Fact>,
     pub(super) archive: VecDeque<Fact>,
@@ -108,9 +113,10 @@ impl Book {
         }
     }
 
-    fn position(&self, key: &str, text: Option<&str>) -> Option<usize> {
+    fn position(&self, key: &str, text: Option<&str>, types: Option<&str>) -> Option<usize> {
         self.active.iter().position(|f| {
             f.note.key == key
+                && f.repair.as_ref().and_then(|r| r.types.as_deref()) == types
                 && (!key.starts_with("node.")
                     || text.is_none_or(|s| {
                         s.split_once(' ').map(|p| p.0) == f.note.text.split_once(' ').map(|p| p.0)
@@ -119,9 +125,27 @@ impl Book {
     }
 
     pub(super) fn replace(&mut self, key: &str, text: Option<&str>, proof: Evidence, now: i64) {
-        if let Some(i) = self.position(key, text) {
+        self.replace_with(key, text, proof, now, None)
+    }
+
+    pub(super) fn replace_with(
+        &mut self,
+        key: &str,
+        text: Option<&str>,
+        proof: Evidence,
+        now: i64,
+        repair: Option<Repair>,
+    ) {
+        if let Some(i) = self.position(key, text, repair.as_ref().and_then(|r| r.types.as_deref()))
+        {
             let old = &mut self.active[i];
-            if Some(old.note.text.as_str()) == text && old.evidence == proof {
+            let same_repair =
+                old.repair.as_ref().map(Repair::pattern) == repair.as_ref().map(Repair::pattern);
+            if Some(old.note.text.as_str()) == text && old.evidence == proof && same_repair {
+                if repair.as_ref().is_some_and(|r| r.site.is_some()) {
+                    old.repair = repair;
+                    old.note.at = now;
+                }
                 if now.saturating_sub(old.note.at) >= 30 * DAY {
                     old.note.at = now;
                 }
@@ -133,6 +157,7 @@ impl Book {
             self.revision = self.revision.saturating_add(1);
             self.active.push_front(Fact {
                 evidence: proof,
+                repair,
                 note: Note {
                     key: key.into(),
                     text: text.into(),
@@ -164,7 +189,7 @@ impl Book {
             return false;
         }
         if let Some(old) = self
-            .position(key, Some(command))
+            .position(key, Some(command), None)
             .map(|i| &self.active[i])
             .filter(|f| now.saturating_sub(f.note.at) < 90 * DAY)
         {

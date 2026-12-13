@@ -192,6 +192,58 @@ fn collect_comments_and_errors(
     }
 }
 
+/// Confirm that a proposed insertion belongs to the expression reported by the compiler.
+pub fn at_diagnostic_expression(
+    path: &Path,
+    source: &[u8],
+    anchor: usize,
+    inserted: usize,
+) -> bool {
+    let Some(lang) = BuiltinLang::from_path(path) else {
+        return false;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.ts_language()).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return false;
+    };
+    let mut current = tree
+        .root_node()
+        .descendant_for_byte_range(inserted, inserted + 1);
+    let mut expression = false;
+    while let Some(node) = current {
+        let kind = node.kind();
+        if kind.contains("comment")
+            || kind.contains("string")
+            || kind == "template_literal"
+            || node.is_error()
+        {
+            return false;
+        }
+        if matches!(
+            kind,
+            "call_expression" | "reference_expression" | "await_expression" | "try_expression"
+        ) {
+            expression = true;
+            if node.start_byte() == anchor {
+                return true;
+            }
+        }
+        // tsc can point at the declaration name rather than its initializer.
+        if expression
+            && matches!(lang, BuiltinLang::TypeScript | BuiltinLang::Tsx)
+            && matches!(kind, "variable_declarator" | "assignment_expression")
+            && node.start_byte() == anchor
+        {
+            return true;
+        }
+        current = node.parent();
+    }
+    false
+}
+
 pub fn parse_and_mask(path: &Path, raw_source: &str) -> ParsedSource {
     let Some(lang) = BuiltinLang::from_path(path) else {
         return ParsedSource {

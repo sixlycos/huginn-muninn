@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod diagnostic;
 mod handoff;
 mod hook;
 mod init;
@@ -56,6 +57,7 @@ USAGE:
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn demo                              Try parallel commands and memory in temporary storage
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
+  muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
   muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
   muninn archive [--global] KEY            Retire a manual fact and keep its history
@@ -261,6 +263,7 @@ fn demo() -> Result<i32> {
         &[&[exe.clone(), "--help".into()], &[exe, "--version".into()]],
         2,
         160,
+        false,
     )?;
     if let Some(failure) = results.iter().find(|r| r.exit != 0) {
         bail!("Demo command {} failed: {}", failure.index, failure.stderr);

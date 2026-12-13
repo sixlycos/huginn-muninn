@@ -9,10 +9,12 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
+use crate::diagnostic::{Issue, Report, Scan};
+
 const MAX_COMMANDS: usize = 16;
 const MAX_LIMIT: usize = 65_536;
 const USAGE: &str =
-    "muninn run [--jobs N] [--limit N] [--json] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
+    "muninn run [--focus] [--jobs N] [--limit N] [--json] [--] PROGRAM [ARG...] [::: PROGRAM ...]";
 
 #[derive(Serialize)]
 pub(crate) struct Outcome {
@@ -23,6 +25,24 @@ pub(crate) struct Outcome {
     pub truncated: bool,
     pub stdout: String,
     pub stderr: String,
+    #[serde(skip)]
+    pub issue: Option<Issue>,
+    #[serde(skip)]
+    pub inconclusive: bool,
+}
+
+impl Outcome {
+    pub(crate) fn add_hint(&mut self, hint: &str, limit: usize) {
+        if self.stdout.len() + self.stderr.len() + 1 + hint.len() <= limit {
+            let body = if !self.stderr.is_empty() {
+                &mut self.stderr
+            } else {
+                &mut self.stdout
+            };
+            body.push('\n');
+            body.push_str(hint);
+        }
+    }
 }
 
 // Each pipe can borrow the other's unused budget once both reach EOF.
@@ -30,10 +50,12 @@ struct Capture {
     bytes: usize,
     head: String,
     tail: VecDeque<u8>,
+    report: Report,
 }
 
 impl Capture {
-    fn drain(mut pipe: impl Read, limit: usize) -> io::Result<Self> {
+    fn drain(mut pipe: impl Read, limit: usize, scan: bool) -> io::Result<Self> {
+        let mut scanner = Scan::default();
         let mut head = Vec::new();
         let mut tail = VecDeque::new();
         let mut bytes = 0;
@@ -45,13 +67,21 @@ impl Capture {
                 other => other?,
             };
             bytes += n;
+            if scan {
+                scanner.push(&buf[..n]);
+            }
             head.extend_from_slice(&buf[..n.min(limit - head.len())]);
             let chunk = &buf[n.saturating_sub(limit)..n];
             tail.drain(..(tail.len() + chunk.len()).saturating_sub(limit));
             tail.extend(chunk);
         }
         let head = String::from_utf8_lossy(&head).into_owned();
-        Ok(Self { bytes, head, tail })
+        Ok(Self {
+            bytes,
+            head,
+            tail,
+            report: scanner.finish(),
+        })
     }
 
     fn preview(mut self, budget: usize) -> (String, bool) {
@@ -71,21 +101,89 @@ impl Capture {
     }
 }
 
-fn run_one(index: usize, argv: &[String], limit: usize) -> Result<Outcome> {
-    let start = Instant::now();
-    let child = Command::new(&argv[0])
+fn compact(text: &str, limit: usize) -> String {
+    if text.is_empty() || limit == 0 {
+        return String::new();
+    }
+    let clean = muninn_recorder::signals::scrub_secrets(text);
+    if clean.len() <= limit {
+        return clean;
+    }
+    if limit < 3 {
+        return String::new();
+    }
+    format!("{}…", &clean[..clean.floor_char_boundary(limit - 3)])
+}
+
+fn focused(out: &Report, err: &Report, exit: i32, limit: usize) -> Option<(String, String)> {
+    if exit != 0 || out.error_count() + err.error_count() > 0 {
+        if out.error_count() > err.error_count() {
+            return Some((compact(&out.highlight()?, limit), String::new()));
+        }
+        if let Some(msg) = err.highlight() {
+            return Some((String::new(), compact(&msg, limit)));
+        }
+        return Some((compact(&out.highlight()?, limit), String::new()));
+    }
+    let stdout = out.summary();
+    let stderr = err.summary();
+    let share = stdout
+        .len()
+        .min((limit / 2).max(limit.saturating_sub(stderr.len())));
+    Some((compact(&stdout, share), compact(&stderr, limit - share)))
+}
+
+fn launch(
+    program: impl AsRef<std::ffi::OsStr>,
+    argv: &[String],
+) -> io::Result<std::process::Child> {
+    Command::new(program)
         .args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn();
+        .spawn()
+}
+
+#[cfg(windows)]
+fn package_shim(argv: &[String]) -> Option<std::path::PathBuf> {
+    if !matches!(argv[0].as_str(), "npm" | "pnpm" | "yarn")
+        || !argv[1..].iter().all(|arg| {
+            !arg.is_empty()
+                && arg
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_./:@=".contains(&c))
+        })
+    {
+        return None;
+    }
+    let name = format!("{}.cmd", argv[0]);
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().contains(['%', '!']))
+        .map(|dir| dir.join(&name))
+        .find(|path| path.is_file())
+}
+
+fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<Outcome> {
+    let start = Instant::now();
+    let scan = focus || crate::memory::scan_command(argv);
+    let child = launch(&argv[0], argv);
+    #[cfg(windows)]
+    let child = child.or_else(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            if let Some(path) = package_shim(argv) {
+                return launch(path, argv);
+            }
+        }
+        Err(error)
+    });
     let (exit, bytes, out, err) = match child {
         Ok(mut child) => {
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
             let (out, err) = thread::scope(|scope| {
-                let out = scope.spawn(|| Capture::drain(stdout, limit));
-                let err = Capture::drain(stderr, limit);
+                let out = scope.spawn(|| Capture::drain(stdout, limit, scan));
+                let err = Capture::drain(stderr, limit, scan);
                 (out.join().expect("stdout reader panicked"), err)
             });
             let exit = child.wait()?.code().unwrap_or(1);
@@ -95,28 +193,57 @@ fn run_one(index: usize, argv: &[String], limit: usize) -> Result<Outcome> {
         Err(e) => (
             127,
             0,
-            Capture::drain(io::empty(), limit)?,
-            Capture::drain(format!("spawn: {e}").as_bytes(), limit)?,
+            Capture::drain(io::empty(), limit, false)?,
+            Capture::drain(format!("spawn: {e}").as_bytes(), limit, false)?,
         ),
     };
-    let out_budget = out
-        .head
-        .len()
-        .min((limit / 2).max(limit.saturating_sub(err.head.len())));
-    let (stdout, cut_out) = out.preview(out_budget);
-    let (stderr, cut_err) = err.preview(limit - out_budget);
+    let inconclusive =
+        exit == 0 && (out.report.contradicts_success() || err.report.contradicts_success());
+    let issue = if out.report.error_count() + err.report.error_count() == 1 {
+        out.report
+            .single_issue()
+            .or_else(|| err.report.single_issue())
+            .cloned()
+    } else {
+        None
+    };
+    let selected = focus
+        .then(|| focused(&out.report, &err.report, exit, limit))
+        .flatten();
+    let (stdout, stderr, truncated) = if let Some((stdout, stderr)) = selected {
+        let omitted = out.bytes != stdout.len()
+            || err.bytes != stderr.len()
+            || out.head != stdout
+            || err.head != stderr;
+        (stdout, stderr, omitted)
+    } else {
+        let out_budget = out
+            .head
+            .len()
+            .min((limit / 2).max(limit.saturating_sub(err.head.len())));
+        let (stdout, cut_out) = out.preview(out_budget);
+        let (stderr, cut_err) = err.preview(limit - out_budget);
+        (stdout, stderr, cut_out || cut_err)
+    };
     Ok(Outcome {
         index,
         exit,
         elapsed_ms: start.elapsed().as_millis(),
         bytes,
-        truncated: cut_out || cut_err,
+        truncated,
         stdout,
         stderr,
+        issue,
+        inconclusive,
     })
 }
 
-pub(crate) fn execute(commands: &[&[String]], jobs: usize, limit: usize) -> Result<Vec<Outcome>> {
+pub(crate) fn execute(
+    commands: &[&[String]],
+    jobs: usize,
+    limit: usize,
+    focus: bool,
+) -> Result<Vec<Outcome>> {
     ensure!(
         (1..=MAX_COMMANDS).contains(&jobs),
         "--jobs must be in 1..={MAX_COMMANDS}"
@@ -139,7 +266,7 @@ pub(crate) fn execute(commands: &[&[String]], jobs: usize, limit: usize) -> Resu
         return commands
             .iter()
             .enumerate()
-            .map(|(i, cmd)| run_one(i + 1, cmd, limit))
+            .map(|(i, cmd)| run_one(i + 1, cmd, limit, focus))
             .collect();
     }
     let next = AtomicUsize::new(0);
@@ -149,7 +276,7 @@ pub(crate) fn execute(commands: &[&[String]], jobs: usize, limit: usize) -> Resu
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(cmd) = commands.get(i) else { break };
-                tx.send(run_one(i + 1, cmd, limit))
+                tx.send(run_one(i + 1, cmd, limit, focus))
                     .expect("result receiver alive");
             });
         }
@@ -162,13 +289,26 @@ pub(crate) fn execute(commands: &[&[String]], jobs: usize, limit: usize) -> Resu
 
 pub(crate) fn run(args: &[String]) -> Result<i32> {
     let mut jobs = 4;
-    let mut limit = 2048;
+    let mut limit = None;
+    let mut focus = false;
     let mut json = false;
     let mut rest = args.iter();
     while let Some(flag) = rest.as_slice().first() {
-        let dest = match flag.as_str() {
-            "--jobs" => &mut jobs,
-            "--limit" => &mut limit,
+        match flag.as_str() {
+            "--jobs" | "--limit" => {
+                let is_jobs = flag == "--jobs";
+                rest.next();
+                let value = rest.next().context(USAGE)?.parse().context(USAGE)?;
+                if is_jobs {
+                    jobs = value;
+                } else {
+                    limit = Some(value);
+                }
+            }
+            "--focus" => {
+                focus = true;
+                rest.next();
+            }
             "--json" => {
                 json = true;
                 rest.next();
@@ -179,21 +319,20 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
                 break;
             }
             "-h" | "--help" => {
-                println!("{USAGE}\nRun up to 16 independent, non-interactive commands with 4 workers by default.\nEach command shares 2048 UTF-8 bytes across stdout and stderr, plus report metadata.\nUse --limit 1..65536 to change that budget. No stdin or timeout. Reserve ::: for separators.");
+                println!("{USAGE}\nRun up to 16 independent, non-interactive commands with 4 workers by default.\nEach command shares 2048 UTF-8 bytes across stdout and stderr, plus report metadata.\n--focus is for checks: summarize success, prioritize diagnostics on failure (384 bytes).\nUse --limit 1..65536 to change that budget. No stdin or timeout. Reserve ::: for separators.");
                 return Ok(0);
             }
             _ => {
                 ensure!(!flag.starts_with('-'), "{USAGE}");
                 break;
             }
-        };
-        rest.next();
-        *dest = rest.next().context(USAGE)?.parse().context(USAGE)?;
+        }
     }
+    let limit = limit.unwrap_or(if focus { 384 } else { 2048 });
     let commands: Vec<_> = rest.as_slice().split(|arg| arg == ":::").collect();
     let start = Instant::now();
-    let results = execute(&commands, jobs, limit)?;
-    crate::memory::observe_batch(&commands, &results);
+    let mut results = execute(&commands, jobs, limit, focus)?;
+    crate::memory::observe_batch(&commands, &mut results, focus.then_some(limit));
     if json {
         println!(
             "{}",

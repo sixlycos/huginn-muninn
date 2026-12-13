@@ -3,16 +3,18 @@ use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
 
+use crate::diagnostic::{Issue, Scan};
 use chrono::Utc;
 use muninn_protocol::{resolve_muninn_home, HarnessKind, HookLifecycle, NormalizedEvent};
 use muninn_recorder::cochange::CochangeCache;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use muninn_recorder::ledger::FailuresLedger;
-use muninn_recorder::signals::parse_agy_command_result;
+use muninn_recorder::signals::{parse_agy_command_result, parse_claude_exit_code};
 use regex::Regex;
 
 use super::book::{Book, Evidence, Fact, DAY};
 use super::recipe::{recognize, Recipe};
+use super::repair::{self, Attempt, Recovery, Repair};
 use super::{topic_matches, Hit, Memory};
 
 #[derive(PartialEq)]
@@ -36,7 +38,7 @@ fn record(
     recipe: Recipe,
     proof: Evidence,
     witness: &str,
-    recovery: Option<(String, String)>,
+    session: Option<&str>,
 ) {
     let dir = repo.common_git_dir.join("muninn/memory");
     let now = Utc::now().timestamp_millis();
@@ -44,16 +46,45 @@ fn record(
     let mut recheck = None;
     let result = Book::edit(&dir, |book| {
         promoted = book.observe(&recipe, proof, witness, now);
-        if let Some((code, text)) = recovery {
-            book.replace(&code, Some(&text), Evidence::Recovery, now);
-            if mode() == Mode::Shared
-                && book.confirm(&code, recipe.command, Evidence::Recheck, witness, now)
-            {
-                recheck = Some(code);
+        if proof != Evidence::Passed {
+            return;
+        }
+        let attempt = if !book.attempts.is_empty() {
+            book.attempts.remove(&repair::key(repo, &recipe, session))
+        } else {
+            None
+        };
+        let recovery = match attempt {
+            Some(a) => a.resolve(&repo.repo_top, &recipe, now),
+            None => session.and_then(|s| recovered(repo, s, &recipe)),
+        };
+        let Some(Recovery { code, text, repair }) = recovery else {
+            return;
+        };
+        if mode() == Mode::Shared {
+            let share_command =
+                book.confirm(&code, recipe.command, Evidence::Recheck, witness, now);
+            let shared = repair.as_ref().and_then(Repair::shared).filter(|r| {
+                let pattern = format!(
+                    "{}|{}|{}",
+                    recipe.command,
+                    r.types.as_deref().unwrap_or_default(),
+                    r.edit.as_deref().unwrap_or_default()
+                );
+                book.confirm(
+                    &format!("edit.{code}.{}", r.types.as_deref().unwrap_or_default()),
+                    &pattern,
+                    Evidence::Recheck,
+                    witness,
+                    now,
+                )
+            });
+            if share_command || shared.is_some() {
+                recheck = Some((code.clone(), shared));
             }
         }
+        book.replace_with(&code, Some(&text), Evidence::Recovery, now, repair);
     });
-    // A global recheck can carry a compiler code, never a project path or diagnostic text.
     if result.is_ok()
         && (promoted || recheck.is_some())
         && proof == Evidence::Passed
@@ -63,21 +94,60 @@ fn record(
             if promoted {
                 book.replace(recipe.key, Some(recipe.command), proof, now);
             }
-            if let Some(code) = recheck {
-                book.replace(&code, Some(recipe.command), Evidence::Recheck, now);
+            if let Some((code, repair)) = recheck {
+                book.replace_with(&code, Some(recipe.command), Evidence::Recheck, now, repair);
             }
         });
     }
 }
 
-fn reject(repo: &GitRepoPaths, recipe: Recipe) {
+fn reject(
+    repo: &GitRepoPaths,
+    recipe: &Recipe,
+    session: Option<&str>,
+    exit: i32,
+    issue: Option<&Issue>,
+) {
     let dir = repo.common_git_dir.join("muninn/memory");
-    if dir.join("learned.json").is_file() {
-        let _ = Book::edit(&dir, |book| book.reject(&recipe));
+    let now = Utc::now().timestamp_millis();
+    let attempt = issue.and_then(|i| Attempt::capture(&repo.repo_top, recipe, i, exit, now));
+    if attempt.is_none() && !dir.join("learned.json").is_file() {
+        return;
     }
+    let _ = Book::edit(&dir, |book| {
+        book.reject(recipe);
+        if attempt.is_some() || !book.attempts.is_empty() {
+            book.failed(repair::key(repo, recipe, session), attempt, now);
+        }
+    });
 }
 
-pub(crate) fn observe_batch(commands: &[&[String]], results: &[crate::runner::Outcome]) {
+fn similar(repo: &GitRepoPaths, home: &Path, issue: &Issue) -> Option<Hit> {
+    let types = issue.types.as_deref()?;
+    let mem = Memory::new(Some(repo), home);
+    let code = issue.code.to_lowercase();
+    let manual = mem.notes(false, false).ok()?;
+    hits(&mem, false, false, Some(&code)).into_iter().find(|h| {
+        h.note.key == issue.code
+            && !manual.iter().any(|m| m.shadows(h))
+            && h.repair
+                .as_ref()
+                .is_some_and(|r| r.types.as_deref() == Some(types) && r.edit.is_some())
+    })
+}
+
+pub(crate) fn scan_command(cmd: &[String]) -> bool {
+    mode() != Mode::Off
+        && cmd.len() <= 12
+        && cmd.iter().all(|arg| arg.len() <= 128)
+        && super::recipe::literal(&cmd.join(" ")).is_some()
+}
+
+pub(crate) fn observe_batch(
+    commands: &[&[String]],
+    results: &mut [crate::runner::Outcome],
+    focus_limit: Option<usize>,
+) {
     if mode() == Mode::Off {
         return;
     }
@@ -100,7 +170,9 @@ pub(crate) fn observe_batch(commands: &[&[String]], results: &[crate::runner::Ou
             continue;
         };
         if let Some(repo) = discover_git_repo(&cwd).filter(|r| r.repo_top == cwd) {
-            if result.exit == 0 {
+            if result.inconclusive {
+                reject(&repo, &recipe, None, 0, None);
+            } else if result.exit == 0 {
                 record(
                     &repo,
                     &resolve_muninn_home(),
@@ -110,13 +182,27 @@ pub(crate) fn observe_batch(commands: &[&[String]], results: &[crate::runner::Ou
                     None,
                 );
             } else {
-                reject(&repo, recipe);
+                if let Some(issue) = &result.issue {
+                    if let Some(limit) = focus_limit {
+                        if let Some(hit) = similar(&repo, &resolve_muninn_home(), issue) {
+                            if let Some(edit) = hit.repair.and_then(|r| r.edit) {
+                                result.add_hint(&format!("{} history: {edit}", hit.scope), limit);
+                            }
+                        }
+                    }
+                }
+                reject(&repo, &recipe, None, result.exit, result.issue.as_ref());
             }
         }
     }
 }
 
-pub(crate) fn observe_shell(repo: &GitRepoPaths, home: &Path, ev: &NormalizedEvent, cmd: &str) {
+pub(crate) fn observe_shell(
+    repo: &GitRepoPaths,
+    home: &Path,
+    ev: &NormalizedEvent,
+    cmd: &str,
+) -> Option<String> {
     if mode() == Mode::Off
         || ev.is_interrupt
         || ev.cwd.as_ref().is_some_and(|p| p != &repo.repo_top)
@@ -129,37 +215,66 @@ pub(crate) fn observe_shell(repo: &GitRepoPaths, home: &Path, ev: &NormalizedEve
                     .is_some_and(|dir| dir != "." && Path::new(dir) != repo.repo_top)
             })
     {
-        return;
+        return None;
     }
-    let Some(session) = ev.session_id.as_deref() else {
-        return;
-    };
-    let Some(recipe) = recognize(cmd, &repo.repo_top) else {
-        return;
+    let session = ev.session_id.as_deref()?;
+    let recipe = recognize(cmd, &repo.repo_top)?;
+    let diagnostic = |exit: Option<i32>, body: &str| {
+        let mut scan = Scan::default();
+        scan.push(body.as_bytes());
+        let report = scan.finish();
+        if let Some(exit) = exit {
+            reject(repo, &recipe, Some(session), exit, report.single_issue());
+        }
+        let issue = report.single_issue()?;
+        if !code_matches(&issue.code, &recipe) {
+            return None;
+        }
+        let line = similar(repo, home, issue)?.line();
+        (line.chars().count() <= 120).then_some(line)
     };
     if ev.error.is_some() || ev.event == HookLifecycle::PostToolUseFailure {
-        return reject(repo, recipe);
+        let body = ev.error.as_deref().unwrap_or("");
+        return diagnostic(Some(parse_claude_exit_code(body).unwrap_or(1)), body);
     }
     let proof = match ev.harness {
         HarnessKind::Claude => Evidence::Passed,
         HarnessKind::Antigravity => {
             match ev.tool_response.as_str().and_then(parse_agy_command_result) {
                 Some((0, _)) => Evidence::Passed,
-                Some(_) => return reject(repo, recipe),
-                None => return,
+                Some((exit, body)) => return diagnostic(Some(exit), body),
+                None => return None,
             }
         }
-        HarnessKind::Codex => Evidence::Observed,
+        HarnessKind::Codex => {
+            let body = ev.tool_response.as_str().unwrap_or_default();
+            if body.contains("error[E") || body.contains("error TS") {
+                return diagnostic(None, body);
+            }
+            Evidence::Observed
+        }
     };
-    let recovery = if proof == Evidence::Passed {
-        recovered(repo, session, &recipe)
-    } else {
-        None
-    };
-    record(repo, home, recipe, proof, session, recovery);
+    let mut scan = Scan::default();
+    for stream in [
+        ev.tool_response.as_str(),
+        ev.tool_response["stdout"].as_str(),
+        ev.tool_response["stderr"].as_str(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scan.push(stream.as_bytes());
+        scan.push(b"\n");
+    }
+    if scan.finish().contradicts_success() {
+        reject(repo, &recipe, Some(session), 0, None);
+        return None;
+    }
+    record(repo, home, recipe, proof, session, Some(session));
+    None
 }
 
-fn source_path(path: &str) -> bool {
+pub(super) fn source_path(path: &str) -> bool {
     path.len() <= 96
         && path.split('/').all(|part| {
             !part.is_empty()
@@ -175,7 +290,7 @@ fn source_path(path: &str) -> bool {
 }
 
 // Only a code and a single changed relative file survive the failure ledger.
-fn recovered(repo: &GitRepoPaths, session: &str, recipe: &Recipe) -> Option<(String, String)> {
+fn recovered(repo: &GitRepoPaths, session: &str, recipe: &Recipe) -> Option<Recovery> {
     let command = recipe.command;
     let ledger = FailuresLedger::load(repo);
     let failure = ledger
@@ -223,13 +338,14 @@ fn recovered(repo: &GitRepoPaths, session: &str, recipe: &Recipe) -> Option<(Str
     {
         return None;
     }
-    Some((
-        code.into(),
-        format!("{file} changed before {command} passed"),
-    ))
+    Some(Recovery {
+        code: code.into(),
+        text: format!("{file} changed before {command} passed"),
+        repair: None,
+    })
 }
 
-fn code_matches(code: &str, recipe: &Recipe) -> bool {
+pub(super) fn code_matches(code: &str, recipe: &Recipe) -> bool {
     let prefix = if recipe.key.starts_with("rust.") {
         "E"
     } else if recipe.key.starts_with("node.") {
@@ -313,16 +429,27 @@ pub(super) fn hits(
             if past && !archived {
                 continue;
             }
-            for Fact { evidence, note } in entries {
+            for Fact {
+                evidence,
+                note,
+                repair,
+            } in entries
+            {
+                let slot = (
+                    note.key.clone(),
+                    repair.as_ref().and_then(|r| r.types.clone()),
+                );
                 if global
                     && (!matches!(evidence, Evidence::Passed | Evidence::Recheck)
-                        || local.contains(&note.key))
+                        || local.contains(&slot))
                 {
                     continue;
                 }
-                let hit = Hit {
+                let mut hit = Hit {
                     scope,
                     evidence: Some(evidence),
+                    repair,
+                    file_state: None,
                     note,
                 };
                 if prompt.is_some_and(|p| !matches_topic(&hit, p)) {
@@ -358,8 +485,19 @@ pub(super) fn hits(
                 if archived != (past || !valid || now.saturating_sub(note.at) >= 90 * DAY) {
                     continue;
                 }
+                if let Some(repair) = hit.repair.as_mut() {
+                    if !repair.valid(&note.key) || (global && repair.site.is_some()) {
+                        continue;
+                    }
+                    if !global {
+                        if let Some((path, _)) = note.text.split_once(" changed before ") {
+                            hit.file_state = repair.file_state(root, path);
+                        }
+                    }
+                }
                 if !global {
-                    local.insert(note.key.clone());
+                    local.insert((note.key.clone(), None));
+                    local.insert(slot);
                 }
                 hits.push(hit);
             }
@@ -402,10 +540,18 @@ pub(super) fn matches_topic(hit: &Hit, prompt: &str) -> bool {
     }
 }
 
-pub(super) fn hint(mem: &Memory, prompt: &str, manual: &[Hit]) -> Option<String> {
+pub(super) fn hint(mem: &Memory, prompt: &str, original: &str, manual: &[Hit]) -> Option<String> {
+    let types = crate::diagnostic::mismatch(original);
     let mut relevant: Vec<_> = hits(mem, false, false, Some(prompt))
         .into_iter()
         .filter(|h| !manual.iter().any(|m| m.shadows(h)))
+        .filter(|h| {
+            types.as_ref().is_none_or(|pair| {
+                h.repair
+                    .as_ref()
+                    .is_none_or(|r| r.types.as_ref() == Some(pair))
+            })
+        })
         .collect();
     let priority = |h: &Hit| match h.evidence {
         Some(Evidence::Recovery | Evidence::Recheck) => 2,

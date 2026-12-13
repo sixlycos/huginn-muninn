@@ -223,6 +223,12 @@ fn should_deliver(state_path: &Path, session_key: &str, content_hash: &str) -> b
     true
 }
 
+fn fresh_hint(repo: &GitRepoPaths, session: &str, hint: &str) -> bool {
+    let path = repo.git_dir.join("muninn/memory_delivered.json");
+    let hash = blake3::hash(hint.as_bytes()).to_hex();
+    should_deliver(&path, &format!("{session}:{hash}"), &hash)
+}
+
 fn group_targets_by_repo(
     targets: &[PathBuf],
     fallback_cwd: &Path,
@@ -378,15 +384,19 @@ pub fn handle_hook_command_full(
                     discover_git_repo(&cwd),
                     extract_shell_command(&ev.tool_args),
                 ) {
-                    if cwd == repo.repo_top {
-                        memory::observe_shell(&repo, cm_home, &ev, &cmd);
-                    }
+                    let session_key = resolve_session_key(&ev);
+                    let remembered = (cwd == repo.repo_top)
+                        .then(|| memory::observe_shell(&repo, cm_home, &ev, &cmd))
+                        .flatten()
+                        .filter(|hint| fresh_hint(&repo, &session_key, hint));
                     if !caps.can_capture_shell_failure {
-                        return HookResponse::ok(format_post_tool_context(ev.harness, None));
+                        return HookResponse::ok(format_post_tool_context(
+                            ev.harness,
+                            remembered.as_deref(),
+                        ));
                     }
                     let now_ts = Utc::now().timestamp();
                     let now_ms = Utc::now().timestamp_millis();
-                    let session_key = resolve_session_key(&ev);
                     let args_hash = event_args_hash(&ev);
                     match ev.harness {
                         HarnessKind::Claude => {
@@ -437,7 +447,9 @@ pub fn handle_hook_command_full(
                                         exit_code,
                                         &err_text,
                                         now_ts,
-                                    ) {
+                                    )
+                                    .or(remembered)
+                                    {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
                                         let _ = atomic_write(&fb_path, warn.as_bytes());
                                     }
@@ -714,9 +726,9 @@ pub fn handle_hook_command_full(
             }
 
             let err_text = ev.error.as_deref().unwrap_or("");
-            if cwd == repo.repo_top {
-                memory::observe_shell(&repo, cm_home, &ev, &cmd);
-            }
+            let remembered = (cwd == repo.repo_top)
+                .then(|| memory::observe_shell(&repo, cm_home, &ev, &cmd))
+                .flatten();
             let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
             let warning = record_shell_failure(
                 &repo,
@@ -729,7 +741,11 @@ pub fn handle_hook_command_full(
             );
             HookResponse::ok(format_post_tool_failure_context(
                 ev.harness,
-                warning.as_deref(),
+                warning.as_deref().or_else(|| {
+                    remembered
+                        .as_deref()
+                        .filter(|hint| fresh_hint(&repo, &session_key, hint))
+                }),
             ))
         }
 
@@ -779,11 +795,8 @@ pub fn handle_hook_command_full(
                         .and_then(|p| Memory::new(Some(repo), cm_home).prompt_hint(p));
                     if let Some(hint) = hint {
                         let used: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
-                        let path = repo.git_dir.join("muninn/memory_delivered.json");
-                        let hash = blake3::hash(hint.as_bytes()).to_hex();
-                        let key = format!("{session_key}:{hash}");
                         if used + hint.chars().count() <= BLACKBOX_MAX_CHARS
-                            && should_deliver(&path, &key, &hash)
+                            && fresh_hint(repo, &session_key, &hint)
                         {
                             blocks.push(hint);
                         }

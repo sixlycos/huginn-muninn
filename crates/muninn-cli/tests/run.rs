@@ -90,6 +90,26 @@ fn validation_finishes_before_any_child_starts() {
 #[test]
 fn flood_both_pipes() {
     match std::env::var("MUNINN_RUN_FIXTURE").as_deref() {
+        Ok("diagnostic") => {
+            let data = "progress ".repeat(240_000);
+            println!("{data}");
+            eprintln!("{data}");
+            eprintln!("\x1b[31merror[E0308]\x1b[0m: mismatched types");
+            eprintln!("  --> src/lib.rs:7:19\n   |\n  7 | private_source()\n   | ^^^ expected \x60String\x60, found \x60&str\x60");
+            eprintln!("{data}");
+            process::exit(101);
+        }
+        Ok("typescript") => {
+            println!("src/测试.ts(17,4): error TS2322: Type 'number' is not assignable to type 'string'.");
+            println!("{}", "trailer ".repeat(4096));
+            process::exit(2);
+        }
+        Ok("success") => {
+            println!("test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out");
+            eprintln!("warning: unused function");
+            println!("{}", "success ".repeat(4096));
+            process::exit(0);
+        }
         Ok("non-utf8") => {
             io::stdout().write_all(b"error: \xff; please fix").unwrap();
             return;
@@ -109,6 +129,96 @@ fn flood_both_pipes() {
     println!("OUT-END");
     eprintln!("ERR-END");
     process::exit(7);
+}
+
+fn focused_fixture(name: &str, limit: usize, exit: i32) -> Value {
+    let out = Command::new(BIN)
+        .env("MUNINN_RUN_FIXTURE", name)
+        .args([
+            "run",
+            "--focus",
+            "--json",
+            "--limit",
+            &limit.to_string(),
+            "--",
+        ])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "flood_both_pipes", "--nocapture"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let row = &report["results"][0];
+    assert_eq!(row["exit"], exit);
+    assert_eq!(row["truncated"], true);
+    assert!(row["stdout"].as_str().unwrap().len() + row["stderr"].as_str().unwrap().len() <= limit);
+    row.clone()
+}
+
+#[test]
+fn focus_finds_a_colored_diagnostic_between_megabytes_of_noise() {
+    let row = focused_fixture("diagnostic", 128, 101);
+    assert!(row["bytes"].as_u64().unwrap() > 6_000_000);
+    let msg = row["stderr"].as_str().unwrap();
+    for input in ["E0308", "src/lib.rs:7:19", "String", "&str"] {
+        assert!(msg.contains(input), "{msg}");
+    }
+    for input in ["progress", "private_source", "\x1b"] {
+        assert!(!msg.contains(input), "{msg}");
+    }
+}
+
+#[test]
+fn focus_recognizes_typescript_and_honors_byte_limits() {
+    let row = focused_fixture("typescript", 96, 2);
+    let msg = row["stdout"].as_str().unwrap();
+    assert!(
+        msg.contains("TS2322") && msg.contains("测试.ts") && !msg.contains("trailer"),
+        "{msg}"
+    );
+    for limit in [1, 5, 15, 16, 17] {
+        focused_fixture("typescript", limit, 2);
+    }
+}
+
+#[test]
+fn successful_exit_does_not_hide_zero_tests_or_a_warning() {
+    let row = focused_fixture("success", 120, 0);
+    assert!(row["stdout"].as_str().unwrap().contains("0 passed"));
+    assert!(row["stderr"].as_str().unwrap().contains("unused function"));
+    assert!(!row.to_string().contains("success success"));
+}
+
+#[cfg(windows)]
+#[test]
+fn package_managers_resolve_path_shims_only_for_plain_arguments() {
+    let tmp = tempdir().unwrap();
+    let bin = tmp.path().join("local bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("npm.cmd"), "@echo off\r\necho from-path %1 %2\r\n").unwrap();
+    std::fs::write(tmp.path().join("npm.cmd"), "@echo wrong-directory\r\n").unwrap();
+    let call = |args: &[&str]| {
+        Command::new(BIN)
+            .current_dir(tmp.path())
+            .env("PATH", &bin)
+            .args(["run", "--", "npm"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let good = call(&["run", "typecheck"]);
+    assert!(good.status.success(), "{good:?}");
+    assert!(String::from_utf8_lossy(&good.stdout).contains("from-path run typecheck"));
+    for arg in ["--testing=a&b", "run lint", "%TEMP%", "!foo!"] {
+        let out = call(&[arg]);
+        assert!(!out.status.success(), "{out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("from-path"));
+    }
 }
 
 #[test]
