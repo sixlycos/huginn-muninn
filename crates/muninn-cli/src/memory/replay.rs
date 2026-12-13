@@ -168,17 +168,29 @@ pub(super) fn snapshot(mem: &Memory, path: &Path) -> Result<()> {
     write(path, false, report(mem)?)
 }
 
-pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
-    const USAGE: &str = "muninn demo [--html FILE.html]";
-    if matches!(args,[s] if s=="--help"||s=="-h") {
-        println!("{USAGE}");
-        return Ok(0);
+fn demo_commands(root: &Path, home: &Path) -> Result<()> {
+    for (i, cmd) in [
+        "cargo test",
+        "cargo test",
+        "cargo test --workspace",
+        "cargo test --workspace",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let sample = json!({"tool_name":"Bash","session_id":format!("demo-{i}"),"tool_input":{"command":cmd}});
+        handle_hook_command_full(
+            "claude",
+            "PostToolUse",
+            &serde_json::to_vec(&sample)?,
+            root,
+            home,
+        );
     }
-    let [flag, file] = args else { bail!(USAGE) };
-    ensure!(flag == "--html", USAGE);
-    let temp = tempfile::tempdir()?;
-    let home = temp.path().join("home");
-    let root = temp.path().join("work");
+    Ok(())
+}
+
+fn demo_project(root: &Path, home: &Path) -> Result<Memory> {
     for dir in [".git", "src"] {
         fs::create_dir_all(root.join(dir))?;
     }
@@ -191,8 +203,10 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
         root.join("package.json"),
         r#"{"scripts":{"typecheck":"tsc --noEmit"}}"#,
     )?;
-    let mem = Memory::new(discover_git_repo(&root).as_ref(), &home);
-    super::demo_commands(&root, &home)?;
+    Ok(Memory::new(discover_git_repo(root).as_ref(), home))
+}
+
+fn replay_repairs(root: &Path, home: &Path, mem: &Memory) -> Result<Report> {
     let mut first = std::collections::BTreeMap::new();
     let rust = (
         "E0308", "src/lib.rs", "cargo check",
@@ -222,16 +236,10 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
                 if event == "PostToolUseFailure" {
                     input["error"] = json!(error);
                 }
-                handle_hook_command_full(
-                    "claude",
-                    event,
-                    &serde_json::to_vec(&input)?,
-                    &root,
-                    &home,
-                );
+                handle_hook_command_full("claude", event, &serde_json::to_vec(&input)?, root, home);
             }
             if turn == 1 {
-                let case = report(&mem)?
+                let case = report(mem)?
                     .cases
                     .into_iter()
                     .find(|c| c.code == code)
@@ -240,7 +248,7 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
             }
         }
     }
-    let mut examples = report(&mem)?;
+    let mut examples = report(mem)?;
     examples.cases.sort_by(|a, b| a.code.cmp(&b.code));
     for case in &mut examples.cases {
         if let Some(mut steps) = first.remove(case.code.as_str()) {
@@ -248,6 +256,54 @@ pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
             case.steps = steps;
         }
     }
-    write(Path::new(file), true, examples)?;
+    Ok(examples)
+}
+
+pub(crate) fn demo_report(args: &[String]) -> Result<i32> {
+    const USAGE: &str = "muninn demo [--html FILE.html]";
+    let file = match args {
+        [] => None,
+        [flag] if matches!(flag.as_str(), "--help" | "-h") => {
+            println!("{USAGE}");
+            return Ok(0);
+        }
+        [flag, file] if flag == "--html" => Some(Path::new(file)),
+        _ => bail!(USAGE),
+    };
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().join("home");
+    let root = temp.path().join("work");
+    let mem = demo_project(&root, &home)?;
+    demo_commands(&root, &home)?;
+    let query = "How do I test this change?";
+    let Some(current) = mem.prompt_hint(query) else {
+        ensure!(
+            file.is_none(),
+            "No automatic learning available. Check MUNINN_LEARN."
+        );
+        println!("No automatic memory available. Check MUNINN_LEARN.");
+        return Ok(0);
+    };
+    let examples = replay_repairs(&root, &home, &mem)?;
+    if let Some(file) = file {
+        write(file, true, examples)?;
+        return Ok(0);
+    }
+
+    let next = demo_project(&temp.path().join("other"), &home)?;
+    let other = next
+        .prompt_hint(query)
+        .unwrap_or_else(|| "sharing disabled".into());
+    let old = learned::hits(&mem, false, true, None)
+        .into_iter()
+        .find(|h| h.evidence == Some(Evidence::Passed))
+        .context("Missing archive")?;
+    println!("Hook replay, no remember    {query}\n  Repo A    {current}\n  archived  {}\n  Repo B    {other}", old.line());
+    for case in examples.cases {
+        if let Some(line) = next.prompt_hint(&case.code) {
+            println!("            {line}");
+        }
+    }
+    println!("Try  muninn run -- git status -sb ::: git log -1 --oneline");
     Ok(0)
 }

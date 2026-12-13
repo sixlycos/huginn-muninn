@@ -13,7 +13,7 @@ members = [
 version = "4.0.0"
 edition = "2021"
 license = "MIT"
-description = "Huginn & Muninn runs independent commands in parallel and recalls versioned project decisions for coding agents, with optional workspace hooks and undo."
+description = "Run parallel checks, compress noisy output and reuse verified fixes across projects. One local Rust CLI for coding agents."
 
 [workspace.dependencies]
 anyhow = "1.0"

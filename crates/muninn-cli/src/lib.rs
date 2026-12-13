@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use muninn_polyglot::autosense::scan_workspace_topology;
 use muninn_polyglot::graph::PolyglotGraph;
 use muninn_polyglot::index_cache::build_or_refresh_full_index;
@@ -55,13 +55,14 @@ USAGE:
   muninn <command> [options]
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
+  muninn guide                             Print the portable agent skill
   muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
   muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
   muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
-  muninn recall --html FILE.html           Export local compiler recoveries to a new file
+  muninn recall --html FILE.html           Export recoveries and command history to a new file
   muninn archive [--global] KEY            Retire a manual fact and keep its history
   Run and IDE hooks learn repeated project commands locally. MUNINN_LEARN=project limits
   automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
@@ -258,7 +259,7 @@ fn execute_checks(
     }
 }
 
-fn demo() -> Result<i32> {
+fn measure_commands() -> Result<()> {
     let exe = env::current_exe()?.to_string_lossy().into_owned();
     let start = std::time::Instant::now();
     let results = runner::execute(
@@ -279,9 +280,7 @@ fn demo() -> Result<i32> {
         "2 commands in {} ms (help + version) | {raw} bytes read, {kept} bytes kept",
         start.elapsed().as_millis()
     );
-    memory::demo()?;
-    println!("Try  muninn run -- git status -sb ::: git log -1 --oneline");
-    Ok(0)
+    Ok(())
 }
 
 fn run() -> Result<i32> {
@@ -297,11 +296,16 @@ fn run() -> Result<i32> {
     if args[0] == "run" {
         return runner::run(&args[1..]);
     }
+    if args[0] == "guide" {
+        ensure!(args.len() == 1, "Usage: muninn guide");
+        print!("{}", include_str!("../../../skills/muninn/SKILL.md"));
+        return Ok(0);
+    }
     if args[0] == "demo" {
-        if args.len() > 1 {
-            return memory::demo_report(&args[1..]);
+        if args.len() == 1 {
+            measure_commands()?;
         }
-        return demo();
+        return memory::demo_report(&args[1..]);
     }
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));

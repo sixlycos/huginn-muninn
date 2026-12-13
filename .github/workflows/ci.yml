@@ -55,7 +55,13 @@ jobs:
           fi
           "$BIN" --version
           "$BIN" demo
+          "$BIN" demo --html target/OPEN-ME.html
+          "$BIN" guide > target/agent.md
+          cmp skills/muninn/SKILL.md target/agent.md
+          PATH="$PWD/target/release:$PATH" node npm/bin/cm.js guide > target/legacy-agent.md
+          cmp target/agent.md target/legacy-agent.md
           "$BIN" run --json -- git --version ::: "$BIN" --version
+          "$BIN" run --flow --focus -- git --version ::: "$BIN" --version :then: "$BIN" guide
           "$BIN" doctor
           "$BIN" init
           "$BIN" lang list

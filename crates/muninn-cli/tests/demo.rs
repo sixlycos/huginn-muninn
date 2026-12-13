@@ -119,10 +119,55 @@ fn demo_needs_no_git_and_leaves_home_and_workspace_untouched() {
         "[project passed] rust.test: cargo test --workspace",
         "[global passed] rust.test: cargo test --workspace",
         "archived  [project passed] rust.test: cargo test\n",
+        "[global recheck] E0308 (&str -> String) x.to_owned() | cargo check",
+        "[global recheck] TS2322 (number -> string) String(x) | pnpm typecheck",
         "muninn run",
     ] {
         assert!(report.contains(expected), "{report}");
     }
     assert!(report.len() < 600);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn agent_guide_is_portable_and_read_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_muninn"))
+        .current_dir(tmp.path())
+        .env("MUNINN_HOME", tmp.path().join("home"))
+        .env("PATH", "")
+        .arg("guide")
+        .output()
+        .unwrap();
+    assert!(output.status.success() && output.stderr.is_empty());
+    assert_eq!(
+        output.stdout,
+        include_bytes!("../../../skills/muninn/SKILL.md")
+    );
+    assert!(output.stdout.len() < 900);
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn demo_respects_learning_preferences() {
+    let tmp = tempfile::tempdir().unwrap();
+    for (mode, expected) in [
+        ("project", "sharing disabled"),
+        ("off", "Check MUNINN_LEARN"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_muninn"))
+            .current_dir(tmp.path())
+            .env("MUNINN_HOME", tmp.path().join("home"))
+            .env("MUNINN_LEARN", mode)
+            .arg("demo")
+            .output()
+            .unwrap();
+        let report = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            out.status.success() && report.contains(expected),
+            "{report}"
+        );
+        assert!(!report.contains("[global"));
+    }
+    assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
