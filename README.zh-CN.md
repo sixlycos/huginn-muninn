@@ -1,78 +1,88 @@
 # Huginn & Muninn
 
-**换了仓库，AI 也记得上次的改法。**
+**250 个测试全过，Agent 只读 11 个 token。A 仓库修过，B 仓库给一行线索。**
 
-福金并行跑检查，从长日志里挑出关键几行。雾尼记住哪些修复通过了验证。两者共用一个本地 Rust 可执行文件。
+Huginn & Muninn 是单个本地 Rust CLI，没有守护进程、MCP 服务、账号或模型调用。福金（Huginn）并行跑检查并精简日志。雾尼（Muninn）记住验证过的改法，无需 `remember` 就能在其他本地仓库给出提示。
 
-[English](./README.md) · [Agent 技能](./skills/muninn/SKILL.md) · [250 项测试 → 11&nbsp;tokens](./docs/BENCHMARKS.md)
+[English](./README.md) · [实测](./docs/BENCHMARKS.md) · [Agent 技能](./skills/muninn/SKILL.md) · [安装](./docs/ADE_SETUP.md) · [Code Mode](./playbooks/code-mode.md)
 
-<p>
-  <picture>
-    <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
-    <img src="./assets/replay.svg" alt="项目 A 两次验证同一种修改后，项目 B 的 E0308 收到一行历史提示 x.to_owned()" />
-  </picture>
-</p>
+## 零安装先跑一遍
 
-项目 A 的同一改法通过了两次独立验证。项目 B 遇到 `&str → String` 时会收到一行提示。目标类型换成 `i32`，即使同样报 `E0308`，雾尼也会保持安静。
-
-## 先试一次
+本机装了 Rust 的话，在仓库根目录直接跑这条命令。
 
 ```sh
 cargo run -q --locked -- demo
 ```
 
-装好 Rust 后，在仓库根目录运行。你会看到两条本机命令并行完成。接着，雾尼用模拟的 IDE 事件演示两个临时项目如何共享经验。想逐步回放，在命令末尾加 `--html target/replay.html`，打开新文件。
+<p>
+  <picture>
+    <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
+    <img src="./assets/replay.svg" alt="仓库 A 两次验证通过的 E0308 修复，在仓库 B 命中同类问题时给出一条提示 x.to_owned()" />
+  </picture>
+</p>
 
-**Windows 便携包** · 解压后双击 `OPEN-ME.html`，无需启动服务、注册账号或填写 API Key。可在[发行页](https://github.com/sixlycos/huginn-muninn/releases)查找包含这些功能的版本，也可以[从源码构建](./docs/ADE_SETUP.md)。
+仓库 **A** 两次独立验证 `E0308`（`&str → String`）的相同改法后，兼容项目 **B** 匹配到同一错误码和类型对才会收到一条提示（`x.to_owned()`）。类型换成 `i32` 就沉默。
 
-## 交给你的 Agent
+演示先并行执行两条真实的本地命令，再用临时仓库里的模拟 IDE 事件展示跨仓库提示。加 `--html target/replay.html` 可生成交互式回放页。
 
-要在其他项目里用，先从当前源码目录安装，确认终端调用的是新版。
+想免编译体验，请先在 [releases](https://github.com/sixlycos/huginn-muninn/releases) 确认对应版本是否包含 `OPEN-ME.html`。如果包含，Windows 解压便携包后双击即可打开。当前源码功能可按[安装配置](./docs/ADE_SETUP.md)本地编译。
+
+## 安装并交给 Agent
+
+在源码仓库根目录本地安装，并确认 Cargo 的 `bin` 目录在 `PATH` 中。
 
 ```sh
 cargo install --locked --path crates/muninn-cli --bin muninn
 ```
 
-然后把这句话发给能执行本地命令的 AI 编程助手。
+如果使用 [releases](https://github.com/sixlycos/huginn-muninn/releases) 里的预编译包，把 `muninn` 放进 `PATH` 即可。装好后把下面这句话发给 Agent。
 
-> 运行 `muninn guide`，按需检查这次改动。告诉我哪些失败了、哪些还没验证。不要修改 IDE 设置。
+> 运行一次 `muninn guide`，用它来跑当前任务需要的检查。把失败项和尚未验证的部分告诉我，不要改动 IDE 设置。
 
-二进制内置了[同一份技能](./skills/muninn/SKILL.md)，按 `o200k_base` 计算只有 155 个 token。无需常驻进程、MCP 服务或模型调用。想让 IDE 的日常操作也能留下经验，先用 `muninn init` 只读预览，再按需接入 [Claude Code、Codex 或 Antigravity](./docs/ADE_SETUP.md)。
+内置 `muninn guide` 与 [Agent 技能](./skills/muninn/SKILL.md) 一致（`o200k_base` 下 155 tokens）。Hook 可选，先跑 `muninn init` 只读预览，再决定是否启用 [Claude Code、Codex 或 Antigravity Hook](./docs/ADE_SETUP.md)。
 
-## 一次调用，三项检查
+## 福金并行跑检查、精简日志
+
+`:::` 并行跑独立命令，`:then:` 按组衔接后续命令。
 
 ```sh
 muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
 ```
 
-`:::` 让格式检查和差异检查同时运行。两项都通过后，`:then:` 才会启动测试。如果检查失败，或出现零测试等无法确认结果的信号，流程会跳过后续步骤。加 `--json` 可查看退出码、耗时和跳过的序号。
+`--flow` 下，任一命令非零退出，后续组就会跳过。再加 `--focus`，还能拦住已识别的“零测试”等存疑结果。摘要会省略细节。`--json` 可查看退出码、耗时和跳过的序号。
 
-做检查用 `--focus`，摘要会省略细节。读取数据时省略这个选项，保留首尾预览。
+需要原始输出时，`--limit` 返回首尾截断预览。
 
 ```sh
 muninn run --limit 256 -- git status -sb ::: git diff --stat
 ```
 
-| Windows x64 本机实测 | 直接运行 | 使用雾尼 |
+在 250 个测试全部通过的 Rust 样本项目中，`muninn run --focus -- cargo test` 只返回两行。
+
+```text
+[1] exit=0 summary
+250 passed
+```
+
+| Windows x64 实测 | 直接运行 | 经 Muninn |
 | --- | ---: | ---: |
-| 4 条独立 Git 查询，中位耗时 | 127.2 ms | **70.5 ms** |
-| 250 个 Rust 测试全部通过，输出 token 数 | 2,139 | **11** |
-| 同一组测试，中位耗时 | 105.0 ms | **115.9 ms** |
+| 4 条独立 Git 查询中位耗时 | 127.2 ms | **70.5 ms** |
+| 250 条 Rust 测试输出 token | 2,139 | **11** |
+| 同组 250 条测试中位耗时 | 105.0 ms | **115.9 ms** |
 
-测试命令多用约 11 ms。11 个 token 含退出状态和 `250 passed`。[复测方法](./docs/BENCHMARKS.md) · [原始记录](./docs/benchmarks/windows-x86_64.json)
+token 仅统计回传文本。该测试样本单次额外花约 11 ms。[复现步骤](./docs/BENCHMARKS.md) · [实测数据](./docs/benchmarks/windows-x86_64.json)
 
-## 哪些经验能留下来
+## 雾尼自动记下验证过的经验
 
-在 Git 仓库根目录，`muninn run` 和已启用的 Hook 会从日常开发中学习。无需执行 `remember`。雾尼不会监听其他终端、擅自重跑命令或替你修改代码。
+记忆只来自已启用的 Hook，或在 Git 根目录经 `muninn run` 执行的[受支持检查](./crates/muninn-cli/src/memory/recipe.rs)。普通终端不会被读取，也不会监听全局命令。
 
-| 开发中发生的事 | 雾尼留下什么 |
-| --- | --- |
-| 两个独立会话或两次运行确认同一条[标准命令](./crates/muninn-cli/src/memory/recipe.rs) | 合并成一条。新命令也经过确认后，自动替换并归档旧版 |
-| Rust 或 TypeScript 检查失败，报错文件改动后，原检查通过 | 先留在项目里。同一改法反复验证后，兼容项目可按错误码和类型对复用 |
-| 改了文件，还没复查就换了 Agent | 在同一工作树、分支和提交上，`run` 的待复查信息最多保留一小时 |
-| 源文件经常与某个测试一起提交 | 记住本项目的关联测试。后续编辑发现关联减弱时自动归档 |
+- **常用命令** — 两次独立运行或会话确认同一项受支持检查后保存命令。新命令确认后会归档旧记录。
+- **修复线索** — Rust 或 TypeScript 检查失败，修改报错文件后再跑同一检查，通过后雾尼会在本地记下这次修复。两次独立验证相符后，才会把抽象改法连同错误码和常见类型对分享给本机兼容项目。跨项目共享的记录不含源码和路径。
+- **交接与测试关联** — 换 Agent 时，`muninn status --short` 最多显示一条来自 `run` 的待复查提示，只在同一工作树、分支和提交上保留至多一小时。源文件与测试文件反复共同提交会建立本地关联，关联变弱时自动归档。
 
-自动提示最多 120 个字符，无关提问不附加记忆。Codex 原生 Shell 事件缺少退出码时只标为本项目的 `observed`。需要确定的执行结果时，用 `muninn run`。
+雾尼自动写入本地记忆。建议本身不会触发代码修改或命令重跑。自动提示不超过 120 个字符，未命中就沉默。无退出码的原生 Codex shell 事件只以 `observed` 留在本地，需要验证结果请用 `muninn run`。
+
+## 查看记录与开关
 
 ```sh
 muninn status --short
@@ -81,6 +91,6 @@ muninn recall --auto --archived
 muninn recall --html project.html
 ```
 
-**记忆留在本机。** 兼容项目之间可复用已确认的标准命令、错误码、常见类型对和抽象改法。源码和项目路径不进入共享记忆。设置 `MUNINN_LEARN=project` 可限制在本仓库，`MUNINN_LEARN=off` 可关闭自动学习和召回。导出报告需要新文件名，分享前请检查其中的相对路径。[隐私与存储](./SECURITY.md)
+所有记录只存本机。`MUNINN_LEARN=project` 将学习限制在当前仓库。`MUNINN_LEARN=off` 关闭自动学习与自动召回，手写笔记不受影响。导出 HTML 必须用新文件名，文件里可能带本地路径。[隐私与存储](./SECURITY.md)
 
-[中文调用协议](./playbooks/code-mode.md) · [命令速查](./docs/CLI.md) · [接入 Agent](./AGENTS.md) · [架构](./ARCHITECTURE.md) · [状态 JSON](./docs/STATUS_SCHEMA.md) · [贡献指南](./CONTRIBUTING.md) · [MIT](./LICENSE)
+[CLI 参考](./docs/CLI.md) · [Agent 说明](./AGENTS.md) · [架构](./ARCHITECTURE.md) · [状态 JSON](./docs/STATUS_SCHEMA.md) · [参与贡献](./CONTRIBUTING.md) · [MIT](./LICENSE)
