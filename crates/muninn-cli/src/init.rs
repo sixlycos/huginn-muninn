@@ -294,12 +294,9 @@ fn is_cm_or_muninn_hook_handler(handler: &Value, harness: &str) -> bool {
             }
         }
     }
-    if tokens.is_empty() || !is_cm_or_muninn_bin(&tokens[0]) {
-        return false;
-    }
-    tokens
-        .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case("hook") && harness_matches_arg(&w[1], harness))
+    matches!(tokens.as_slice(), [exe, command, target, ..]
+        if is_cm_or_muninn_bin(exe) && command.eq_ignore_ascii_case("hook")
+            && harness_matches_arg(target, harness))
 }
 
 fn value_invokes_cm_hook(val: &Value, harness: &str) -> bool {
@@ -315,78 +312,46 @@ fn value_invokes_cm_hook(val: &Value, harness: &str) -> bool {
     }
 }
 
-fn find_agy_installed_group(root: &Value) -> Option<String> {
-    let map = root.as_object()?;
-    for (group_name, group_val) in map {
-        if value_invokes_cm_hook(group_val, "antigravity") {
-            return Some(group_name.clone());
-        }
-    }
-    None
-}
+type HookConfig = serde_json::Map<String, Value>;
 
-fn claude_or_codex_already_installed(root: &Value, harness: &str) -> bool {
-    root.get("hooks")
-        .is_some_and(|h| value_invokes_cm_hook(h, harness))
-}
-
-fn append_event_hook(root: &mut Value, event: &str, entry: Value) {
-    if !root.is_object() {
-        *root = json!({});
-    }
-    if !root.get("hooks").is_some_and(Value::is_object) {
-        root["hooks"] = json!({});
-    }
-    let hooks_obj = root["hooks"].as_object_mut().expect("hooks object");
-    let arr = hooks_obj
-        .entry(event.to_string())
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Some(list) = arr.as_array_mut() {
-        list.push(entry);
-    } else {
-        *arr = Value::Array(vec![entry]);
+fn read_config(path: &Path) -> Result<HookConfig> {
+    match fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .with_context(|| format!("Expected a JSON object in {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(HookConfig::new()),
+        Err(err) => Err(err).with_context(|| format!("Cannot read {}", path.display())),
     }
 }
 
-fn strip_managed_hooks_from_event_map(group: &mut Value, harness: &str) -> bool {
-    let Some(events_map) = group.as_object_mut() else {
+fn strip_managed_hooks_from_event_map(
+    group: &mut Value,
+    harness: &str,
+    original: Option<&Value>,
+) -> bool {
+    let Some(events) = group.as_object_mut() else {
         return false;
     };
     let mut changed = false;
-    let mut empty_events = Vec::new();
-    for (ev_name, ev_val) in events_map.iter_mut() {
-        let Some(arr) = ev_val.as_array_mut() else {
-            continue;
+    events.retain(|event, value| {
+        let Some(entries) = value.as_array_mut() else {
+            return true;
         };
-        let orig_len = arr.len();
-        for item in arr.iter_mut() {
-            if let Some(sub_hooks) = item.get_mut("hooks").and_then(Value::as_array_mut) {
-                let sub_before = sub_hooks.len();
-                sub_hooks.retain(|h| !is_cm_or_muninn_hook_handler(h, harness));
-                if sub_hooks.len() != sub_before {
-                    changed = true;
-                }
-            }
-        }
-        arr.retain(|item| {
+        let before = entries.len();
+        entries.retain_mut(|item| {
             if is_cm_or_muninn_hook_handler(item, harness) {
                 return false;
             }
-            if let Some(sub_hooks) = item.get("hooks").and_then(Value::as_array) {
-                return !sub_hooks.is_empty();
-            }
-            true
+            let Some(handlers) = item.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let count = handlers.len();
+            handlers.retain(|h| !is_cm_or_muninn_hook_handler(h, harness));
+            changed |= handlers.len() != count;
+            count == 0 || !handlers.is_empty()
         });
-        if arr.len() != orig_len {
-            changed = true;
-        }
-        if arr.is_empty() {
-            empty_events.push(ev_name.clone());
-        }
-    }
-    for k in empty_events {
-        events_map.remove(&k);
-    }
+        changed |= before != entries.len();
+        before == 0 || !entries.is_empty() || original.is_some_and(|v| v.get(event).is_some())
+    });
     changed
 }
 
@@ -402,28 +367,27 @@ fn install_harness_hook(
         _ => anyhow::bail!("Unsupported harness `{harness}`"),
     };
 
-    let mut root: Value = fs::read_to_string(&cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({}));
-
+    let mut root = read_config(&cfg_path)?;
     if harness == "antigravity" {
-        if let Some(group) = find_agy_installed_group(&root) {
+        if let Some((group, _)) = root.iter().find(|(_, v)| value_invokes_cm_hook(v, harness)) {
             return Ok(InstallOutcome::Skipped(format!(
                 "Already installed under group \"{group}\"; skipped"
             )));
         }
-    } else if claude_or_codex_already_installed(&root, harness) {
+        anyhow::ensure!(
+            !root.contains_key("muninn"),
+            "Group 'muninn' already exists in {}",
+            cfg_path.display()
+        );
+    } else if root
+        .get("hooks")
+        .is_some_and(|v| value_invokes_cm_hook(v, harness))
+    {
         return Ok(InstallOutcome::Skipped(format!(
             "Already installed in {}; skipped",
             cfg_path.display()
         )));
     }
-
-    if let Some(parent) = cfg_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let _ = backup_file_once(&cfg_path)?;
 
     let cmd_for = |ev: &str| {
         if muninn_bin == "muninn" {
@@ -437,73 +401,57 @@ fn install_harness_hook(
         // Antigravity `hooks.json` uses named top-level hook groups that merge sequentially
         // (preserving existing sibling groups such as `orca-status`).
         // SessionStart / PreInvocation / Stop are flat handler arrays; PreToolUse / PostToolUse are matcher-grouped.
-        root["muninn"] = json!({
+        root.insert("muninn".to_string(), json!({
             "enabled": true,
             "SessionStart": [{ "type": "command", "command": cmd_for("SessionStart"), "timeout": 10 }],
             "PreInvocation": [{ "type": "command", "command": cmd_for("PreInvocation"), "timeout": 10 }],
             "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse"), "timeout": 10 }] }],
             "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse"), "timeout": 10 }] }],
             "Stop": [{ "type": "command", "command": cmd_for("Stop"), "timeout": 10 }]
-        });
-    } else if harness == "claude" {
-        append_event_hook(
-            &mut root,
-            "SessionStart",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }),
-        );
-        append_event_hook(
-            &mut root,
-            "UserPromptSubmit",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }),
-        );
-        append_event_hook(
-            &mut root,
-            "PreToolUse",
-            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }),
-        );
-        append_event_hook(
-            &mut root,
-            "PostToolUse",
-            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }),
-        );
-        append_event_hook(
-            &mut root,
-            "PostToolUseFailure",
-            json!({ "matcher": "Bash|PowerShell", "hooks": [{ "type": "command", "command": cmd_for("PostToolUseFailure") }] }),
-        );
-        append_event_hook(
-            &mut root,
-            "Stop",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }),
-        );
+        }));
     } else {
-        append_event_hook(
-            &mut root,
+        let hooks = root
+            .entry("hooks")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .with_context(|| {
+                format!("Expected 'hooks' to be an object in {}", cfg_path.display())
+            })?;
+        for event in [
             "SessionStart",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("SessionStart") }] }),
-        );
-        append_event_hook(
-            &mut root,
             "UserPromptSubmit",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("UserPromptSubmit") }] }),
-        );
-        append_event_hook(
-            &mut root,
             "PreToolUse",
-            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PreToolUse") }] }),
-        );
-        append_event_hook(
-            &mut root,
             "PostToolUse",
-            json!({ "matcher": ".*", "hooks": [{ "type": "command", "command": cmd_for("PostToolUse") }] }),
-        );
-        append_event_hook(
-            &mut root,
+            "PostToolUseFailure",
             "Stop",
-            json!({ "hooks": [{ "type": "command", "command": cmd_for("Stop") }] }),
-        );
+        ] {
+            if event == "PostToolUseFailure" && harness != "claude" {
+                continue;
+            }
+            let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd_for(event) }] });
+            match event {
+                "PreToolUse" | "PostToolUse" => entry["matcher"] = json!(".*"),
+                "PostToolUseFailure" => entry["matcher"] = json!("Bash|PowerShell"),
+                _ => {}
+            }
+            hooks
+                .entry(event)
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .with_context(|| {
+                    format!(
+                        "Expected 'hooks.{event}' to be an array in {}",
+                        cfg_path.display()
+                    )
+                })?
+                .push(entry);
+        }
     }
 
+    if let Some(parent) = cfg_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    backup_file_once(&cfg_path)?;
     fs::write(&cfg_path, serde_json::to_string_pretty(&root)?)
         .with_context(|| format!("Failed writing {}", cfg_path.display()))?;
     Ok(InstallOutcome::Installed(cfg_path))
@@ -541,93 +489,59 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
         } else {
             None
         };
-        if let Some((bak, label)) = active_bak {
-            fs::copy(&bak, &file)?;
-            let _ = fs::remove_file(&bak);
-            actions.push(format!("Restored {} from {label} backup", file.display()));
-            if flag == "--antigravity" {
-                if let Ok(raw) = fs::read_to_string(&file) {
-                    if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(map) = val.as_object() {
-                            for (gname, gval) in map {
-                                if gname != "orca-status"
-                                    && gname != "muninn"
-                                    && gname != "hooks"
-                                    && value_invokes_cm_hook(gval, "antigravity")
-                                {
-                                    actions.push(format!(
-                                        "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `muninn init`.",
-                                        file.display()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
+        let mut root = read_config(&file)?;
+        let original = match &active_bak {
+            Some((bak, _)) => read_config(bak)?,
+            None => HookConfig::new(),
+        };
+        let mut modified = false;
+        for key in ["hooks", "muninn"] {
+            if key == "muninn" && harness != "antigravity" {
+                continue;
             }
-        } else if flag == "--antigravity" && file.is_file() {
-            if let Ok(raw) = fs::read_to_string(&file) {
-                if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                    let mut modified = false;
-                    if let Some(map) = root.as_object_mut() {
-                        if map.remove("muninn").is_some() {
-                            modified = true;
-                            actions.push(format!(
-                                "Removed `muninn` hook group from {}",
-                                file.display()
-                            ));
-                        }
-                        if let Some(legacy_hooks) = map.get_mut("hooks") {
-                            if strip_managed_hooks_from_event_map(legacy_hooks, "antigravity") {
-                                modified = true;
-                                if legacy_hooks.as_object().is_some_and(|m| m.is_empty()) {
-                                    map.remove("hooks");
-                                }
-                                actions.push(format!(
-                                    "Removed legacy v3.1 `hooks` cm/muninn entries from {}",
-                                    file.display()
-                                ));
-                            }
-                        }
-                        for (gname, gval) in map.iter() {
-                            if gname != "orca-status" && value_invokes_cm_hook(gval, "antigravity")
-                            {
-                                actions.push(format!(
-                                    "Note: group \"{gname}\" in {} also invokes cm/muninn; left untouched because it was not created by `muninn init`.",
-                                    file.display()
-                                ));
-                            }
-                        }
-                    }
-                    if modified {
-                        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
-                    }
-                }
+            let Some(group) = root.get_mut(key) else {
+                continue;
+            };
+            if !strip_managed_hooks_from_event_map(group, harness, original.get(key)) {
+                continue;
             }
-        } else if file.is_file() {
-            if let Ok(raw) = fs::read_to_string(&file) {
-                if let Ok(mut root) = serde_json::from_str::<Value>(&raw) {
-                    let mut modified = false;
-                    if let Some(map) = root.as_object_mut() {
-                        if let Some(hooks_obj) = map.get_mut("hooks") {
-                            if strip_managed_hooks_from_event_map(hooks_obj, harness) {
-                                modified = true;
-                                if hooks_obj.as_object().is_some_and(|m| m.is_empty()) {
-                                    map.remove("hooks");
-                                }
-                                actions.push(format!(
-                                    "Removed muninn/cm `{harness}` hook entries from {}",
-                                    file.display()
-                                ));
-                            }
-                        }
-                    }
-                    if modified {
-                        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
-                    }
+            modified = true;
+            let empty = group.as_object().is_some_and(|entries| {
+                entries.is_empty()
+                    || (key == "muninn" && entries.len() == 1 && entries.contains_key("enabled"))
+            });
+            if empty && !original.contains_key(key) {
+                root.remove(key);
+            }
+        }
+        if harness == "antigravity" {
+            for (name, value) in &root {
+                if name != "orca-status" && value_invokes_cm_hook(value, harness) {
+                    actions.push(format!(
+                        "Note: group \"{name}\" in {} also invokes cm/muninn; left untouched because it was not created by `muninn init`.",
+                        file.display()
+                    ));
                 }
             }
         }
+        if !modified {
+            continue;
+        }
+        // Reuse the exact original bytes only when no unrelated settings changed.
+        if let Some((bak, label)) = active_bak {
+            if root == original {
+                fs::copy(&bak, &file)?;
+                fs::remove_file(&bak)?;
+                actions.push(format!("Restored {} from {label} backup", file.display()));
+                continue;
+            }
+            actions.push(format!("Kept later settings and backup {}", bak.display()));
+        }
+        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
+        actions.push(format!(
+            "Removed muninn/cm `{harness}` hook entries from {}",
+            file.display()
+        ));
     }
 
     if all {
