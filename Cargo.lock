@@ -456,6 +456,7 @@ dependencies = [
  "muninn-recorder",
  "muninn-rules",
  "muninn-timeline",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

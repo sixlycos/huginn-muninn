@@ -37,7 +37,7 @@ pub fn format_worktree_status_human(rep: &WorktreeStatusReport) -> String {
     let branch = rep.branch.as_deref().unwrap_or("-");
     let wt = rep.worktree_name.as_deref().unwrap_or("-");
     lines.push(format!(
-        "cm status v{} · {} (worktree `{wt}`, branch `{branch}`)",
+        "muninn status v{} · {} (worktree `{wt}`, branch `{branch}`)",
         rep.version, rep.workspace_path
     ));
     if !rep.is_git_repo {

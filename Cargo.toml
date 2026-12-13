@@ -13,7 +13,7 @@ members = [
 version = "4.0.0"
 edition = "2021"
 license = "MIT"
-description = "muninn (Huginn & Muninn) — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot import-proven caller checks, and lossless undo/redo for Claude Code, Codex, Antigravity, and Orca"
+description = "Huginn & Muninn runs independent commands in parallel and recalls versioned project decisions for coding agents, with optional workspace hooks and undo."
 
 [workspace.dependencies]
 anyhow = "1.0"

@@ -25,7 +25,7 @@ use muninn_recorder::ledger::{
 use muninn_recorder::signals::{
     build_session_blackbox, check_sibling_worktree_reminder, clear_shell_failure_on_success,
     detect_post_edit_overwrites, evaluate_pre_edit_guard, parse_agy_command_result,
-    parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome,
+    parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome, BLACKBOX_MAX_CHARS,
 };
 use muninn_rules::config::load_effective_rules;
 use muninn_rules::local_safety::evaluate_local_safety;
@@ -34,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::handoff::read_active_pin_note;
+use crate::memory::Memory;
 
 /// Decode hook stdin bytes resiliently across UTF-8, UTF-8 with BOM, and PowerShell 5.1 UTF-16LE/BE pipes.
 pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
@@ -181,9 +182,8 @@ fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
         .join(format!("agy_feedback_{tag}.txt"))
 }
 
-fn should_deliver_handoff(git_dir: &Path, session_key: &str, content_hash: &str) -> bool {
-    let state_path = git_dir.join("muninn").join("pin_delivered.json");
-    let mut state: DeliveredState = fs::read_to_string(&state_path)
+fn should_deliver(state_path: &Path, session_key: &str, content_hash: &str) -> bool {
+    let mut state: DeliveredState = fs::read_to_string(state_path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
@@ -218,7 +218,7 @@ fn should_deliver_handoff(git_dir: &Path, session_key: &str, content_hash: &str)
     }
 
     if let Ok(json_bytes) = serde_json::to_vec_pretty(&state) {
-        let _ = atomic_write(&state_path, &json_bytes);
+        let _ = atomic_write(state_path, &json_bytes);
     }
     true
 }
@@ -739,9 +739,30 @@ pub fn handle_hook_command_full(
                 }
 
                 if let (Some(note), Some(hash)) = (active_pin.as_deref(), pin_hash.as_deref()) {
-                    let should_send = should_deliver_handoff(&repo.git_dir, &session_key, hash);
+                    let path = repo.git_dir.join("muninn/pin_delivered.json");
+                    let should_send = should_deliver(&path, &session_key, hash);
                     if should_send && !pin_included_in_blackbox {
                         blocks.push(format!("[Muninn Workspace State]\n- Pin: {note}"));
+                    }
+                }
+
+                if ev.event == HookLifecycle::PreInvocation && caps.can_inject_session {
+                    let hint = payload
+                        .get("prompt")
+                        .or_else(|| payload.get("lastUserInput"))
+                        .and_then(Value::as_str)
+                        .filter(|p| !p.trim().is_empty())
+                        .and_then(|p| Memory::new(Some(repo), cm_home).prompt_hint(p));
+                    if let Some(hint) = hint {
+                        let used: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
+                        let path = repo.git_dir.join("muninn/memory_delivered.json");
+                        let hash = blake3::hash(hint.as_bytes()).to_hex();
+                        let key = format!("{session_key}:{hash}");
+                        if used + hint.chars().count() <= BLACKBOX_MAX_CHARS
+                            && should_deliver(&path, &key, &hash)
+                        {
+                            blocks.push(hint);
+                        }
                     }
                 }
             }

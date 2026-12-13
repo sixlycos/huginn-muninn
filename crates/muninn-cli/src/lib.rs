@@ -3,6 +3,8 @@
 mod handoff;
 mod hook;
 mod init;
+mod memory;
+mod runner;
 mod status;
 
 use std::env;
@@ -46,10 +48,17 @@ pub fn should_emit_cm_alias_warning(arg0: &str) -> bool {
 
 fn print_help() {
     println!(
-        "muninn v{} — Pure-Rust workspace state recorder, anti-overwrite guard, polyglot caller checks & undo/redo
+        "muninn v{} — Fast local commands and lasting memory for coding agents
 
 USAGE:
   muninn <command> [options]
+
+COMMANDS & MEMORY (NO HOOKS REQUIRED):
+  muninn demo                              Try parallel commands and memory in temporary storage
+  muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
+  muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
+  muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
+  muninn archive [--global] KEY            Retire a fact without erasing its history
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
@@ -59,7 +68,7 @@ SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
 
 DAILY DEVELOPMENT & INSTANT UNDO:
   muninn brief [paths...]          Polyglot sub-project map, exports, proven callers & pinned note
-  muninn status [--json] [--path <worktree>]  Read-only worktree signals (external edits, failures, denials, siblings)
+  muninn status [--short|--json] [--path <worktree>]  Read-only worktree signals
   muninn check [files...] [--fast] Run rule checks, caller checks & sub-project checks
   muninn undo [steps|cp-id]        Revert working tree / per-file blob ledger (auto-saves live edits onto redo stack)
   muninn redo                      Restore working tree state saved before `muninn undo`
@@ -243,6 +252,31 @@ fn execute_checks(
     }
 }
 
+fn demo() -> Result<i32> {
+    let exe = env::current_exe()?.to_string_lossy().into_owned();
+    let start = std::time::Instant::now();
+    let results = runner::execute(
+        &[&[exe.clone(), "--help".into()], &[exe, "--version".into()]],
+        2,
+        160,
+    )?;
+    if let Some(failure) = results.iter().find(|r| r.exit != 0) {
+        bail!("Demo command {} failed: {}", failure.index, failure.stderr);
+    }
+    let raw: usize = results.iter().map(|r| r.bytes).sum();
+    let kept: usize = results
+        .iter()
+        .map(|r| r.stdout.len() + r.stderr.len())
+        .sum();
+    println!(
+        "2 commands in {} ms (help + version) | {raw} bytes read, {kept} bytes kept",
+        start.elapsed().as_millis()
+    );
+    memory::demo()?;
+    println!("Try  muninn run -- git status -sb ::: git log -1 --oneline");
+    Ok(0)
+}
+
 fn run() -> Result<i32> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
@@ -252,6 +286,12 @@ fn run() -> Result<i32> {
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
         println!("muninn {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
+    }
+    if args[0] == "run" {
+        return runner::run(&args[1..]);
+    }
+    if args[0] == "demo" {
+        return demo();
     }
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -268,6 +308,9 @@ fn run() -> Result<i32> {
     let rest = &args[1..];
 
     match sub {
+        "remember" | "recall" | "archive" => {
+            memory::Memory::new(git_repo.as_ref(), &muninn_home).command(sub, rest)
+        }
         "init" => {
             let opts = InitOptions {
                 claude: rest.iter().any(|a| a == "--claude"),
@@ -743,6 +786,10 @@ fn run() -> Result<i32> {
             let rep = build_worktree_status(&effective_path);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if rest.iter().any(|a| a == "--short") {
+                if let Some(preview) = rep.blackbox_preview {
+                    println!("{preview}");
+                }
             } else {
                 println!("{}", format_worktree_status_human(&rep));
             }

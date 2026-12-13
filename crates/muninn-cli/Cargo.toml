@@ -23,9 +23,8 @@ muninn-protocol = { path = "../muninn-protocol" }
 muninn-recorder = { path = "../muninn-recorder" }
 muninn-rules = { path = "../muninn-rules" }
 muninn-timeline = { path = "../muninn-timeline" }
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-toml.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+toml.workspace = true

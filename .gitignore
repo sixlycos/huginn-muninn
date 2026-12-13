@@ -3,6 +3,7 @@
 policy.json
 *.local.json
 memory/
+!crates/muninn-cli/src/memory/
 .env
 .env.*
 

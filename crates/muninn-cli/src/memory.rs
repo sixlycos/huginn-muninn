@@ -1,0 +1,226 @@
+mod store;
+
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use anyhow::{bail, ensure, Context, Result};
+use muninn_recorder::{git_store::GitRepoPaths, signals::scrub_secrets};
+use muninn_rules::local_safety::find_live_secret_line;
+use regex::Regex;
+use serde::Serialize;
+
+use store::Note;
+
+const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
+muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
+muninn archive [--global] KEY";
+
+pub(crate) struct Memory {
+    project: Option<PathBuf>,
+    global: PathBuf,
+}
+
+#[derive(Serialize)]
+struct Hit {
+    scope: &'static str,
+    #[serde(flatten)]
+    note: Note,
+}
+
+impl Hit {
+    fn line(&self) -> String {
+        format!(
+            "[{} #{}] {}: {}",
+            self.scope, self.note.revision, self.note.key, self.note.text
+        )
+    }
+}
+
+impl Memory {
+    pub(crate) fn new(repo: Option<&GitRepoPaths>, home: &Path) -> Self {
+        Self {
+            project: repo.map(|r| r.common_git_dir.join("muninn/memory")),
+            global: home.join("memory"),
+        }
+    }
+
+    fn notes(&self, global_only: bool, archived: bool) -> Result<Vec<Hit>> {
+        let mut hits = Vec::new();
+        if let Some(dir) = self.project.as_ref().filter(|_| !global_only) {
+            for note in store::notes(dir, archived)? {
+                hits.push(Hit {
+                    scope: "project",
+                    note,
+                });
+            }
+        }
+        let local_keys: std::collections::HashSet<_> =
+            hits.iter().map(|h| h.note.key.clone()).collect();
+        for note in store::notes(&self.global, archived)? {
+            if archived || !local_keys.contains(&note.key) {
+                hits.push(Hit {
+                    scope: "global",
+                    note,
+                });
+            }
+        }
+        Ok(hits)
+    }
+
+    fn change(&self, global: bool, key: &str, text: Option<&str>) -> Result<Option<u64>> {
+        let dir = if global {
+            &self.global
+        } else {
+            self.project.as_ref().context(
+                "Project memory requires a Git repository. Use --global only for shared facts.",
+            )?
+        };
+        let normalized = key.to_lowercase();
+        ensure!(
+            normalized.starts_with(char::is_alphanumeric) && normalized.chars().count() <= 48
+                && normalized.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            "Use a short topic key (letters, numbers, dot, dash or underscore, up to 48 characters)"
+        );
+        let text = text.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
+        if let Some(fact) = &text {
+            ensure!(
+                (1..=160).contains(&fact.chars().count()) && !fact.contains(char::is_control),
+                "{USAGE}"
+            );
+        }
+        let input = format!("{key} {}", text.as_deref().unwrap_or_default());
+        static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
+        let credential = CREDENTIAL.get_or_init(|| Regex::new(
+            r#"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|secret[_-]?key)["']?\s*[:=]|://[^/\s]+:[^/\s]+@|-----BEGIN [^-]*PRIVATE KEY-----"#
+        ).unwrap());
+        ensure!(
+            !credential.is_match(&input)
+                && find_live_secret_line(&input).is_none()
+                && scrub_secrets(&input) == input,
+            "Possible credential. Remove it before saving a memory."
+        );
+        store::update(dir, &normalized, text)
+    }
+
+    // Free text search is explicit. Hooks only match a named topic, never words in the fact.
+    pub(crate) fn prompt_hint(&self, prompt: &str) -> Option<String> {
+        let prompt = prompt.chars().take(4096).collect::<String>().to_lowercase();
+        for (scope, dir) in [
+            ("project", self.project.as_ref()),
+            ("global", Some(&self.global)),
+        ] {
+            let Some(dir) = dir else { continue };
+            if let Some(note) = store::notes(dir, false)
+                .ok()?
+                .into_iter()
+                .filter(|n| topic_matches(&prompt, &n.key))
+                .max_by_key(|n| (n.key.chars().count(), n.revision))
+            {
+                return Some(format!("Memory {}", Hit { scope, note }.line()));
+            }
+        }
+        None
+    }
+
+    fn recall(&self, args: &[String]) -> Result<()> {
+        let (mut global, mut archived, mut json) = (false, false, false);
+        let mut limit = 3usize;
+        let mut terms = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--global" => global = true,
+                "--archived" => archived = true,
+                "--json" => json = true,
+                "--limit" => limit = args.next().context(USAGE)?.parse().context(USAGE)?,
+                s if s.starts_with('-') => bail!("{USAGE}"),
+                s => terms.extend(s.split_whitespace().map(str::to_lowercase)),
+            }
+        }
+        ensure!((1..=20).contains(&limit), "--limit must be in 1..=20");
+        let mut hits = self.notes(global, archived)?;
+        hits.retain(|h| {
+            let text = h.note.text.to_lowercase();
+            terms
+                .iter()
+                .all(|t| h.note.key.contains(t) || text.contains(t))
+        });
+        hits.sort_by_key(|h| {
+            Reverse((
+                terms.contains(&h.note.key),
+                terms.iter().filter(|t| h.note.key.contains(*t)).count(),
+                h.scope == "project",
+                h.note.at,
+                h.note.revision,
+            ))
+        });
+        hits.truncate(limit);
+        if json {
+            println!("{}", serde_json::to_string(&hits)?);
+        } else {
+            for hit in hits {
+                println!("{}", hit.line());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn command(&self, name: &str, args: &[String]) -> Result<i32> {
+        if args.first().is_some_and(|a| a == "-h" || a == "--help") {
+            println!("{USAGE}");
+        } else if name == "recall" {
+            self.recall(args)?;
+        } else {
+            let global = args.first().is_some_and(|a| a == "--global");
+            let (key, rest) = args[usize::from(global)..].split_first().context(USAGE)?;
+            let text = match name {
+                "remember" if !rest.is_empty() => Some(rest.join(" ")),
+                "archive" if rest.is_empty() => None,
+                _ => bail!("{USAGE}"),
+            };
+            let scope = if global { "global" } else { "project" };
+            match self.change(global, key, text.as_deref())? {
+                Some(id) if text.is_some() => println!("[{scope} #{id}] {key} saved"),
+                Some(_) => println!("[{scope}] {key} archived"),
+                None => println!("[{scope}] {key} unchanged"),
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn topic_matches(prompt: &str, key: &str) -> bool {
+    if key.chars().count() < 2 {
+        return false;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    prompt.match_indices(key).any(|(i, _)| {
+        !(key.starts_with(word) && prompt[..i].ends_with(word)
+            || key.ends_with(word) && prompt[i + key.len()..].starts_with(word))
+    })
+}
+
+pub(crate) fn demo() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let project = |name: &str| Memory {
+        project: Some(temp.path().join(name)),
+        global: temp.path().join("shared"),
+    };
+    let a = project("a");
+    a.change(true, "test", Some("cargo test"))?;
+    a.change(false, "test", Some("cargo test --lib"))?;
+    a.change(false, "test", Some("cargo test --workspace"))?;
+    let query = "How do I test this change?";
+    let current = a.prompt_hint(query).context("Missing project memory")?;
+    let other = project("b")
+        .prompt_hint(query)
+        .context("Missing global memory")?;
+    let old = a.notes(false, true)?.pop().context("Missing archive")?;
+    temp.close()?;
+    println!(
+        "Temporary example    {query}\n  Repo A    {current}\n  Repo B    {other}\n  archived  {}",
+        old.line()
+    );
+    Ok(())
+}
