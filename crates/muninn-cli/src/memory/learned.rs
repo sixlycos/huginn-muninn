@@ -127,13 +127,9 @@ fn similar(repo: &GitRepoPaths, home: &Path, issue: &Issue) -> Option<Hit> {
     let mem = Memory::new(Some(repo), home);
     let code = issue.code.to_lowercase();
     let manual = mem.notes(false, false).ok()?;
-    hits(&mem, false, false, Some(&code)).into_iter().find(|h| {
-        h.note.key == issue.code
-            && !manual.iter().any(|m| m.shadows(h))
-            && h.repair
-                .as_ref()
-                .is_some_and(|r| r.types.as_deref() == Some(types) && r.edit.is_some())
-    })
+    hits(&mem, false, false, Some(&code))
+        .into_iter()
+        .find(|h| h.lesson(&issue.code, types, &manual))
 }
 
 pub(crate) fn scan_command(cmd: &[String]) -> bool {

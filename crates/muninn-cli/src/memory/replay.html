@@ -1,0 +1,310 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Huginn &amp; Muninn · 诊断回放</title>
+<style>
+:root{
+  color-scheme:dark;--bg:#0c121c;--panel:#141e2b;--inset:#0b121c;--line:#2c3848;--bold:#40526a;
+  --text:#eef2f7;--sub:#abb9ca;--gold:#efbd77;--tint:#342e26;--red:#ff9f95;--pass:#85d6b2;
+  --mono:"Cascadia Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+:root.light{
+  color-scheme:light;--bg:#f6f8fb;--panel:#fff;--inset:#edf1f6;--line:#d3dce7;--bold:#9dacbf;
+  --text:#142033;--sub:#4b5f76;--gold:#89500e;--tint:#f8ebd7;--red:#ab352c;--pass:#176245;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.6 system-ui,"Microsoft YaHei","PingFang SC",sans-serif;-webkit-font-smoothing:antialiased}
+.wrap{width:min(1060px,90%);margin:auto}
+.row,header .wrap,.brand,.controls,button,.choices,.label,.head,footer,.details{display:flex;align-items:center}
+header{border-bottom:1px solid var(--line)}
+header .wrap,.head,footer,.label{justify-content:space-between;gap:16px}
+header .wrap{height:72px}
+.brand{gap:11px;font-weight:640;font-size:18px;letter-spacing:-.45px}
+.brand svg{width:30px;height:34px;color:var(--gold)}
+.title{border-left:1px solid var(--bold);padding-left:18px;margin-left:18px}
+.title,.label,.meta,.details,footer,.explainer,.stage,p{font-size:14px;color:var(--sub)}
+.controls{gap:8px}
+.kind{margin-right:12px;color:var(--gold);font-size:13px;letter-spacing:.05em}
+.mobile-type{display:none}
+button,select{font:inherit;font-size:14px;font-weight:540;cursor:pointer;color:var(--sub);background:none;border:1px solid transparent;padding:6px 13px;border-radius:7px;justify-content:center;transition:background-color .16s,color .16s}
+button:hover,select:hover{color:var(--text);background:var(--panel)}
+button:focus-visible,select:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+.controls button{border-color:var(--line);padding:7px;min-width:40px;height:38px}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.light .day,.night{display:none}.light .night{display:block}
+.hero{display:flex;position:relative;align-items:center;min-height:266px;isolation:isolate}
+.art{z-index:-1;position:absolute;right:0;width:min(40%,404px);height:100%;object-fit:cover;mask-image:radial-gradient(ellipse closest-side,#000 85%,transparent 119%);opacity:.97}
+.light .art{height:83%;object-fit:cover;mask-image:none;border-radius:12px;object-position:center}
+.description{width:58%;padding:36px 0}
+.choices{gap:5px}
+#tabs{gap:10px}
+#tabs button,.controls button,select{border-color:var(--line)}
+#tabs button[aria-pressed=true],.stage button[aria-pressed=true]{color:var(--gold);background:var(--tint);border-color:var(--gold)}
+#tabs button{padding:6px 17px}
+select{max-width:100%;color:var(--text);background:var(--panel)}
+h1,h2,p,ol{margin:0}
+h1{margin:18px 0 12px;font:600 clamp(36px,4vw,54px)/1.2 var(--mono);letter-spacing:-.055em;overflow-wrap:anywhere}
+#pair{letter-spacing:-.04em;color:var(--gold);font-size:.7em;display:inline-block;margin-left:.55em}
+#pair:empty{display:none}
+.empty h1{font-family:inherit;letter-spacing:-.035em}
+.details{flex-wrap:wrap;gap:6px 14px}
+.location{display:flex;gap:7px;align-items:center;min-width:0}
+code{font:normal 1em/1.55 var(--mono);overflow-wrap:anywhere}
+.meta{margin-top:10px}
+.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);align-items:stretch;gap:5%;border-top:1px solid var(--line);padding:32px 0}
+h2{font-size:20px;letter-spacing:-.03em;line-height:1.45;font-weight:630}
+.evidence{padding:12px 0}
+ol{list-style:none;padding:0;margin:23px 0 0}
+li{display:flex;gap:15px;position:relative;padding-bottom:26px}
+li:not(:last-child):before{content:"";position:absolute;top:33px;left:14px;height:calc(100% - 36px);width:1px;background:var(--bold)}
+li:last-child{padding-bottom:0}
+.icon{width:29px;height:29px;display:grid;place-items:center;border:1px solid currentColor;border-radius:50%;flex:none}
+li>div{flex:1;min-width:0}
+.fail{color:var(--red)}.change{color:var(--gold)}.pass{color:var(--pass)}
+.head code{font-size:16px;font-weight:550}
+.exit{font:13px/1.6 var(--mono);white-space:nowrap}
+li p{margin-top:4px}
+.preview{padding:23px 25px;border:1px solid var(--line);background:var(--panel);border-radius:14px}
+.stage{flex-wrap:wrap;align-items:center;gap:12px;margin-top:16px}
+.stage button{border-color:var(--bold);padding:4px 13px}
+#scope{background:var(--inset);padding:4px;border-radius:10px;margin:18px 0 15px}
+#scope button{flex:1;padding:6px 3px}
+#scope button[aria-pressed=true]{color:var(--text);background:var(--panel);border-color:var(--bold)}
+#scope button:hover{color:var(--text)}
+.terminal{background:var(--inset);border:1px solid var(--line);padding:13px 16px 15px;border-radius:9px;min-height:108px}
+.label{font:13px/1.6 var(--mono);margin-bottom:8px}
+.label .row,footer .row{gap:8px}
+#hint{font-size:15px;color:var(--gold);white-space:pre-wrap;word-break:keep-all}
+.quiet #hint{font:14px/1.65 system-ui;color:var(--sub)}
+#reason{margin-top:12px;min-height:3.2em}
+footer{align-items:flex-start;flex-wrap:wrap;padding:19px 0 32px;border-top:1px solid var(--line)}
+footer code{color:var(--text);font-size:13px}
+#empty{padding:24px 0 48px;max-width:580px}
+#empty p{margin:12px 0;font-size:16px}
+#empty code{display:inline-block;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 16px}
+@media(max-width:900px){
+  .wrap{width:92%}.preview{padding:19px}.grid{gap:4%}.title{display:none}
+  .hero{min-height:235px}.art{width:40%;object-fit:contain}.light .art{max-height:18vw}
+  .head{gap:8px}.stage{gap:8px}
+}
+@media(max-width:750px){
+  .wrap{width:90%}header .wrap{height:60px;gap:6px}.brand{font-size:16px;gap:7px}.brand svg{width:24px}
+  .kind{display:none}.hero{min-height:0}.description{padding:24px 0;width:100%}.art{width:34%;height:auto;top:12px;right:-6px}
+  h1{margin:22px 0 10px;font-size:clamp(27px,7.7vw,40px)}#pair{font-size:.72em}
+  #tabs{gap:7px}#tabs button{font-size:13px;padding:6px 12px}
+  select{max-width:64%;text-overflow:ellipsis}.grid{grid-template-columns:1fr;gap:24px;padding:22px 0}
+  .evidence{padding:0 4px}.preview{grid-row:1;padding:18px}.head code{font-size:15px}
+  h2{font-size:18px}.controls button{height:36px;min-width:36px}.stage{margin-top:12px}
+  #scope{margin:13px 0 12px}.terminal{min-height:100px;padding:12px 13px}#reason{min-height:0}
+  .label{font-size:12px}ol{margin-top:16px}li{padding-bottom:20px}footer{gap:8px}
+  .mobile-type{display:block;color:var(--gold);font-size:13px;margin-bottom:9px}
+}
+@media(max-width:410px){
+  .art{width:118px;top:9px}.preview{padding:15px}.details,button{font-size:13px}
+  .stage button{padding:5px 9px}#hint{font-size:14px}.hero h1{margin-top:24px}
+  #tabs button{padding:6px 10px}.light .art{max-height:19vw}
+}
+@media(max-width:365px){.art{display:none}#pair{display:block;margin:6px 0}select{max-width:100%}.stage span{width:100%}}
+@media(prefers-reduced-motion:reduce){button,select{transition:none}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <div class="row">
+      <div class="brand"><svg viewBox="0 0 32 36" aria-hidden="true"><path d="M16 1 30 9v17l-14 9L2 26V9Z"/><path d="m4 25 7-13 5-3 5 4-6-1 2 7-6 9 1-7Z" fill="currentColor" stroke="none"/><path d="m28 25-6-10-4-1 2 7-4 8Z" fill="currentColor" stroke="none"/></svg>Huginn &amp; Muninn</div>
+      <span class="title" data-t="title"></span>
+    </div>
+    <div class="controls">
+      <span class="kind"></span><button id="language" type="button"></button>
+      <button id="theme" type="button">
+        <svg class="day" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+        <svg class="night" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14A9 9 0 0 1 10 3a9 9 0 1 0 10 11Z"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="hero">
+    <img class="art" alt="" src="data:image/webp;base64,__ART__">
+    <div class="description">
+      <span class="mobile-type"></span>
+      <div id="tabs" class="choices" role="group"></div>
+      <select id="cases" hidden></select>
+      <h1><span id="code"></span><span id="pair"></span></h1>
+      <div class="details" id="info">
+        <span class="location"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H5v18h14V9l-6-6Zm0 0v6h6M8 13h8m-8 4h5"/></svg><code id="place"></code></span>
+        <span id="state"></span>
+      </div>
+      <p class="meta" id="meta"></p>
+    </div>
+  </section>
+  <div class="grid" id="report">
+    <section class="evidence">
+      <h2 data-t="evidence"></h2>
+      <ol>
+        <li>
+          <span class="icon fail"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M7 17 17 7"/></svg></span>
+          <div><div class="head"><code class="command"></code><span class="exit fail" id="exit"></span></div>
+            <p data-t="failure"></p></div>
+        </li>
+        <li>
+          <span class="icon change"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6 4 4m-3-5 1.5-1.5a2 2 0 0 1 3 0l1 1a2 2 0 0 1 0 3L9 19l-5 1 1-5Z"/></svg></span>
+          <div><div class="head"><code id="edit"></code></div><p id="proof"></p></div>
+        </li>
+        <li>
+          <span class="icon pass"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 13 4 4L19 7"/></svg></span>
+          <div><div class="head"><code class="command"></code><span class="exit pass">exit 0</span></div><p data-t="passed"></p></div>
+        </li>
+      </ol>
+    </section>
+    <section class="preview">
+      <h2 data-t="next"></h2>
+      <div class="row stage" id="stage" role="group">
+        <span data-t="count"></span>
+        <button type="button" data-step="0" data-t="once"></button>
+        <button type="button" data-step="1" data-t="twice"></button>
+      </div>
+      <div id="scope" class="choices" role="group">
+        <button type="button" data-scope="project" data-t="project"></button>
+        <button type="button" data-scope="compatible" data-t="compatible"></button>
+        <button type="button" data-scope="unrelated" data-t="unrelated"></button>
+      </div>
+      <div aria-live="polite" aria-atomic="true">
+        <div class="terminal" id="terminal">
+          <div class="label">
+            <span class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg>hook</span>
+            <span id="cost"></span>
+          </div>
+          <code id="hint" dir="ltr"></code>
+        </div>
+        <p id="reason"></p>
+      </div>
+    </section>
+  </div>
+  <div id="empty" hidden>
+    <h2 data-t="start"></h2><p data-t="how"></p>
+    <code>muninn run --focus -- cargo check</code>
+  </div>
+</main>
+<footer class="wrap">
+  <span class="row"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg><span data-t="privacy"></span></span>
+  <span><span data-t="export"></span> <code>muninn recall --html report.html</code></span>
+</footer>
+<script type="application/json" id="evidence">__DATA__</script>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const all = selector => document.querySelectorAll(selector);
+const {demo, cases} = JSON.parse(el('evidence').textContent);
+let language = 0, index = 0, step = demo ? 1 : 0, scope = demo ? 'compatible' : 'project';
+const strings = {
+  title: ['诊断回放','Diagnostic replay'],
+  sample: ['示例回放','Example replay'],
+  snapshot: ['项目快照','Project snapshot'],
+  light: ['切换至浅色','Use light theme'],
+  dark: ['切换至深色','Use dark theme'],
+  cases: ['选择诊断','Select a diagnostic'],
+  evidence: ['雾尼记住了什么','What Muninn observed'],
+  failure: ['检查失败，记录错误位置和文件指纹。','Check failed. Muninn kept the location and file fingerprint.'],
+  proof: ['只撤销这一处修改，文件指纹就与失败时一致。x 代表原表达式。','Undoing just this edit restores the previous file fingerprint. x stands for the original expression.'],
+  changedFile: ['文件内容有变化','File changed'],
+  uncertain: ['无法确认具体修改，只保留重跑记录。','No single edit could be verified. Only the recheck is known.'],
+  passed: ['同一命令重跑通过。历史记录仅供复查。','The same check passed on retry. Review before applying.'],
+  next: ['下次报错，AI 会看到什么？','What will the AI see next?'],
+  count: ['独立验证','Confirmed in'],
+  once: ['1 次','1 session'],
+  twice: ['2 次','2 sessions'],
+  destination: ['下次报错的项目','Where the error recurs'],
+  project: ['当前项目','This project'],
+  compatible: ['同类项目','Similar stack'],
+  unrelated: ['无关项目','Other stack'],
+  cost: [' 个字符',' characters'],
+  silent: ['静默，不追加修复提示。','Silent. No edit hint added.'],
+  local: ['错误码和类型匹配。项目内提示保留相对路径，便于定位。','Matched the code and types. The relative path stays local to this project.'],
+  shared: ['同类项目可复用改法和复查命令。原项目的路径不会带过去。','Compatible command, same code and types. Only the edit pattern and check travel with the diagnostic. No file paths.'],
+  unknown: ['没有匹配的可用改法，或提示超出了长度限制。','No matching edit is available within the hint budget.'],
+  single: ['一次修复只留在原项目。同一改法在独立会话中再次通过后，才可跨项目复用。','One observation stays local. A second independent confirmation can make this pattern reusable.'],
+  incompatible: ['目标项目不支持这条检查命令，跳过这条经验。','The target project does not support this check. The hint is skipped.'],
+  about: ['两次独立会话的模拟事件，使用真实学习逻辑。','Simulated events from two sessions, processed by Muninn.'],
+  same: ['该文件与通过时一致','This file matches the last pass'],
+  changed: ['该文件在通过后已修改','File changed since the last pass'],
+  unavailable: ['无法比对当前文件','Current file unavailable'],
+  privacy: ['离线报告，不含源码、原始日志和手写笔记。','Offline report. No source, raw logs or manual notes.'],
+  export: ['导出自己的项目','Export your project'],
+  empty: ['还没有诊断记录','No recoveries yet'],
+  start: ['在项目根目录运行日常检查','Run regular checks from the project root'],
+  how: ['Rust 或 TypeScript 检查报错后，修改对应文件，重跑同一条命令。再次导出即可查看雾尼学到的经验。','When a Rust or TypeScript check fails, edit the file and rerun the same check. Export again to see what Muninn learned.']
+};
+const t = key => strings[key][language];
+const label = (node,text) => node.setAttribute('aria-label',text);
+const pressed = (node,value) => node.setAttribute('aria-pressed',value);
+function preview() {
+  all('[data-step]').forEach(b => pressed(b,Number(b.dataset.step) === step));
+  all('[data-scope]').forEach(b => pressed(b,b.dataset.scope === scope));
+  const line = cases[index].steps[step][scope];
+  el('cost').textContent = Array.from(line || '').length + t('cost');
+  el('terminal').classList.toggle('quiet',!line);
+  el('hint').textContent = line || t('silent');
+  const why = scope === 'unrelated' ? 'incompatible' : scope === 'project' ? 'local' : 'shared';
+  el('reason').textContent = t(line || scope === 'unrelated' ? why : demo && !step && scope === 'compatible' ? 'single' : 'unknown');
+}
+function showCase() {
+  const item = cases[index];
+  const empty = !item;
+  document.body.classList.toggle('empty',empty);
+  el('tabs').hidden = !demo;
+  el('empty').hidden = !empty;
+  el('report').hidden = el('info').hidden = empty;
+  el('code').textContent = empty ? t('empty') : item.code;
+  if (empty) return;
+  all('#tabs button').forEach((b,i) => pressed(b,i === index));
+  el('pair').textContent = (item.types || '').replace(' -> ',' → ');
+  el('place').textContent = [item.file,item.line,item.column].join(':');
+  el('meta').textContent = demo ? t('about') : new Date(item.at).toLocaleString(document.documentElement.lang);
+  el('state').textContent = demo || !item.state ? '' : t(item.state);
+  all('.command').forEach(c => c.textContent = item.command);
+  el('exit').textContent = 'exit ' + item.exit;
+  el('edit').textContent = item.edit ? 'x  →  ' + item.edit : t('changedFile');
+  el('proof').textContent = t(item.edit ? 'proof' : 'uncertain');
+  el('stage').hidden = item.steps.length < 2;
+  preview();
+}
+function render() {
+  document.documentElement.lang = language ? 'en' : 'zh-CN';
+  document.title = 'Huginn & Muninn · ' + t('title');
+  el('language').textContent = language ? '中' : 'EN';
+  label(el('language'),language ? '切换至中文' : 'Switch to English');
+  label(el('theme'),t(document.documentElement.classList.contains('light') ? 'dark' : 'light'));
+  all('[data-t]').forEach(node => node.textContent = t(node.dataset.t));
+  all('.kind,.mobile-type').forEach(node => node.textContent = t(demo ? 'sample' : 'snapshot'));
+  label(el('tabs'),t('cases'));
+  label(el('cases'),t('cases'));
+  label(el('scope'),t('destination'));
+  label(el('stage'),t('count'));
+  showCase();
+}
+cases.forEach((item,i) => {
+  if (demo) {
+    const b = document.createElement('button');
+    b.textContent = item.code.startsWith('TS') ? 'TypeScript' : 'Rust';
+    b.onclick = () => { index = i; showCase(); };
+    el('tabs').append(b);
+  } else if (cases.length > 1) {
+    el('cases').hidden = false;
+    el('cases').add(new Option((i+1) + '/' + cases.length + '  ' + item.code + '  ' + item.file + '  ' + (item.types || ''),i));
+  }
+});
+el('cases').onchange = e => { index = Number(e.target.value); showCase(); };
+el('language').onclick = () => { language = 1 - language; render(); };
+el('theme').onclick = () => { document.documentElement.classList.toggle('light'); render(); };
+all('[data-scope]').forEach(b => b.onclick = () => { scope = b.dataset.scope; preview(); });
+all('[data-step]').forEach(b => b.onclick = () => { step = Number(b.dataset.step); preview(); });
+render();
+</script>
+</body>
+</html>

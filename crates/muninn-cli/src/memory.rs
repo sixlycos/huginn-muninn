@@ -2,6 +2,7 @@ mod book;
 mod learned;
 mod recipe;
 mod repair;
+mod replay;
 mod store;
 
 use std::cmp::Reverse;
@@ -17,10 +18,12 @@ use serde::Serialize;
 use book::Evidence;
 pub(crate) use learned::{observe_batch, observe_edits, observe_shell, scan_command};
 use repair::Repair;
+pub(crate) use replay::demo_report;
 use store::Note;
 
 const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
 muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
+muninn recall --html FILE.html
 muninn archive [--global] KEY";
 
 pub(crate) struct Memory {
@@ -43,6 +46,15 @@ struct Hit {
 }
 
 impl Hit {
+    fn lesson(&self, code: &str, types: &str, manual: &[Hit]) -> bool {
+        self.note.key == code
+            && !manual.iter().any(|m| m.shadows(self))
+            && self
+                .repair
+                .as_ref()
+                .is_some_and(|r| r.types.as_deref() == Some(types) && r.edit.is_some())
+    }
+
     fn shadows(&self, automatic: &Self) -> bool {
         self.note.key == automatic.note.key.to_lowercase()
             || automatic
@@ -190,6 +202,11 @@ impl Memory {
     }
 
     fn recall(&self, args: &[String]) -> Result<()> {
+        if let [flag, file] = args {
+            if flag == "--html" {
+                return replay::snapshot(self, Path::new(file));
+            }
+        }
         let (mut global, mut archived, mut json, mut auto) = (false, false, false, false);
         let mut limit = 3usize;
         let mut terms = Vec::new();

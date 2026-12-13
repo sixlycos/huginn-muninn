@@ -55,11 +55,12 @@ USAGE:
   muninn <command> [options]
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
-  muninn demo                              Try parallel commands and memory in temporary storage
+  muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
   muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
+  muninn recall --html FILE.html           Export local compiler recoveries to a new file
   muninn archive [--global] KEY            Retire a manual fact and keep its history
   Run and IDE hooks learn repeated project commands locally. MUNINN_LEARN=project limits
   automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
@@ -296,6 +297,9 @@ fn run() -> Result<i32> {
         return runner::run(&args[1..]);
     }
     if args[0] == "demo" {
+        if args.len() > 1 {
+            return memory::demo_report(&args[1..]);
+        }
         return demo();
     }
 
@@ -863,11 +867,13 @@ pub fn cli_main() -> ! {
             eprintln!("{CM_ALIAS_DEPRECATION_MSG}");
         }
     }
-    match run() {
-        Ok(code) => process::exit(code),
+    // Drop errors (including any temporary files they own) before exiting.
+    let code = match run() {
+        Ok(code) => code,
         Err(err) => {
             eprintln!("muninn error: {err:#}");
-            process::exit(1);
+            1
         }
-    }
+    };
+    process::exit(code)
 }

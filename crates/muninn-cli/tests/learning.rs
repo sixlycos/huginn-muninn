@@ -465,6 +465,20 @@ fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature
     assert!(prompts(root, "b", "E0308")
         .to_string()
         .contains("x.to_owned()"));
+    assert!(cli(root, "a")
+        .args(["remember", "db", "private-manual-note"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(cli(root, "a")
+        .args(["recall", "--html", "case.html"])
+        .status()
+        .unwrap()
+        .success());
+    let html = fs::read_to_string(root.join("a/case.html")).unwrap();
+    assert!(html.contains("x.to_owned()") && html.contains("src/lib.rs"));
+    assert!(html.contains(r"\u0026str -\u003e String"));
+    assert!(!html.contains("private-") && !html.contains("internal_") && !html.contains("digest"));
     fs::write(&file, "pub fn changed_after_check() {}").unwrap();
     assert_eq!(recall(root, "a", &["E0308"])[0]["file_state"], "changed");
     for relative in [

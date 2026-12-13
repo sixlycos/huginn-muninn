@@ -17,6 +17,7 @@ description = "Huginn & Muninn runs independent commands in parallel and recalls
 
 [workspace.dependencies]
 anyhow = "1.0"
+base64 = "0.22"
 blake3 = "1.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 crc32fast = "1.4"
