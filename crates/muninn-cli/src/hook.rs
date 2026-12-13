@@ -798,6 +798,14 @@ pub fn handle_hook_command_full(
                     }
                 }
 
+                if ev.event == HookLifecycle::SessionStart && caps.can_inject_session {
+                    if let Some(hint) = memory::pending(repo, &blocks.join("\n\n"))
+                        .filter(|h| fresh_hint(repo, &session_key, h))
+                    {
+                        blocks.push(hint);
+                    }
+                }
+
                 if ev.event == HookLifecycle::PreInvocation && caps.can_inject_session {
                     let hint = payload
                         .get("prompt")

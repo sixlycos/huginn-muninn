@@ -43,15 +43,13 @@ fn record(
     let mut recheck = None;
     let result = Book::edit(&dir, |book| {
         promoted = book.observe(&recipe, proof, witness, now);
-        if proof != Evidence::Passed {
+        if proof != Evidence::Passed || book.attempts.is_empty() {
             return;
         }
-        if book.attempts.is_empty() {
-            return;
-        }
-        let recovery = book
-            .attempts
-            .remove(&repair::key(repo, &recipe, session))
+        let direct = book.attempts.remove(&repair::key(repo, &recipe, None));
+        let recovery = session
+            .and_then(|s| book.attempts.remove(&repair::key(repo, &recipe, Some(s))))
+            .or(direct)
             .and_then(|a| a.resolve(&repo.repo_top, &recipe, now, verification));
         let Some(Recovery { code, text, repair }) = recovery else {
             return;
@@ -105,16 +103,30 @@ fn reject(
 ) {
     let dir = repo.common_git_dir.join("muninn/memory");
     let now = Utc::now().timestamp_millis();
-    let attempt = issue.and_then(|i| Attempt::capture(&repo.repo_top, recipe, i, exit, now));
+    let attempt = issue
+        .and_then(|i| Attempt::capture(&repo.repo_top, recipe, i, exit, now, session.is_none()));
     if attempt.is_none() && !dir.join("learned.json").is_file() {
         return;
     }
     let _ = Book::edit(&dir, |book| {
         book.reject(recipe);
+        if session.is_some() && !book.attempts.is_empty() {
+            book.attempts.remove(&repair::key(repo, recipe, None));
+        }
         if attempt.is_some() || !book.attempts.is_empty() {
             book.failed(repair::key(repo, recipe, session), attempt, now);
         }
     });
+}
+
+pub(crate) fn pending(repo: &GitRepoPaths, context: &str) -> Option<String> {
+    if mode() == Mode::Off || context.contains("muninn run ") {
+        return None;
+    }
+    let line = Attempt::handoff(repo)?;
+    (context.chars().count() + line.chars().count() + 2
+        <= muninn_recorder::signals::BLACKBOX_MAX_CHARS)
+        .then_some(line)
 }
 
 fn similar(repo: &GitRepoPaths, home: &Path, issue: &Issue) -> Option<Hit> {
@@ -180,7 +192,13 @@ pub(crate) fn observe_batch(
                 Verification::Run(started),
             );
         } else {
-            if let (Some(issue), Some(limit)) = (&result.issue, focus_limit) {
+            if let (Some(issue), Some(limit)) = (
+                result
+                    .issue
+                    .as_ref()
+                    .filter(|i| code_matches(&i.code, &recipe)),
+                focus_limit,
+            ) {
                 if let Some(hit) = similar(&repo, &resolve_muninn_home(), issue) {
                     if let Some(edit) = hit.repair.and_then(|r| r.edit) {
                         result.add_hint(&format!("{} history: {edit}", hit.scope), limit);
@@ -214,9 +232,13 @@ pub(crate) fn observe_shell(
     }
     let session = ev.session_id.as_deref()?;
     let recipe = recognize(cmd, &repo.repo_top)?;
-    let call = ev.tool_use_id.as_deref().unwrap_or_default();
+    let call = format!(
+        "{}:{session}:{}",
+        ev.harness.as_str(),
+        ev.tool_use_id.as_deref().unwrap_or_default()
+    );
     if ev.event == HookLifecycle::PreToolUse {
-        Attempt::begin(repo, &recipe, Some(session), call);
+        Attempt::begin(repo, &recipe, Some(session), &call);
         return None;
     }
     let diagnostic = |exit: Option<i32>, body: &str| {
@@ -283,7 +305,7 @@ pub(crate) fn observe_shell(
         recipe,
         proof,
         session,
-        Verification::Shell(call),
+        Verification::Shell(&call),
     );
     None
 }

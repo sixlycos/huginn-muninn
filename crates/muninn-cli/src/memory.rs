@@ -16,7 +16,7 @@ use regex::Regex;
 use serde::Serialize;
 
 use book::Evidence;
-pub(crate) use learned::{observe_batch, observe_edits, observe_shell, start_run, Check};
+pub(crate) use learned::{observe_batch, observe_edits, observe_shell, pending, start_run, Check};
 use repair::Repair;
 pub(crate) use replay::demo_report;
 use store::Note;

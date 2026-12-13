@@ -226,6 +226,22 @@ fn validation_finishes_before_any_child_starts() {
 #[test]
 fn flood_both_pipes() {
     match std::env::var("MUNINN_RUN_FIXTURE").as_deref() {
+        Ok("pytest") => {
+            println!("FAILED tests/test_amount.py::test_round - AssertionError: private assertion");
+            eprintln!("error: script ended with code 1");
+            process::exit(1);
+        }
+        Ok("go") => {
+            println!("--- FAIL: TestParse (0.10s)");
+            println!("    parse_test.go:17: secret detail");
+            println!("FAIL package");
+            process::exit(1);
+        }
+        Ok("masked") => {
+            println!("FAIL src/format.test.ts");
+            println!("Tests:       1 failed, 3 passed, 4 total");
+            process::exit(0);
+        }
         Ok("diagnostic") => {
             let data = "progress ".repeat(240_000);
             println!("{data}");
@@ -294,6 +310,59 @@ fn focused_fixture(name: &str, limit: usize, exit: i32) -> Value {
     assert_eq!(row["truncated"], true);
     assert!(row["stdout"].as_str().unwrap().len() + row["stderr"].as_str().unwrap().len() <= limit);
     row.clone()
+}
+
+#[test]
+fn focus_keeps_the_test_and_panic_location_over_the_cargo_footer() {
+    let tmp = tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("src")).unwrap();
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname='checkout'\nversion='1.0.0'\nedition='2021'",
+    )
+    .unwrap();
+    std::fs::write(
+        tmp.path().join("src/lib.rs"),
+        "#[test]\nfn check_discount() {\n    assert_eq!(10-5, 7);\n}",
+    )
+    .unwrap();
+    let output = Command::new(BIN)
+        .current_dir(tmp.path())
+        .env_remove("CARGO_TARGET_DIR")
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["run", "--focus", "--limit", "96", "--", "cargo", "test"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        text.contains("check_discount")
+            && text.contains("src/lib.rs:3:5")
+            && !text.contains("rerun pass"),
+        "{text}"
+    );
+}
+
+#[test]
+fn focus_prefers_specific_test_failures_and_flags_masked_exits() {
+    let py = focused_fixture("pytest", 96, 1);
+    let msg = py["stdout"].as_str().unwrap();
+    assert!(
+        msg.contains("tests/test_amount.py::test_round") && !msg.contains("private"),
+        "{msg}"
+    );
+    let go = focused_fixture("go", 96, 1);
+    let msg = go["stdout"].as_str().unwrap();
+    assert!(
+        msg.contains("TestParse") && msg.contains("parse_test.go:17") && !msg.contains("secret"),
+        "{msg}"
+    );
+    let js = focused_fixture("masked", 96, 0);
+    assert_eq!(js["inconclusive"], true);
+    assert!(js["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("src/format.test.ts"));
 }
 
 #[test]

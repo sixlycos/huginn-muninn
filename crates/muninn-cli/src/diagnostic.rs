@@ -27,6 +27,7 @@ pub(crate) struct Report {
     pub issue: Option<Issue>,
     errors: usize,
     headline: Option<String>,
+    failed_test: Option<String>,
     warning: Option<String>,
     tests: Option<[usize; 4]>,
     summary: Option<String>,
@@ -134,6 +135,7 @@ impl Report {
                 return;
             }
         }
+        self.test_failure(line);
         if self.headline.is_none()
             && (line.starts_with("error")
                 || line.starts_with("Error:")
@@ -163,6 +165,58 @@ impl Report {
         {
             self.summary = Some(line.into());
         }
+    }
+
+    fn test_failure(&mut self, line: &str) {
+        if let Some(thread) = line.strip_prefix("thread '") {
+            let Some((name, tail)) = thread.split_once('\'') else {
+                return;
+            };
+            let Some((_, site)) = tail.split_once("panicked at ") else {
+                return;
+            };
+            let name = format!("FAIL {name}");
+            if self.failed_test.as_ref().is_none_or(|t| *t == name) {
+                self.failed_test = Some(format!(
+                    "{name} {}",
+                    site.trim_end_matches(':').replace('\\', "/")
+                ));
+            }
+            return;
+        }
+        if let Some(test) = self.failed_test.as_mut() {
+            let Some((path, tail)) = line.split_once("_test.go:") else {
+                return;
+            };
+            let Some((n, _)) = tail.split_once(':') else {
+                return;
+            };
+            if !test.contains(".go:")
+                && !path.contains(char::is_whitespace)
+                && n.parse::<u32>().is_ok()
+            {
+                test.push_str(&format!(" {path}_test.go:{n}"));
+            }
+            return;
+        }
+        let name = line
+            .strip_prefix("test ")
+            .and_then(|s| s.strip_suffix(" ... FAILED"))
+            .or_else(|| {
+                line.strip_prefix("FAILED ")
+                    .and_then(|s| s.split_whitespace().next())
+                    .filter(|s| s.contains("::"))
+            })
+            .or_else(|| {
+                line.strip_prefix("--- FAIL: ")
+                    .and_then(|s| s.split_whitespace().next())
+            })
+            .or_else(|| {
+                line.strip_prefix("FAIL ")
+                    .map(str::trim)
+                    .filter(|s| s.contains(".test.") || s.contains(".spec."))
+            });
+        self.failed_test = name.map(|s| format!("FAIL {s}"));
     }
 
     pub fn single_issue(&self) -> Option<&Issue> {
@@ -199,17 +253,22 @@ impl Report {
 
     pub fn contradicts_success(&self) -> bool {
         self.errors != 0
+            || self.failed_test.is_some()
             || self.no_tests
             || self
                 .tests
                 .is_some_and(|[passed, failed, ..]| passed == 0 || failed != 0)
     }
 
+    pub fn has_test_failure(&self) -> bool {
+        self.failed_test.is_some()
+    }
+
     pub fn highlight(&self) -> Option<String> {
-        let message = self.headline.as_deref()?;
         let Some(issue) = &self.issue else {
-            return Some(message.into());
+            return self.failed_test.clone().or_else(|| self.headline.clone());
         };
+        let message = self.headline.as_deref()?;
         let mut text = issue.code.clone();
         if !issue.path.is_empty() {
             text.push_str(&format!(" {}:{}:{}", issue.path, issue.line, issue.column));

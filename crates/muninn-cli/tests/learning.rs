@@ -430,6 +430,110 @@ fn check_fixture(root: &Path, dir: &str, success: bool) -> String {
 }
 
 #[test]
+fn an_ide_can_finish_a_direct_check_with_matching_before_and_after_events() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let file = cargo_fixture(root, "a");
+    fs::write(&file, "pub fn title() -> String {\n    \"before\"\n}").unwrap();
+    check_fixture(root, "a", false);
+    fs::write(
+        &file,
+        "pub fn title() -> String {\n    \"before\".to_owned()\n}",
+    )
+    .unwrap();
+    let status = || {
+        cli(root, "a")
+            .args(["status", "--short"])
+            .output()
+            .unwrap()
+            .stdout
+    };
+    hook(&mut cli(root, "a"), "codex", shell("codex", "cargo check"));
+    assert!(!status().is_empty());
+    let mut event = shell("new-session", "cargo check");
+    event["hook_event_name"] = json!("PreToolUse");
+    hook(&mut cli(root, "a"), "claude", event);
+    hook(
+        &mut cli(root, "a"),
+        "claude",
+        shell("new-session", "cargo check"),
+    );
+    assert!(status().is_empty());
+    assert_eq!(
+        recall(root, "a", &["E0308"])[0]["repair"]["edit"],
+        "x.to_owned()"
+    );
+}
+
+#[test]
+fn runner_hands_off_only_the_pending_check_in_this_worktree_then_goes_quiet() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let path = cargo_fixture(root, "a");
+    let head = root.join("a/.git/HEAD");
+    fs::write(&head, "ref: refs/heads/one\n").unwrap();
+    fs::write(&path, "pub fn f() -> String {\n    \"private\"\n}").unwrap();
+    check_fixture(root, "a", false);
+    let status = |repo: &str| {
+        let output = cli(root, repo)
+            .args(["status", "--short"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let initial = status("a");
+    assert!(
+        initial.contains("E0308")
+            && initial.contains("src/lib.rs:2:5")
+            && initial.contains("cargo check"),
+        "{initial}"
+    );
+    assert!(
+        !initial.contains("private")
+            && !initial.contains("changed")
+            && initial.chars().count() <= 121
+    );
+    assert!(status("b").is_empty());
+    assert!(cli(root, "a")
+        .env("MUNINN_LEARN", "off")
+        .args(["status", "--short"])
+        .output()
+        .unwrap()
+        .stdout
+        .is_empty());
+    fs::write(&head, "ref: refs/heads/two\n").unwrap();
+    assert!(status("a").is_empty());
+    fs::write(&head, "ref: refs/heads/one\n").unwrap();
+    fs::write(
+        &path,
+        "pub fn f() -> String {\n    \"private\".to_owned()\n}",
+    )
+    .unwrap();
+    let before = fs::read(root.join("a/.git/muninn/memory/learned.json")).unwrap();
+    let edited = status("a");
+    assert!(
+        edited.contains("changed") && edited.contains("unverified"),
+        "{edited}"
+    );
+    assert_eq!(
+        before,
+        fs::read(root.join("a/.git/muninn/memory/learned.json")).unwrap()
+    );
+    let start = json!({"session_id":"next-ide","hook_event_name":"SessionStart"});
+    let ctx = hook(&mut cli(root, "a"), "codex", start.clone());
+    assert_eq!(
+        ctx["hookSpecificOutput"]["additionalContext"],
+        edited.trim()
+    );
+    assert_eq!(hook(&mut cli(root, "a"), "codex", start), json!({}));
+    check_fixture(root, "a", true);
+    assert!(status("a").is_empty());
+    let fresh = json!({"session_id":"third-ide","hook_event_name":"SessionStart"});
+    assert_eq!(hook(&mut cli(root, "a"), "claude", fresh), json!({}));
+}
+
+#[test]
 fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature() {
     let tmp = workspace();
     let root = tmp.path();

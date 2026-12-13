@@ -118,8 +118,13 @@ fn compact(text: &str, limit: usize) -> String {
 }
 
 fn focused(out: &Report, err: &Report, exit: i32, limit: usize) -> Option<(String, String)> {
-    if exit != 0 || out.error_count() + err.error_count() > 0 {
-        if out.error_count() > err.error_count() {
+    if exit != 0
+        || out.error_count() + err.error_count() > 0
+        || out.has_test_failure()
+        || err.has_test_failure()
+    {
+        if (out.error_count(), out.has_test_failure()) > (err.error_count(), err.has_test_failure())
+        {
             return Some((compact(&out.highlight()?, limit), String::new()));
         }
         if let Some(msg) = err.highlight() {

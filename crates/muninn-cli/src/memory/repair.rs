@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::book::Book;
 use super::learned::{code_matches, source_path};
-use super::recipe::Recipe;
+use super::recipe::{recognize, Recipe};
 use crate::diagnostic::{known_types, Issue};
 
 const HOUR: i64 = 3_600_000;
@@ -52,6 +52,8 @@ pub(super) struct Attempt {
     digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command: Option<String>,
 }
 
 pub(super) enum Verification<'a> {
@@ -139,7 +141,8 @@ fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
 
 pub(super) fn key(repo: &GitRepoPaths, recipe: &Recipe, session: Option<&str>) -> String {
     let (head, branch) = read_head_and_branch(repo);
-    let input = (&repo.git_dir, head, branch, recipe.command, session);
+    let git_dir = std::path::absolute(&repo.git_dir).unwrap_or_else(|_| repo.git_dir.clone());
+    let input = (git_dir, head, branch, recipe.command, session);
     blake3::hash(&serde_json::to_vec(&input).unwrap_or_default())
         .to_hex()
         .to_string()
@@ -152,6 +155,7 @@ impl Attempt {
         issue: &Issue,
         exit: i32,
         at: i64,
+        direct: bool,
     ) -> Option<Self> {
         if !code_matches(&issue.code, recipe)
             || (issue.line == 0) != (issue.column == 0)
@@ -179,6 +183,47 @@ impl Attempt {
             at,
             digest: blake3::hash(&bytes).to_hex().to_string(),
             started: None,
+            command: direct.then(|| recipe.command.into()),
+        })
+    }
+
+    // IDE failures already have a worktree ledger. Expose only outstanding direct checks.
+    pub fn handoff(repo: &GitRepoPaths) -> Option<String> {
+        let book = Book::load(&repo.common_git_dir.join("muninn/memory")).ok()?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut pending: Vec<_> = book
+            .attempts
+            .iter()
+            .filter(|(_, a)| a.command.is_some() && a.live(now))
+            .collect();
+        pending.sort_by_key(|(_, a)| std::cmp::Reverse(a.at));
+        pending.into_iter().find_map(|(id, a)| {
+            let recipe = recognize(a.command.as_ref()?, &repo.repo_top)?;
+            let Issue {
+                code,
+                path,
+                line,
+                column,
+                ..
+            } = &a.issue;
+            if *id != key(repo, &recipe, None)
+                || !code_matches(code, &recipe)
+                || *line == 0
+                || *column == 0
+            {
+                return None;
+            }
+            let bytes = read_source(&repo.repo_top, path)?;
+            let state = if blake3::hash(&bytes).to_hex().as_str() == a.digest {
+                "last failure"
+            } else {
+                "changed, unverified"
+            };
+            let hint = format!(
+                "[{state}] {code} {path}:{line}:{column} | {}",
+                recipe.command
+            );
+            (hint.chars().count() <= 120).then_some(hint)
         })
     }
 
@@ -205,7 +250,12 @@ impl Attempt {
         if book.attempts.is_empty() {
             return None;
         }
-        let key = key(repo, recipe, session);
+        let scoped = key(repo, recipe, session);
+        let key = if session.is_some() && !book.attempts.contains_key(&scoped) {
+            key(repo, recipe, None)
+        } else {
+            scoped
+        };
         let attempt = book
             .attempts
             .get(&key)
@@ -240,10 +290,13 @@ impl Attempt {
         let bytes = read_source(root, &issue.path)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
         let stable = match verification {
+            // A hook finishing a direct run needs its own matching pre-event.
             Verification::Shell(call) => self
                 .started
                 .as_ref()
-                .is_none_or(|stamp| *stamp == self.stamp(&digest, call)),
+                .map_or(self.command.is_none(), |stamp| {
+                    *stamp == self.stamp(&digest, call)
+                }),
             Verification::Run(stamp) => stamp? == self.stamp(&digest, ""),
         };
         if digest == self.digest || !stable {
