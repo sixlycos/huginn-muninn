@@ -188,41 +188,67 @@ export function formatStatusBarSummary(status: WorktreeStatusPayload): {
   return { text: `Muninn · ${parts.join(' · ')}`, tone }
 }
 
-export function activate(orca: OrcaWorkerApi): void {
+const cleanupCallbacks = new Set<() => void>()
+
+export function deactivate(): void {
+  for (const fn of cleanupCallbacks) {
+    try {
+      fn()
+    } catch {
+      // ignore cleanup error
+    }
+  }
+  cleanupCallbacks.clear()
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
   let seq = 0
+  let disposed = false
   let cached: WorktreeStatusPayload | null = null
   let wsDebounce: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
-  async function resolveCurrentWorkspacePath(): Promise<string> {
+  async function resolveCurrentWorkspacePath(workspaceId?: string): Promise<string> {
     try {
-      const ctx = await orca.host.call('workspace.readContext')
-      return String(ctx?.workspacePath ?? ctx?.rootPath ?? '').trim()
+      let targetId = workspaceId
+      if (!targetId) {
+        const ctx = await orca.host.call('workspace.readContext', {})
+        targetId = ctx?.workspaceId
+      }
+      if (!targetId) return ''
+      const listed = await orca.host.call('workspace.list', {})
+      const found = listed.workspaces.find((w) => w.id === targetId)
+      return String(found?.path ?? '').trim()
     } catch {
       return ''
     }
   }
 
-  async function refresh(force = false): Promise<WorktreeStatusPayload> {
-    if (!force && cached) {
+  async function refresh(force = false, workspaceId?: string): Promise<WorktreeStatusPayload> {
+    if (!force && !workspaceId && cached) {
       return cached
     }
-    const wsPath = await resolveCurrentWorkspacePath()
+    const wsPath = await resolveCurrentWorkspacePath(workspaceId)
     const payload = await fetchWorktreeStatus(wsPath)
+    if (disposed) {
+      return cached ?? payload
+    }
     payload.seq = ++seq
     cached = payload
 
     const bar = formatStatusBarSummary(payload)
     try {
-      await orca.statusBar.update('muninn-status', {
+      await orca.host.call('statusBar.update', {
+        id: 'muninn-status',
         text: bar.text,
-        tone: bar.tone
+        tone: bar.tone,
+        visible: true
       })
     } catch {
       // ignore if statusBar update unavailable in headless host
     }
     try {
-      orca.panels.emit('muninn.updated', payload)
+      orca.panels.post('muninn.updated', payload)
     } catch {
       // ignore if no panel attached
     }
@@ -238,22 +264,32 @@ export function activate(orca: OrcaWorkerApi): void {
     return `已刷新：外部改动 ${st.external_changes.length}，未清除失败 ${st.open_failures.length}，兄弟 worktree 并行 ${st.sibling_worktrees.length}`
   })
 
-  orca.events.on('workspace.changed', () => {
+  orca.events.on('workspace.changed', (ev) => {
+    if (disposed) return
     if (wsDebounce) clearTimeout(wsDebounce)
+    const wsId = (ev as { context?: { workspaceId?: string } } | undefined)?.context?.workspaceId
     wsDebounce = setTimeout(() => {
-      void refresh(true)
+      wsDebounce = null
+      if (!disposed) void refresh(true, wsId)
     }, 250)
+    wsDebounce.unref?.()
   })
 
   void refresh(true)
   pollTimer = setInterval(() => {
-    void refresh(true)
+    if (!disposed) void refresh(true)
   }, 15_000)
+  pollTimer.unref?.()
 
-  orca.subscriptions.push({
-    dispose: () => {
-      if (wsDebounce) clearTimeout(wsDebounce)
-      if (pollTimer) clearInterval(pollTimer)
+  cleanupCallbacks.add(() => {
+    disposed = true
+    if (wsDebounce) {
+      clearTimeout(wsDebounce)
+      wsDebounce = null
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer)
+      pollTimer = null
     }
   })
 }
