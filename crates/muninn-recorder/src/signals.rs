@@ -247,10 +247,14 @@ pub fn scrub_secrets(input: &str) -> String {
             ),
             (
                 Regex::new(
-                    r"(?i)\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*[^\s'\x22;]+",
+                    r"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*[^\s'\x22;,\)]+",
                 )
                 .unwrap(),
                 "$1=[REDACTED]",
+            ),
+            (
+                Regex::new(r#"(?i)\b(admin|root)/[^\s,\)\]"';]{4,}"#).unwrap(),
+                "$1/[REDACTED]",
             ),
         ]
     });
@@ -639,9 +643,9 @@ fn pin_file_path(repo: &GitRepoPaths) -> PathBuf {
 
 /// Write a single-line branch-scoped pin (<= 120 chars) into `<git-dir>/muninn/pin.json`.
 pub fn write_branch_pin(repo: &GitRepoPaths, raw_text: &str) -> anyhow::Result<(PathBuf, String)> {
-    let collapsed = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = scrub_secrets(&raw_text.split_whitespace().collect::<Vec<_>>().join(" "));
     if collapsed.is_empty() {
-        anyhow::bail!("Pin note cannot be empty (use `cm pin --clear` to clear).");
+        anyhow::bail!("Pin note cannot be empty (use `muninn pin --clear` to clear).");
     }
     let text = truncate_chars(&collapsed, PIN_MAX_CHARS);
     let (_, branch_raw) = read_head_and_branch(repo);
@@ -1109,5 +1113,22 @@ pub fn collect_worktree_status(
         cochange_stats,
         uncommitted_ai_writes,
         sibling_worktrees,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_secrets;
+
+    #[test]
+    fn scrub_secrets_redacts_inline_credentials_and_passwords() {
+        let raw = "Router (admin/MySecretPass99), pwd=SuperSecret123, api_key:TopSecret456";
+        let scrubbed = scrub_secrets(raw);
+        assert!(!scrubbed.contains("MySecretPass99"));
+        assert!(!scrubbed.contains("SuperSecret123"));
+        assert!(!scrubbed.contains("TopSecret456"));
+        assert!(scrubbed.contains("admin/[REDACTED]"));
+        assert!(scrubbed.contains("pwd=[REDACTED]"));
+        assert!(scrubbed.contains("api_key=[REDACTED]"));
     }
 }

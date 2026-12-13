@@ -12,6 +12,7 @@ use serde_json::Value;
 struct LocalSafetyPatterns {
     live_secret: Regex,
     pem_block: Regex,
+    inline_credential: Regex,
     placeholder: Regex,
     root_wipe: Regex,
     remote_fetch: Regex,
@@ -36,6 +37,10 @@ fn safety_patterns() -> &'static LocalSafetyPatterns {
         LocalSafetyPatterns {
             live_secret: Regex::new(live_expr).unwrap(),
             pem_block: Regex::new(concat!("-----BEGIN (?:RSA |EC |OPENSSH |PRIVATE )?PRIVATE", " KEY-----")).unwrap(),
+            inline_credential: Regex::new(
+                r#"(?i)(?:\b(?:admin|root)/[^\s,\)\]"';]{4,}|\b(?:password|passwd|pwd|api[_-]?key|secret[_-]?key)\s*[:=]\s*[^\s,\)\]"';]{4,})"#,
+            )
+            .unwrap(),
             placeholder: Regex::new(r"(?i)(example|placeholder|dummy|xxxx|000000|123456|your[_-]|redacted|replace[_-]me)").unwrap(),
             root_wipe: Regex::new(r"(?i)(?:\brm\s+-[^\n]*r[^\n]*f[^\n]*\s+(?:/\s*$|/\*\s*$|[a-z]:[/\\]\s*$)|\bformat\s+[a-z]:|\bdiskpart\b)").unwrap(),
             remote_fetch: Regex::new(r"(?i)\b(curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest)\b[^\n]*https?://").unwrap(),
@@ -75,8 +80,16 @@ pub fn find_live_secret_line(text: &str) -> Option<(usize, &'static str)> {
 pub fn scrub_secrets(text: &str) -> String {
     let p = safety_patterns();
     let s1 = p.live_secret.replace_all(text, "[REDACTED_SECRET]");
-    p.pem_block
-        .replace_all(&s1, "[REDACTED_PRIVATE_KEY]")
+    let s2 = p.pem_block.replace_all(&s1, "[REDACTED_PRIVATE_KEY]");
+    p.inline_credential
+        .replace_all(&s2, |caps: &regex::Captures<'_>| {
+            let matched = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+            if p.placeholder.is_match(matched) {
+                matched.to_string()
+            } else {
+                "[REDACTED_CREDENTIAL]".to_string()
+            }
+        })
         .into_owned()
 }
 
