@@ -940,8 +940,19 @@ fn only_a_real_expression_at_the_diagnostic_can_become_a_lesson() {
 fn zero_tests_or_diagnostics_with_success_status_never_confirm_a_workflow() {
     let tmp = workspace();
     let root = tmp.path();
+    for (path, content) in [
+        ("go.mod", "module example.com/team"),
+        ("pytest.ini", "[pytest]"),
+        ("package-lock.json", "{}"),
+        ("package.json", r#"{"scripts":{"test":"node --test"}}"#),
+    ] {
+        fs::write(root.join("a").join(path), content).unwrap();
+    }
     for sid in ["one", "two"] {
         for (command, body) in [
+            ("go test ./...", "?   \texample.com/team\t[no test files]"),
+            ("pytest -q", "1 skipped in 0.01s"),
+            ("npm test", "TAP version 13\n# tests 0\n# pass 0\n# fail 0"),
             (
                 "cargo test",
                 "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out",

@@ -3,6 +3,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod suites;
+
 const MAX_LINE: usize = 2048;
 
 /// One unambiguous compiler location. The diagnostic body never leaves the process.
@@ -29,9 +31,7 @@ pub(crate) struct Report {
     headline: Option<String>,
     failed_test: Option<String>,
     warning: Option<String>,
-    tests: Option<[usize; 4]>,
-    summary: Option<String>,
-    no_tests: bool,
+    suites: suites::Suites,
 }
 
 impl Scan {
@@ -95,9 +95,6 @@ impl Report {
         if line.is_empty() {
             return;
         }
-        self.no_tests |= line.contains("no tests ran")
-            || line.contains("No tests found")
-            || line.starts_with("Tests: 0 total");
         if line.contains("error[E") || line.contains("error TS") {
             static DIAGNOSTIC: OnceLock<Regex> = OnceLock::new();
             let re = DIAGNOSTIC.get_or_init(|| {
@@ -151,16 +148,7 @@ impl Report {
                 issue.types = mismatch(line).unwrap_or_default();
             }
         }
-        if let Some(result) = line.strip_prefix("test result: ") {
-            static TESTS: OnceLock<Regex> = OnceLock::new();
-            let re=TESTS.get_or_init(||Regex::new(r"^(?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out").unwrap());
-            if let Some(c) = re.captures(result) {
-                for (i, n) in self.tests.get_or_insert([0; 4]).iter_mut().enumerate() {
-                    *n = n.saturating_add(c[i + 1].parse().unwrap_or(0));
-                }
-                return;
-            }
-        }
+        self.suites.inspect(line);
         self.test_failure(line);
         if self.headline.is_none()
             && (line.starts_with("error")
@@ -178,18 +166,9 @@ impl Report {
             && (line.starts_with("warning")
                 || line.starts_with("WARN")
                 || line.starts_with("Warning:")
-                || line.starts_with("npm warn")
-                || line.contains("no tests ran")
-                || line.contains("No tests found"))
+                || line.starts_with("npm warn"))
         {
             self.warning = Some(line.into());
-        }
-        if line.starts_with("Tests:")
-            || line.starts_with("Test Suites:")
-            || (line.contains(" passed")
-                && (line.starts_with('=') || line.starts_with(|c: char| c.is_ascii_digit())))
-        {
-            self.summary = Some(line.into());
         }
     }
 
@@ -278,12 +257,7 @@ impl Report {
     }
 
     pub fn contradicts_success(&self) -> bool {
-        self.errors != 0
-            || self.failed_test.is_some()
-            || self.no_tests
-            || self
-                .tests
-                .is_some_and(|[passed, failed, ..]| passed == 0 || failed != 0)
+        self.errors != 0 || self.failed_test.is_some() || self.suites.contradicts_success()
     }
 
     pub fn has_test_failure(&self) -> bool {
@@ -311,26 +285,11 @@ impl Report {
     }
 
     pub fn summary(&self) -> String {
-        let mut lines = Vec::new();
-        if let Some([passed, failed, ignored, filtered]) = self.tests {
-            let mut total = format!("{passed} passed");
-            for (n, label) in [
-                (failed, "failed"),
-                (ignored, "ignored"),
-                (filtered, "filtered"),
-            ] {
-                if n != 0 {
-                    total.push_str(&format!(", {n} {label}"));
-                }
-            }
-            lines.push(total);
-        } else if let Some(summary) = &self.summary {
-            lines.push(summary.clone());
-        }
-        if let Some(warning) = &self.warning {
-            lines.push(warning.clone());
-        }
-        lines.join("\n")
+        [self.suites.summary(), self.warning.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 }
 
@@ -400,6 +359,60 @@ pub(crate) fn known_types(pair: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(body: &str) -> Report {
+        let mut scan = Scan::default();
+        scan.push(body.as_bytes());
+        scan.finish()
+    }
+
+    #[test]
+    fn empty_or_failing_suites_cannot_verify_a_command_just_by_exiting_zero() {
+        for text in [
+            "?   \tproject/lib\t[no test files]",
+            "ok  \tproject/lib\t0.125s [no tests to run]",
+            "TAP version 13\n1..0\n# tests 0\n# pass 0\n# fail 0",
+            "TAP version 13\n# tests 2\n# pass 1\n# fail 1",
+            "TAP version 13\n# tests 1\n# pass 0\n# skipped 1",
+            "1 skipped in 0.01s",
+            "===== 2 failed, 12 passed in 0.02s =====",
+            "Tests:       1 skipped, 1 total",
+            "Tests:       1 failed, 2 passed, 3 total",
+            "No test files found, exiting with code 0",
+        ] {
+            let report = read(text);
+            assert!(report.contradicts_success(), "{text}");
+            assert!(!report.summary().is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn mixed_suites_count_real_work_and_ignore_unrelated_numbers() {
+        for (body, expected) in [
+            (
+                "ok  \tproject\t(cached)\n?   \tproject/lib\t[no test files]",
+                "1 package passed",
+            ),
+            (
+                "?   \tproject/lib\t[no test files]\nok  \tproject\t0.214s",
+                "1 package passed",
+            ),
+            (
+                "TAP version 13\n# tests 8\n# pass 7\n# fail 0\n# skipped 1",
+                "7 passed",
+            ),
+            ("1 passed, 7 skipped in 0.02s", "1 passed"),
+            ("Tests:       2 passed, 1 skipped, 3 total", "2 passed"),
+            (
+                "# fail 2\n# pass 0\n0 skipped in changelog\nTests: last week's notes",
+                "",
+            ),
+        ] {
+            let report = read(body);
+            assert!(!report.contradicts_success(), "{body}");
+            assert!(report.summary().contains(expected), "{body}");
+        }
+    }
 
     #[test]
     fn byte_boundaries_never_change_a_diagnostic_or_split_utf8() {
