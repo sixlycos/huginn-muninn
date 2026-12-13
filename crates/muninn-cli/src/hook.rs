@@ -886,6 +886,7 @@ mod tests {
             assert!(st.success(), "git {:?} failed", args);
         };
         run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "Test User"]);
         fs::write(dir.join("README.md"), "# test\n").unwrap();
