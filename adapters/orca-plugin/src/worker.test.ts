@@ -1,7 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { fetchWorktreeStatus, formatStatusBarSummary, resolveCmExe } from './worker'
+import activate, {
+  deactivate,
+  extractPathFromWorkspaceId,
+  fetchWorktreeStatus,
+  formatStatusBarSummary,
+  resolveCmExe
+} from './worker'
 
 test('resolveCmExe prefers muninn binary over legacy cm without touching Python', () => {
   const winHome = 'C:\\Users\\dev'
@@ -82,4 +88,77 @@ test('fetchWorktreeStatus parses real muninn status --json output with external 
   const bar = formatStatusBarSummary(res)
   assert.equal(bar.tone, 'warning')
   assert.ok(bar.text.includes('外改 1'))
+})
+
+test('default export activate registers handlers and uses Orca host/panels APIs', async () => {
+  const hostCalls: Array<{ method: string; params: unknown }> = []
+  const postedEvents: Array<{ event: string; payload: unknown }> = []
+  const panelHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const commands = new Map<string, () => Promise<unknown>>()
+
+  const fakeOrca = {
+    host: {
+      call: async (method: string, params?: unknown) => {
+        hostCalls.push({ method, params })
+        if (method === 'workspace.readContext') {
+          return { workspaceId: 'ws-1', branch: 'main', displayName: 'demo', terminals: [] }
+        }
+        if (method === 'workspace.list') {
+          return {
+            workspaces: [
+              { id: 'ws-1', kind: 'worktree', name: 'demo', path: process.cwd(), branch: 'main', hostId: 'local' }
+            ],
+            truncated: false
+          }
+        }
+        return { ok: true }
+      },
+      has: () => true
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        panelHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: (event: string, payload: unknown) => {
+        postedEvents.push({ event, payload })
+      }
+    },
+    commands: {
+      register: (id: string, fn: () => Promise<unknown>) => {
+        commands.set(id, fn)
+        return { dispose() {} }
+      }
+    },
+    events: {
+      on: () => ({ dispose() {} })
+    },
+    log: () => {}
+  } as unknown as Parameters<typeof activate>[0]
+
+  activate(fakeOrca)
+  try {
+    assert.ok(panelHandlers.has('muninn.getStatus'))
+    assert.ok(commands.has('muninn.refresh'))
+    const status = (await panelHandlers.get('muninn.getStatus')!({ force: true })) as {
+      seq?: number
+      workspace_path: string
+    }
+    assert.ok(typeof status.seq === 'number' && status.seq >= 1)
+    assert.ok(typeof status.workspace_path === 'string' && status.workspace_path.length > 0)
+    assert.ok(hostCalls.some((c) => c.method === 'workspace.readContext'))
+    assert.ok(hostCalls.some((c) => c.method === 'workspace.list'))
+    assert.ok(hostCalls.some((c) => c.method === 'statusBar.update'))
+    assert.ok(postedEvents.some((e) => e.event === 'muninn.updated'))
+  } finally {
+    deactivate()
+  }
+})
+
+test('extractPathFromWorkspaceId parses repoId::path fallback safely', () => {
+  assert.equal(
+    extractPathFromWorkspaceId('74d49b41::E:/WorkFILE2026/huginn-muninn', (p) => p === 'E:/WorkFILE2026/huginn-muninn'),
+    'E:/WorkFILE2026/huginn-muninn'
+  )
+  assert.equal(extractPathFromWorkspaceId('plain-id', () => true), '')
 })

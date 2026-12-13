@@ -188,33 +188,93 @@ export function formatStatusBarSummary(status: WorktreeStatusPayload): {
   return { text: `Muninn · ${parts.join(' · ')}`, tone }
 }
 
-export function activate(orca: OrcaWorkerApi): void {
+let wsDebounce: ReturnType<typeof setTimeout> | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
+export function deactivate(): void {
+  if (wsDebounce) {
+    clearTimeout(wsDebounce)
+    wsDebounce = null
+  }
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
+export function extractPathFromWorkspaceId(
+  workspaceId: string | undefined,
+  existsSync: (p: string) => boolean = fs.existsSync
+): string {
+  if (!workspaceId) return ''
+  const parts = workspaceId.split('::')
+  for (let i = 1; i < parts.length; i++) {
+    const cand = parts[i].trim()
+    if (cand && existsSync(cand)) return cand
+  }
+  return ''
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  deactivate()
   let seq = 0
   let cached: WorktreeStatusPayload | null = null
-  let wsDebounce: ReturnType<typeof setTimeout> | null = null
-  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let currentWorkspacePath = ''
 
   async function resolveCurrentWorkspacePath(): Promise<string> {
     try {
       const ctx = await orca.host.call('workspace.readContext')
-      return String(ctx?.workspacePath ?? ctx?.rootPath ?? '').trim()
-    } catch {
-      return ''
+      if (!ctx?.workspaceId) {
+        orca.log(`resolveCurrentWorkspacePath: empty context (${JSON.stringify(ctx)})`)
+        return currentWorkspacePath
+      }
+      try {
+        const listed = await orca.host.call('workspace.list')
+        const hit =
+          listed.workspaces.find((w) => w.id === ctx.workspaceId) ??
+          listed.workspaces.find(
+            (w) =>
+              w.path &&
+              ((ctx.branch && w.branch === ctx.branch && w.name === ctx.displayName) ||
+                ctx.workspaceId!.includes(`::${w.path}`))
+          )
+        if (hit?.path) {
+          currentWorkspacePath = hit.path
+          return currentWorkspacePath
+        }
+        orca.log(
+          `resolveCurrentWorkspacePath: workspaceId=${ctx.workspaceId} not found in ${listed.workspaces.length} workspaces`
+        )
+      } catch (listErr) {
+        orca.log(`resolveCurrentWorkspacePath: workspace.list failed: ${String(listErr)}`)
+      }
+      const fromId = extractPathFromWorkspaceId(ctx.workspaceId)
+      if (fromId) {
+        currentWorkspacePath = fromId
+        return currentWorkspacePath
+      }
+    } catch (err) {
+      orca.log(`resolveCurrentWorkspacePath: workspace.readContext failed: ${String(err)}`)
     }
+    return currentWorkspacePath
   }
 
   async function refresh(force = false): Promise<WorktreeStatusPayload> {
     if (!force && cached) {
       return cached
     }
+    const mySeq = ++seq
     const wsPath = await resolveCurrentWorkspacePath()
     const payload = await fetchWorktreeStatus(wsPath)
-    payload.seq = ++seq
-    cached = payload
+    payload.seq = mySeq
+    if (mySeq >= seq) {
+      cached = payload
+    }
 
     const bar = formatStatusBarSummary(payload)
     try {
-      await orca.statusBar.update('muninn-status', {
+      await orca.host.call('statusBar.update', {
+        id: 'muninn-status',
         text: bar.text,
         tone: bar.tone
       })
@@ -222,7 +282,7 @@ export function activate(orca: OrcaWorkerApi): void {
       // ignore if statusBar update unavailable in headless host
     }
     try {
-      orca.panels.emit('muninn.updated', payload)
+      orca.panels.post('muninn.updated', payload)
     } catch {
       // ignore if no panel attached
     }
@@ -249,11 +309,4 @@ export function activate(orca: OrcaWorkerApi): void {
   pollTimer = setInterval(() => {
     void refresh(true)
   }, 15_000)
-
-  orca.subscriptions.push({
-    dispose: () => {
-      if (wsDebounce) clearTimeout(wsDebounce)
-      if (pollTimer) clearInterval(pollTimer)
-    }
-  })
 }
