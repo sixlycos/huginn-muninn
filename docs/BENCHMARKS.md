@@ -1,6 +1,6 @@
 # Reproducing the numbers
 
-These are local samples from the release binary built from `f1e85a6` on Windows x86_64 with Rust 1.94.1 and Git 2.44.0. Each measurement starts a new process. Times include startup. We alternate the order after warmup and report the median. [Machine-readable results](./benchmarks/windows-x86_64.json) include p95 or range and sample counts.
+The original samples below use the release binary built from `f1e85a6` on Windows x86_64 with Rust 1.94.1 and Git 2.44.0. Each measurement starts a new process. Times include startup. We alternate the order after warmup and report the median. [Machine-readable results](./benchmarks/windows-x86_64.json) include p95 or range and sample counts. The edit hook comparison at the end uses a separate protocol.
 
 ## Parallel execution
 
@@ -78,3 +78,16 @@ muninn run --flow --focus -- cargo fmt --all -- --check ::: git diff --check :th
 ```
 
 Hardware, caches, versions and the text being summarized affect these results. A condensed response is partial evidence. Inspect details with a narrower command when needed.
+
+## Edit hooks without a saved caller index
+
+On Windows x86_64, we compared the release build at `f0f75d5` with the import-filtered caller scan on the same checkout. Each cell shows the median and range for edits 2–9 in milliseconds.
+
+| Codex events per edit | Before | With import filtering |
+| --- | ---: | ---: |
+| PostToolUse alone | 305.7 (303.8–315.5) | 52.7 (51.8–53.5) |
+| PreToolUse and PostToolUse combined | 38.9 (38.4–39.2) | 38.4 (38.1–41.5) |
+
+For each row, run the baseline first and use a fresh local clone of `f0f75d5` and isolated `MUNINN_HOME` and `MUNINN_TEST_HOME` for each build. Leave automatic tests disabled and verify that `.git/muninn/index.bin` stays absent. Replay 12 `apply_patch` edits to `crates/muninn-cli/src/memory.rs`, replacing a trailing comment with the edit number. Keep the session ID fixed and use a new tool ID per edit. Time each `muninn hook codex` process with Python's `time.perf_counter()`, including stdin and stdout. Send PreToolUse before writing the file in the paired run. Exclude the write itself. Make an empty commit before edit 10. Output hashes matched across builds for all 36 events.
+
+The first post-only edit took 897 ms before and 611 ms after. The first edit after the empty commit took 336 ms and 83 ms respectively. These are single samples. A pre-edit snapshot lets the hook skip caller analysis when export signatures are unchanged. Otherwise, the fallback still reads up to 800 eligible files to resolve imports, then parses the edited files and their importers with Tree-sitter. Actual test execution, IDE latency and model time are outside this measurement.

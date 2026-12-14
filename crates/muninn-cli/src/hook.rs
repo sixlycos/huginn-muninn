@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use muninn_polyglot::graph::{exports_signatures_unchanged, PolyglotGraph};
+use muninn_polyglot::graph::{exports_signatures_unchanged, EditCallerGraph};
 use muninn_polyglot::index_cache::check_callers_using_index;
 use muninn_polyglot::languages::BuiltinLang;
 use muninn_protocol::{
@@ -558,7 +558,7 @@ pub fn handle_hook_command_full(
             let mut history = HashMap::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
-            let mut graphs: HashMap<PathBuf, PolyglotGraph> = HashMap::new();
+            let mut graphs: HashMap<PathBuf, EditCallerGraph> = HashMap::new();
 
             for (file_path, ws_root, rel_path, repo_opt) in &active_files {
                 let canon = canon_path(file_path);
@@ -608,15 +608,14 @@ pub fn handle_hook_command_full(
                     }) {
                         cached_breaks
                     } else {
-                        let g = graphs
-                            .entry(ws_root.clone())
-                            .or_insert_with(|| PolyglotGraph::new(ws_root));
-                        g.update_file_and_check_callers(
-                            ws_root,
-                            rel_path,
-                            &content,
-                            old_source.map(String::as_str),
-                        )
+                        let g = graphs.entry(ws_root.clone()).or_insert_with(|| {
+                            let edits = active_files
+                                .iter()
+                                .filter(|(_, root, _, _)| root == ws_root)
+                                .map(|(_, _, rel, _)| rel.as_str());
+                            EditCallerGraph::new(ws_root, edits)
+                        });
+                        g.check(ws_root, rel_path, &content, old_source.map(String::as_str))
                     }
                 } else {
                     Vec::new()
@@ -1655,6 +1654,55 @@ mod tests {
             cm_home.path(),
         );
         assert_eq!(r_agy_pre_inv_empty, json!({ "terminationBehavior": "" }));
+    }
+
+    #[test]
+    fn post_only_batch_checks_both_targets_and_picks_up_new_callers() {
+        let home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        let root = ws.path();
+        init_git_repo(root);
+        fs::write(root.join("a.ts"), "export function first(x: number) {}").unwrap();
+        fs::write(root.join("b.ts"), "export function second(y: number) {}").unwrap();
+        fs::write(
+            root.join("client.ts"),
+            "import { first } from './a';\nfirst();",
+        )
+        .unwrap();
+        let post = |id: &str| {
+            let payload = json!({
+                "session_id": "batch",
+                "cwd": root,
+                "hook_event_name": "PostToolUse",
+                "tool_name": "apply_patch",
+                "tool_use_id": id,
+                "tool_input": {"command": "*** Begin Patch\n*** Update File: a.ts\n*** Update File: b.ts\n*** End Patch"}
+            });
+            let resp = handle_hook_command(
+                "codex",
+                "PostToolUse",
+                payload.to_string().as_bytes(),
+                root,
+                home.path(),
+            );
+            resp["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let initial = post("one");
+        assert!(initial.contains("client.ts"), "{initial}");
+        fs::write(
+            root.join("new.ts"),
+            "import * as api from './b';\napi.second();",
+        )
+        .unwrap();
+        let next = post("two");
+        assert!(
+            next.contains("client.ts") && next.contains("new.ts"),
+            "{next}"
+        );
+        assert!(!root.join(".git/muninn/index.bin").exists());
     }
 
     #[test]
