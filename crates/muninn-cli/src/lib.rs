@@ -69,6 +69,8 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
   automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
+  muninn auto list|status          Discover related tests or inspect this worktree's approvals
+  muninn auto try|enable|revoke SOURCE     Trial, approve or revoke one after-edit test
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
   muninn init [--claude|--codex|--antigravity|--project-rules]
   muninn uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
@@ -323,6 +325,7 @@ fn run() -> Result<i32> {
     let rest = &args[1..];
 
     match sub {
+        "auto" => memory::auto::command(git_repo.as_ref(), &muninn_home, rest),
         "remember" | "recall" | "archive" => {
             memory::Memory::new(git_repo.as_ref(), &muninn_home).command(sub, rest)
         }

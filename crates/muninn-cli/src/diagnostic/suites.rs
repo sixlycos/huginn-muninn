@@ -12,6 +12,12 @@ pub(super) struct Suites {
 }
 
 impl Suites {
+    pub fn rust_passed(&self) -> Option<usize> {
+        self.tests
+            .filter(|[passed, failed, ..]| !self.tap && *passed > 0 && *failed == 0)
+            .map(|v| v[0])
+    }
+
     pub fn inspect(&mut self, line: &str) {
         if let Some(result) = line.strip_prefix("test result: ") {
             static RUST: OnceLock<Regex> = OnceLock::new();

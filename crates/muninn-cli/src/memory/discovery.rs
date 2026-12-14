@@ -92,7 +92,7 @@ pub(crate) fn first_check(root: &Path, scan: &PolyglotScanReport) -> Vec<String>
                 cache.file_commits[a]
             ));
             if !review {
-                focused = target::for_file(root, b);
+                focused = target::for_file(root, b).map(|recipe| (a.clone(), recipe.command));
             }
         }
     }
@@ -100,10 +100,13 @@ pub(crate) fn first_check(root: &Path, scan: &PolyglotScanReport) -> Vec<String>
     if let Some((file, cmd)) = &baseline {
         lines.push(format!("  From {file}: `{cmd}`"));
     }
-    if let Some(check) = focused
-        .map(|r| r.command)
-        .or_else(|| baseline.map(|(_, cmd)| cmd))
-    {
+    if let Some((source, command)) = focused.filter(|(s, _)| s.ends_with(".rs")) {
+        lines.push(format!("  Related check: `{command}`"));
+        lines.push(format!(
+            "  Try once in a trusted checkout: muninn auto try {source}"
+        ));
+        lines.push("  A passing trial gives you the option to run it after edits. See `muninn auto list` for more.".into());
+    } else if let Some((_, check)) = baseline {
         lines.push(format!(
             "  Try from the root: muninn run --receipt -- {check}"
         ));

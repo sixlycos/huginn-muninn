@@ -39,9 +39,15 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 > 运行一次 `muninn guide`，用它来跑当前任务需要的检查。把失败项和尚未验证的部分告诉我，不要改动 IDE 设置。
 
-第一次进项目，在仓库根目录运行 **`muninn init`**。雾尼会从近期 Git 提交里找出经常一起改的源码和测试、文档或配置，结合 GitHub Actions 和项目清单，尽量给出一条可试跑的检查。预览不写文件，也不执行项目命令。确认命令合适后再试跑，`--receipt` 会在结尾汇总结果。
+第一次进项目，在仓库根目录运行 **`muninn init`**。雾尼会从近期 Git 提交里找出经常一起改的源码和测试、文档或配置，结合 GitHub Actions 和项目清单，尽量给出一条可试跑的检查。预览不写文件，也不执行项目命令。
 
 内置 `muninn guide` 与 [Agent 技能](./skills/muninn/SKILL.md) 一致（`o200k_base` 下 155 tokens）。[Claude Code、Codex 或 Antigravity Hook](./docs/ADE_SETUP.md) 可按需启用。
+
+## 修改后自动跑关联测试
+
+在可信的 Rust 仓库运行 `muninn auto list`，查看源码、关联测试、共同提交比例和具体命令。例如在本仓库，`muninn auto try crates/muninn-cli/src/memory.rs` 会试跑一次 `learning` 测试组。试跑通过后，只有明确执行输出中的 `muninn auto enable` 命令才会授权。
+
+已接入的编辑 Hook 收到该文件的改动后会在后台跑测试，成功时保持安静。用 `muninn auto status` 查看结果，用 `muninn auto revoke crates/muninn-cli/src/memory.rs` 撤销。普通编辑器保存不会触发。详见[接管与撤销](./playbooks/code-mode.md#修改后自动测试)。
 
 ## 福金并行跑检查、精简日志
 

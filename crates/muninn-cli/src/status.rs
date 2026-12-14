@@ -14,6 +14,20 @@ pub fn build_worktree_status(target_path: &Path) -> WorktreeStatusReport {
     match discover_git_repo(target_path) {
         Some(repo) => {
             let mut report = collect_worktree_status(&repo, version, now);
+            if let Some(hint) =
+                crate::memory::auto::warning(&repo, &muninn_protocol::resolve_muninn_home())
+            {
+                let context = report.blackbox_preview.as_deref().unwrap_or_default();
+                if context.chars().count() + hint.chars().count() + 2
+                    <= muninn_recorder::signals::BLACKBOX_MAX_CHARS
+                {
+                    report.blackbox_preview = Some(if context.is_empty() {
+                        hint
+                    } else {
+                        format!("{context}\n\n{hint}")
+                    });
+                }
+            }
             let context = report.blackbox_preview.as_deref().unwrap_or_default();
             if let Some(hint) = crate::memory::pending(&repo, context) {
                 report.blackbox_preview = Some(if context.is_empty() {

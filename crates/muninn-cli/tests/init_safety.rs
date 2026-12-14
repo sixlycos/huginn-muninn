@@ -90,7 +90,8 @@ fn first_run_finds_a_focused_test_without_writing_or_running_it() {
         "{found}"
     );
     assert!(
-        found.contains("muninn run --receipt -- cargo test -p my-app --test login"),
+        found.contains("cargo test -p my-app --test login")
+            && found.contains("muninn auto try app/src/lib.rs"),
         "{found}"
     );
     assert!(!root.join(".git/muninn").exists());

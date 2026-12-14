@@ -583,19 +583,10 @@ pub fn handle_hook_command_full(
                 }
 
                 if let Some(repo) = repo_opt {
-                    let (cache, _, edits) = history
+                    let (_, _, edits) = history
                         .entry(ws_root)
                         .or_insert_with(|| (load_or_update_cochange(repo), repo, Vec::new()));
-                    if cache.file_commits.contains_key(rel_path) {
-                        edits.push(rel_path.as_str());
-                    }
-                    if cochange_notes.is_empty() {
-                        if let Some(note) =
-                            cochange_reminder_from_cache(repo, &session_key, rel_path, cache)
-                        {
-                            cochange_notes.push(note);
-                        }
-                    }
+                    edits.push(rel_path.as_str());
                 }
 
                 let rules = load_effective_rules(cm_home, Some(ws_root));
@@ -637,7 +628,33 @@ pub fn handle_hook_command_full(
                 all_diags.extend(file_diags);
                 all_breaks.extend(file_breaks);
             }
-            for (cache, repo, paths) in history.into_values() {
+            for (cache, repo, mut paths) in history.into_values() {
+                let handled = if !ev.is_interrupt
+                    && ev.error.is_none()
+                    && ev.tool_response["success"] != false
+                    && ev.tool_response["is_error"] != true
+                    && discover_git_repo(&cwd).as_ref() == Some(repo)
+                {
+                    memory::auto::after_edit(repo, cm_home, &paths).unwrap_or_else(|_| {
+                        cochange_notes
+                            .push("Auto test unavailable. Check muninn auto status.".into());
+                        Vec::new()
+                    })
+                } else {
+                    Vec::new()
+                };
+                for &rel in &paths {
+                    if cochange_notes.is_empty() {
+                        if let Some(note) =
+                            cochange_reminder_from_cache(repo, &session_key, rel, &cache)
+                        {
+                            if !handled.iter().any(|s| s == rel) {
+                                cochange_notes.push(note);
+                            }
+                        }
+                    }
+                }
+                paths.retain(|p| cache.file_commits.contains_key(*p));
                 memory::observe_edits(repo, &cache, &paths);
             }
 
@@ -806,6 +823,16 @@ pub fn handle_hook_command_full(
                     }
                 }
 
+                if caps.can_inject_session {
+                    if let Some(hint) = memory::auto::warning(repo, cm_home) {
+                        let used: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
+                        if used + hint.chars().count() <= BLACKBOX_MAX_CHARS
+                            && fresh_hint(repo, &session_key, &hint)
+                        {
+                            blocks.push(hint);
+                        }
+                    }
+                }
                 if ev.event == HookLifecycle::PreInvocation && caps.can_inject_session {
                     let hint = payload
                         .get("prompt")

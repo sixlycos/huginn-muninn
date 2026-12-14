@@ -174,6 +174,37 @@ fn package_shim(argv: &[String]) -> Option<std::path::PathBuf> {
         .find(|path| path.is_file())
 }
 
+fn collect(
+    mut child: std::process::Child,
+    limit: usize,
+    scan: bool,
+) -> io::Result<(i32, usize, Capture, Capture)> {
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (out, err) = thread::scope(|scope| {
+        let out = scope.spawn(|| Capture::drain(stdout, limit, scan));
+        let err = Capture::drain(stderr, limit, scan);
+        (out.join().expect("stdout reader panicked"), err)
+    });
+    let exit = child.wait()?.code().unwrap_or(1);
+    let (out, err) = (out?, err?);
+    Ok((exit, out.bytes + err.bytes, out, err))
+}
+
+/// Only recognized, nonempty Cargo test results can authorize later runs.
+pub(crate) fn test_receipt(child: std::process::Child) -> Result<usize> {
+    let (exit, _, out, err) = collect(child, 384, true)?;
+    if exit != 0 || out.report.contradicts_success() || err.report.contradicts_success() {
+        let reason = out
+            .report
+            .highlight()
+            .or_else(|| err.report.highlight())
+            .unwrap_or_else(|| format!("exit {exit}, no confirmed pass"));
+        anyhow::bail!("{}", compact(&reason, 140).replace(char::is_control, " "));
+    }
+    out.report.rust_passed().context("no passing Rust tests")
+}
+
 fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<Outcome> {
     let start = Instant::now();
     let check = crate::memory::start_run(argv);
@@ -189,18 +220,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         Err(error)
     });
     let (exit, bytes, out, err) = match child {
-        Ok(mut child) => {
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
-            let (out, err) = thread::scope(|scope| {
-                let out = scope.spawn(|| Capture::drain(stdout, limit, scan));
-                let err = Capture::drain(stderr, limit, scan);
-                (out.join().expect("stdout reader panicked"), err)
-            });
-            let exit = child.wait()?.code().unwrap_or(1);
-            let (out, err) = (out?, err?);
-            (exit, out.bytes + err.bytes, out, err)
-        }
+        Ok(child) => collect(child, limit, scan)?,
         Err(e) => (
             127,
             0,

@@ -19,6 +19,25 @@ Run `muninn init` at the Git root. The read-only preview looks at file names in 
 
 The preview prefers a focused Cargo test when the associated test maps to a supported target. It also looks for a known single-line `run` test in GitHub Actions, then a compatible root manifest. It does not evaluate YAML, scripts or workflow conditions. Unavailable history and Git output over 2 MiB leave the CI and manifest checks available. Review the suggested command before trying it in a trusted checkout.
 
+## After-edit tests
+
+Use a trusted Git worktree. Each command below is a separate decision. Substitute the root-relative source path shown by `muninn auto list`.
+
+| Command | Effect |
+| --- | --- |
+| `muninn auto list` | Read-only. Show the strongest supported Cargo integration test per Rust source, the Git counts and the exact command |
+| `muninn auto try src/lib.rs` | Run that test once. A zero exit and a positive Rust test count are required. The trial grants no ongoing permission |
+| `muninn auto enable src/lib.rs` | Approve the tested pair for this worktree if the trial still matches. Review the test and trust future edits before granting permission |
+| `muninn auto status` | Inspect trials, approvals, pending work and the last outcome per source |
+| `muninn auto revoke src/lib.rs` | Remove one trial or approval and discard queued work for it |
+| `muninn auto revoke --all` | Clear all trials and approvals in this worktree. Running tests can finish |
+
+These commands do not install hooks. An existing [PostToolUse integration](./ADE_SETUP.md) must invoke this build and use the same Muninn home. A successful file-edit event with changed contents queues the approved target. Ordinary saves and shell writes are outside this trigger. The existing edit pipeline reads UTF-8 files up to 300 KiB.
+
+One worker runs tests serially in a worktree and exits when its queue is empty. Repeated identical contents do not queue another run. Edits during a test keep the latest queued version. Success adds no test message to the agent. A failure or pause appears in `muninn status --short` and on the next supported prompt or session event, subject to deduplication and the context budget. Inspect `muninn auto status` for the last diagnostic. The host must allow background children.
+
+Changing the test, branch, relevant manifests, root lockfile, build or Cargo configuration invalidates the approval on recheck. Run a fresh trial and approve again. Set `MUNINN_AUTO=off` in the host to suppress new triggers. This is separate from `MUNINN_LEARN`. Read the [trust boundaries](../SECURITY.md) first.
+
 ## Run checks
 
 ```sh

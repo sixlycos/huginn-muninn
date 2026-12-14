@@ -1,3 +1,4 @@
+pub(crate) mod auto;
 mod book;
 mod discovery;
 mod learned;

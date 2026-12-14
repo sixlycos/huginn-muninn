@@ -39,9 +39,15 @@ If you grab a prebuilt binary from [releases](https://github.com/sixlycos/huginn
 
 > Run `muninn guide` once. Use it for the checks this task needs. Show me failures and anything left unverified. Leave IDE settings alone.
 
-Start with **`muninn init`** at your Git root. Muninn looks for tests, docs and configuration files that tend to change together in recent commits. It also checks GitHub Actions and project manifests for a first command to try. The preview writes nothing and runs no project commands. Review the suggestion before running it. The suggested `--receipt` option adds a one-line summary.
+Start with **`muninn init`** at your Git root. Muninn looks for tests, docs and configuration files that tend to change together in recent commits. It also checks GitHub Actions and project manifests for a first command to try. The preview writes nothing and runs no project commands. Review the suggestion before running it.
 
 Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155 tokens in `o200k_base`). [Claude Code, Codex and Antigravity hooks](./docs/ADE_SETUP.md) are optional.
+
+## Run a related test after edits
+
+In a trusted Rust checkout, `muninn auto list` shows which sources and tests changed together, how often and which command would run. In this repo, `muninn auto try crates/muninn-cli/src/memory.rs` runs the `learning` suite once. A passing trial shows a separate `muninn auto enable` command for you to approve.
+
+An existing edit hook can then run that test in the background when the source changes. Success stays quiet. Check `muninn auto status` or stop future runs with `muninn auto revoke crates/muninn-cli/src/memory.rs`. Ordinary editor saves do not trigger tests. See [permissions and limits](./docs/CLI.md#after-edit-tests).
 
 ## Parallel checks and trimmed logs
 

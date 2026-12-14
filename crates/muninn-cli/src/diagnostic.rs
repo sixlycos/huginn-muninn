@@ -256,6 +256,10 @@ impl Report {
         self.errors
     }
 
+    pub fn rust_passed(&self) -> Option<usize> {
+        self.suites.rust_passed()
+    }
+
     pub fn contradicts_success(&self) -> bool {
         self.errors != 0 || self.failed_test.is_some() || self.suites.contradicts_success()
     }
