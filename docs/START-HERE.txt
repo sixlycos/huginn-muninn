@@ -25,10 +25,28 @@ Use run --focus for checks. Omit --focus for data. A summary can omit details.
 项目快照需要新的 .html 文件名。报告含相对路径，分享前请先检查。
 Choose a new .html filename. Review relative paths before sharing the report.
 
-在 Git 根目录，run 与已启用的 Hook 自动沉淀经验。没有证据时会静默。
-只读预览用 muninn init。按需选择 --codex、--claude 或 --antigravity。
-The runner and optional hooks learn automatically. An empty recall is normal.
-Preview with muninn init. Hooks require --codex, --claude or --antigravity.
+在 Git 根目录运行 muninn init 查看建议。预览不会写文件或执行项目代码。
+Run muninn init at the Git root for a read-only preview of related checks.
+
+想在当前工作树接入 Codex，可运行 muninn init --codex-workflow，
+在 /hooks 审核三个项目 Hook 后新开会话。用 muninn receipt 看最近一轮回执。
+To opt in, run muninn init --codex-workflow, review the three project hooks
+in Codex /hooks and start a fresh session. Read the last turn with muninn receipt.
+
+在可信的 Rust 项目中，用 muninn auto list 查看依据和测试命令。
+把 SOURCE 换成列出的源码路径。先试跑，通过后再决定是否授权。
+In a trusted Rust project, review muninn auto list. Replace SOURCE with a
+listed source path. A successful trial lets you decide whether to enable it.
+
+    muninn auto try SOURCE       # 单次试跑 / run once
+    muninn auto enable SOURCE    # 授权后续编辑触发 / approve future runs
+    muninn auto receipt          # 查看执行记录 / review recent runs
+    muninn auto revoke SOURCE    # 撤销这项授权 / stop future runs
+
+其他接入选项有 --claude、--antigravity 和完整记录模式 --codex。
+Other integrations include --claude, --antigravity and full recording with --codex.
+避免在同一工作树里重复启用两套 Codex Hook。
+Choose one Codex integration per worktree to avoid duplicate handlers.
 
 兼容项目可复用已验证的标准命令、错误码、常见类型和抽象改法。源码留在本地。
 Compatible projects can reuse confirmed checks, error codes, common type pairs

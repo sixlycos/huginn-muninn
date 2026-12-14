@@ -25,7 +25,7 @@ After two independent verified runs of the same fix for `E0308` (`&str → Strin
 
 The demo runs two real local commands side by side, then simulates IDE events in temporary repos to show cross-repo recall. Add `--html target/replay.html` for an interactive replay.
 
-Check [releases](https://github.com/sixlycos/huginn-muninn/releases) to see whether a Windows zip includes `OPEN-ME.html`. If it does, unzip and double-click it. Otherwise build from source with [Setup](./docs/ADE_SETUP.md).
+On Windows x64, download `muninn-windows-x86_64.zip` from the [latest release](https://github.com/sixlycos/huginn-muninn/releases/latest). Verify the ZIP against `SHA256SUMS.txt`, extract it and open `OPEN-ME.html` for the offline demo. The same release includes standalone binaries for macOS and Linux.
 
 ## Install and hand it to your agent
 
@@ -45,7 +45,7 @@ Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155
 
 ## Let Codex handle routine checks
 
-Run `muninn init` at the Git root to preview the project. To opt in for this worktree, run `muninn init --codex-workflow` and review the three project handlers in Codex `/hooks`. Keep the generated `.codex/hooks.json` local. It contains an absolute executable path.
+Run `muninn init` at the Git root to preview the project. To opt in for this worktree, run `muninn init --codex-workflow` and review the three project handlers in Codex `/hooks`. Start a fresh Codex session if the current one hasn't picked up the hooks. Keep the generated `.codex/hooks.json` local. It contains an absolute executable path.
 
 Huginn runs recognized checks such as `cargo test --workspace --locked` once when Codex requests them. On success the tool returns the exit status with no log. Failures and inconclusive checks keep their diagnostics. Muninn listens for successful local patches and runs only the tests you approve below. The project handlers create no undo snapshots.
 

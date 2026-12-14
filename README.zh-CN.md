@@ -25,7 +25,7 @@ cargo run -q --locked -- demo
 
 演示先并行执行两条真实的本地命令，再用临时仓库里的模拟 IDE 事件展示跨仓库提示。加 `--html target/replay.html` 可生成交互式回放页。
 
-想免编译体验，请先在 [releases](https://github.com/sixlycos/huginn-muninn/releases) 确认对应版本是否包含 `OPEN-ME.html`。如果包含，Windows 解压便携包后双击即可打开。当前源码功能可按[安装配置](./docs/ADE_SETUP.md)本地编译。
+在 Windows x64 上，从[最新发布页](https://github.com/sixlycos/huginn-muninn/releases/latest)下载 `muninn-windows-x86_64.zip`。对照 `SHA256SUMS.txt` 校验后解压，双击 `OPEN-ME.html` 即可离线体验。同一页面也提供 macOS 和 Linux 的独立程序。
 
 ## 安装并交给 Agent
 
@@ -45,7 +45,7 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 ## 让 Codex 接手日常检查
 
-在 Git 根目录运行 `muninn init` 预览。想在当前工作树启用时，运行 `muninn init --codex-workflow`，再到 Codex 的 `/hooks` 审核三个项目处理器。`.codex/hooks.json` 含本机程序的绝对路径，请保留在本地。
+在 Git 根目录运行 `muninn init` 预览。想在当前工作树启用时，运行 `muninn init --codex-workflow`，再到 Codex 的 `/hooks` 审核三个项目处理器。如果当前会话尚未加载新 Hook，请新开一个 Codex 会话。`.codex/hooks.json` 含本机程序的绝对路径，请保留在本地。
 
 Codex 发起 `cargo test --workspace --locked` 这类能在项目清单中核对的检查时，福金接手执行一次。成功时只保留退出状态，失败或没有测到用例时留下诊断。雾尼只在本地补丁成功后触发下方已授权的测试。这套项目接入不会保存撤销快照。
 

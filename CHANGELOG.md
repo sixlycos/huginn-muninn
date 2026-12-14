@@ -1,13 +1,16 @@
 # Changelog
 
-## Unreleased
+## [4.0.0] - 2026-12-14
 
+- The executable is now `muninn`. Source builds still include the transitional `cm` alias in 4.0. Update scripts before 4.1. The standalone release downloads use the new name.
+- `muninn init` previews related files, tests and CI checks from existing Git history and manifests. The preview runs no project code and writes no files.
+- `muninn auto list` shows the evidence for a related Cargo test. Run it once with `auto try`, approve it with `auto enable` and stop it with `auto revoke`. Approvals are local to one worktree.
+- `muninn auto receipt` reports recorded Cargo runs, merged edits, reused passes and pending checks. Fast edits to the same test share a 500 ms quiet period.
 - `muninn init --codex-workflow` registers three project hooks for focused checks, approved tests after local patches and a turn receipt. Read the latest recorded turn with `muninn receipt [--json]`.
 - Codex recording hooks filter private, ignored, linked and nonlocal targets before taking snapshots. Denials now use the nested permission fields accepted by Codex.
 - `muninn run --focus` distills long logs into diagnostics and test counts. `--flow` chains parallel groups and reports skipped steps. In combination, the flags also stop on recognized empty tests or failures masked by a zero exit.
 - Rust and TypeScript checks can learn a verified edit from a single diagnostic, source change and passing retry. Repeated type-specific fixes become reusable in compatible local projects. A pending direct check can appear in the next worktree handoff for up to one hour.
 - `muninn guide` prints the portable agent skill. `demo --html` and `recall --html` create offline replays for examples and local project evidence. Windows ZIPs include `OPEN-ME.html`.
-
 - IDE hooks and `muninn run` now learn repeated verification commands automatically. Hooks also link compiler recoveries and frequently paired tests. Inspect with `recall --auto`. Set `MUNINN_LEARN=project` to prevent automatic cross-project reuse or `off` to disable learning and retrieval.
 - Added `muninn run` for bounded parallel execution with ordered results, JSON and per-command output budgets.
 - Added named project and shared facts with `remember`, `recall` and `archive`. Prompt hooks can deliver one relevant active fact within the existing handoff budget.
