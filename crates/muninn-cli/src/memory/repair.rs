@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::book::Book;
 use super::learned::{code_matches, source_path};
-use super::recipe::{recognize, Recipe};
+use super::recipe::Recipe;
 use crate::diagnostic::{known_types, Issue};
 
 const HOUR: i64 = 3_600_000;
@@ -53,7 +53,7 @@ pub(super) struct Attempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     started: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    command: Option<String>,
+    direct_scope: Option<String>,
 }
 
 pub(super) enum Verification<'a> {
@@ -139,10 +139,16 @@ fn read_source(root: &Path, path: &str) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_FILE as usize).then_some(bytes)
 }
 
-pub(super) fn key(repo: &GitRepoPaths, recipe: &Recipe, session: Option<&str>) -> String {
+fn scope(repo: &GitRepoPaths) -> String {
     let (head, branch) = read_head_and_branch(repo);
     let git_dir = std::path::absolute(&repo.git_dir).unwrap_or_else(|_| repo.git_dir.clone());
-    let input = (git_dir, head, branch, &recipe.command, session);
+    blake3::hash(&serde_json::to_vec(&(git_dir, head, branch)).unwrap_or_default())
+        .to_hex()
+        .to_string()
+}
+
+pub(super) fn key(repo: &GitRepoPaths, recipe: &Recipe, session: Option<&str>) -> String {
+    let input = (scope(repo), &recipe.command, session);
     blake3::hash(&serde_json::to_vec(&input).unwrap_or_default())
         .to_hex()
         .to_string()
@@ -150,14 +156,16 @@ pub(super) fn key(repo: &GitRepoPaths, recipe: &Recipe, session: Option<&str>) -
 
 impl Attempt {
     pub fn capture(
-        root: &Path,
+        repo: &GitRepoPaths,
         recipe: &Recipe,
         issue: &Issue,
         exit: i32,
         at: i64,
         direct: bool,
     ) -> Option<Self> {
+        let root = &repo.repo_top;
         if !code_matches(&issue.code, recipe)
+            || issue.types.as_deref().is_some_and(|s| !known_types(s))
             || (issue.line == 0) != (issue.column == 0)
             || exit == 0
             || !matches!(
@@ -183,7 +191,7 @@ impl Attempt {
             at,
             digest: blake3::hash(&bytes).to_hex().to_string(),
             started: None,
-            command: direct.then(|| recipe.command.clone()),
+            direct_scope: direct.then(|| scope(repo)),
         })
     }
 
@@ -191,14 +199,14 @@ impl Attempt {
     pub fn handoff(repo: &GitRepoPaths) -> Option<String> {
         let book = Book::load(&repo.common_git_dir.join("muninn/memory")).ok()?;
         let now = chrono::Utc::now().timestamp_millis();
+        let here = scope(repo);
         let mut pending: Vec<_> = book
             .attempts
-            .iter()
-            .filter(|(_, a)| a.command.is_some() && a.live(now))
+            .values()
+            .filter(|a| a.direct_scope.as_ref() == Some(&here) && a.live(now))
             .collect();
-        pending.sort_by_key(|(_, a)| std::cmp::Reverse(a.at));
-        pending.into_iter().find_map(|(id, a)| {
-            let recipe = recognize(a.command.as_ref()?, &repo.repo_top)?;
+        pending.sort_by_key(|a| std::cmp::Reverse(a.at));
+        pending.into_iter().find_map(|a| {
             let Issue {
                 code,
                 path,
@@ -206,8 +214,9 @@ impl Attempt {
                 column,
                 ..
             } = &a.issue;
-            if *id != key(repo, &recipe, None)
-                || !code_matches(code, &recipe)
+            let digits = code.strip_prefix("TS").or_else(|| code.strip_prefix('E'))?;
+            if digits.len() != 4
+                || !digits.bytes().all(|n| n.is_ascii_digit())
                 || *line == 0
                 || *column == 0
             {
@@ -219,10 +228,7 @@ impl Attempt {
             } else {
                 "changed, unverified"
             };
-            let hint = format!(
-                "[{state}] {code} {path}:{line}:{column} | {}",
-                recipe.command
-            );
+            let hint = format!("[{state}] {code} {path}:{line}:{column}");
             (hint.chars().count() <= 120).then_some(hint)
         })
     }
@@ -294,7 +300,7 @@ impl Attempt {
             Verification::Shell(call) => self
                 .started
                 .as_ref()
-                .map_or(self.command.is_none(), |stamp| {
+                .map_or(self.direct_scope.is_none(), |stamp| {
                     *stamp == self.stamp(&digest, call)
                 }),
             Verification::Run(stamp) => stamp? == self.stamp(&digest, ""),

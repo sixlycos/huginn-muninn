@@ -6,7 +6,7 @@
 muninn status --json [--path <worktree>]
 ```
 
-- 状态查询只读当前工作树、同仓工作树及其账本。自动学习启用时还会读 `<common-git-dir>/muninn/memory/learned.json` 和相关源文件。查询不改账本、送达标记或 Git 对象。
+- 状态查询只读当前工作树、同仓工作树及其账本。自动学习启用时还会读 `<common-git-dir>/muninn/memory/learned-v2.json` 和相关源文件。查询不改账本、送达标记或 Git 对象。
 - **零编造原则**：全部字段均来自当前 worktree 的真实账本与实时比对；不再输出任何无来源的估算指标（如 `saved_prompt_tokens`、`daemon_online`、`retired_prompt_cards`、`total_spinal_hits`）。
 
 ---
@@ -32,7 +32,7 @@ muninn status --json [--path <worktree>]
 
 ### 待复查诊断
 
-`muninn status --short` 和 `blackbox_preview` 可以显示过去一小时内、同一工作树、分支和 HEAD 上最近一次仍待处理的直接检查。例子中的 `[changed, unverified] E0308 src/lib.rs:2:5 | cargo check` 表示文件已经变化，还没有同一检查通过的证据。内容未变时标为 `[last failure]`。它不增加 `open_failures` 的数量。后者来自独立的 IDE 失败账本。
+`muninn status --short` 和 `blackbox_preview` 可以显示过去一小时内、同一工作树、分支和 HEAD 上最近一次仍待处理的直接检查。例子中的 `[changed, unverified] E0308 src/lib.rs:2:5` 表示文件已经变化，还没有同一检查通过的证据。内容未变时标为 `[last failure]`。它不增加 `open_failures` 的数量。后者来自独立的 IDE 失败账本。
 
 ## 嵌套结构
 
@@ -48,12 +48,18 @@ muninn status --json [--path <worktree>]
 ```
 
 ### `OpenFailureStatus`
+
+0.5.0 起，兼容字段 `command` 仅含固定类别标签，`stderr_tail` 始终为空。新增 `kind` 可取 `cargo_check`、`cargo_build`、`cargo_test`、`javascript_build`、`javascript_test` 或 `shell`。`diagnostic_code` 是错误码或 `null`。`location` 是含 `path`、`line`、`column` 的对象，无法可靠确认时为 `null`。仅凭退出码无法判断未知命令是否发生同一错误，缺少可靠位置时只记最近一次。
+
 ```json
 {
-  "command": "npm test",
+  "kind": "javascript_test",
+  "diagnostic_code": null,
+  "location": null,
+  "command": "JavaScript tests",
   "exit_code": 1,
   "occurrences": 2,
-  "stderr_tail": ["Error: expected 2 got 1"],
+  "stderr_tail": [],
   "harness": "claude",
   "at": 1765450010
 }
@@ -104,13 +110,13 @@ muninn status --json [--path <worktree>]
 ```json
 {
   "schema_version": 1,
-  "version": "4.0.0",
+  "version": "0.5.0",
   "updated_at": 1765450050,
   "workspace_path": "/workspace/demo-repo",
   "is_git_repo": true,
   "branch": "main",
   "worktree_name": "demo-repo",
-  "blackbox_preview": "[Muninn Workspace State]\n- Ext `src/app.ts` L1-2: // external rule\n- Fail(2x) `npm test`: Error: expected 2 got 1",
+  "blackbox_preview": "[Muninn Workspace State]\n- Ext `src/app.ts` L1-2: // external rule\n- Fail(2x) JavaScript tests (exit 1)",
   "external_changes": [
     {
       "path": "src/app.ts",
@@ -122,10 +128,13 @@ muninn status --json [--path <worktree>]
   ],
   "open_failures": [
     {
-      "command": "npm test",
+      "kind": "javascript_test",
+      "diagnostic_code": null,
+      "location": null,
+      "command": "JavaScript tests",
       "exit_code": 1,
       "occurrences": 2,
-      "stderr_tail": ["Error: expected 2 got 1"],
+      "stderr_tail": [],
       "harness": "claude",
       "at": 1765450010
     }

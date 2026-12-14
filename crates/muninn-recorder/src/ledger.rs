@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -630,26 +630,54 @@ pub fn check_and_record_dedupe(
 }
 
 // ============================================================================
-// 4. Phase 3-ready worktree ledgers (failures.json, delivered.json, reverts.json)
+// 4. Worktree failure, delivery and revert ledgers
 // ============================================================================
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    CargoCheck,
+    CargoBuild,
+    CargoTest,
+    #[serde(rename = "javascript_build")]
+    JavaScriptBuild,
+    #[serde(rename = "javascript_test")]
+    JavaScriptTest,
+    Shell,
+}
+
+impl FailureKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CargoCheck => "Rust check",
+            Self::CargoBuild => "Rust build",
+            Self::CargoTest => "Rust tests",
+            Self::JavaScriptBuild => "JavaScript build",
+            Self::JavaScriptTest => "JavaScript tests",
+            Self::Shell => "Shell failure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+pub struct FailureLocation {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FailureRecord {
-    pub command: String,
+    pub kind: FailureKind,
     pub exit_code: i32,
-    pub signature_hash: String,
-    pub stderr_tail: Vec<String>,
+    pub diagnostic_code: Option<String>,
+    pub location: Option<FailureLocation>,
     pub occurrences: u32,
-    #[serde(default)]
-    pub recent_ats: Vec<i64>,
-    #[serde(default)]
-    pub mentioned_file_hashes: BTreeMap<String, String>,
-    #[serde(default)]
-    pub harness: String,
-    #[serde(default)]
-    pub session_id: String,
-    pub first_at: i64,
-    pub at: i64,
+    pub(crate) recent_ats: Vec<i64>,
+    pub(crate) source_modified_ns: Option<u64>,
+    pub(crate) harness: String,
+    pub(crate) session_hash: String,
+    pub(crate) at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -660,18 +688,34 @@ pub struct FailuresLedger {
 
 impl FailuresLedger {
     pub fn path(repo: &GitRepoPaths) -> PathBuf {
-        muninn_dir(repo).join("failures.json")
+        // Keep legacy failures.json outside all reads, writes, and migration.
+        muninn_dir(repo).join("failure-signals-v1.json")
     }
 
     pub fn load(repo: &GitRepoPaths) -> Self {
         load_json_or_default(&Self::path(repo))
     }
 
-    pub fn save(&mut self, repo: &GitRepoPaths) -> Result<()> {
-        let p = Self::path(repo);
-        save_json_evicted(&p, self, |ledger, count| {
-            evict_oldest_from_map(&mut ledger.entries, count, |v| v.at)
-        })
+    pub(crate) fn update<T>(
+        repo: &GitRepoPaths,
+        edit: impl FnOnce(&mut Self) -> (T, bool),
+    ) -> Result<T> {
+        let path = Self::path(repo);
+        fs::create_dir_all(muninn_dir(repo))?;
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.with_extension("lock"))?;
+        lock.lock()?;
+        let mut ledger = Self::load(repo);
+        let (output, changed) = edit(&mut ledger);
+        if changed {
+            save_json_evicted(&path, &mut ledger, |ledger, count| {
+                evict_oldest_from_map(&mut ledger.entries, count, |v| v.at)
+            })?;
+        }
+        Ok(output)
     }
 }
 

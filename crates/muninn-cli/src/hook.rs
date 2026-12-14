@@ -193,12 +193,12 @@ fn resolve_session_key(ev: &NormalizedEvent) -> String {
 
 fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
     if let Some(repo) = discover_git_repo(dir) {
-        return repo.git_dir.join("muninn").join("agy_feedback.txt");
+        return repo.git_dir.join("muninn").join("agy_feedback-v1.txt");
     }
     let tag = &blake3::hash(canon_path(dir).as_bytes()).to_hex()[..16];
     cm_home
         .join("state")
-        .join(format!("agy_feedback_{tag}.txt"))
+        .join(format!("agy_feedback-v1_{tag}.txt"))
 }
 
 fn should_deliver(state_path: &Path, session_key: &str, content_hash: &str) -> bool {
@@ -282,6 +282,92 @@ fn group_targets_by_repo(
 fn event_args_hash(ev: &NormalizedEvent) -> String {
     let raw = format!("{}|{}", ev.tool_name, ev.tool_args);
     blake3::hash(raw.as_bytes()).to_hex().to_string()
+}
+
+fn is_duplicate_shell_failure(
+    repo: &GitRepoPaths,
+    ev: &NormalizedEvent,
+    session_key: &str,
+    command: &str,
+    exit: i32,
+) -> bool {
+    let id = ev
+        .tool_use_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|id| blake3::hash(id.as_bytes()).to_hex());
+    // ID-less deliveries get the short dedupe window. Use only the check
+    // category and exit status, never a fingerprint of the raw arguments.
+    let kind = muninn_recorder::signals::classify_check(command);
+    let fallback = format!("{}|{}|{exit}", ev.harness.as_str(), kind.label());
+    let session = blake3::hash(session_key.as_bytes()).to_hex();
+    check_and_record_dedupe(
+        repo,
+        ev.harness.as_str(),
+        session.as_str(),
+        "StructuredShellFailure",
+        id.as_ref().map(|id| id.as_str()),
+        &fallback,
+        Utc::now().timestamp_millis(),
+    )
+    .unwrap_or(false)
+}
+
+fn shell_command_in_worktree_root(ev: &NormalizedEvent, cwd: &Path, repo: &GitRepoPaths) -> bool {
+    cwd == repo.repo_top
+        && [
+            "cwd",
+            "Cwd",
+            "workdir",
+            "working_directory",
+            "WorkingDirectory",
+        ]
+        .iter()
+        .all(|key| {
+            ev.tool_args
+                .get(*key)
+                .and_then(Value::as_str)
+                .is_none_or(|dir| dir == "." || Path::new(dir) == repo.repo_top)
+        })
+}
+
+fn shell_failure_warning(
+    repo: &GitRepoPaths,
+    ev: &NormalizedEvent,
+    session_key: &str,
+    whole_worktree_command: &str,
+    exit_code: i32,
+    output: &str,
+) -> Option<String> {
+    let mut scan = crate::diagnostic::Scan::default();
+    scan.push(output.as_bytes());
+    let report = scan.finish();
+    let evidence = report
+        .issue
+        .as_ref()
+        .filter(|_| report.error_count() == 1)
+        .map(|issue| {
+            (
+                issue.code.as_str(),
+                if whole_worktree_command.is_empty() {
+                    ""
+                } else {
+                    issue.path.as_str()
+                },
+                issue.line,
+                issue.column,
+            )
+        });
+    record_shell_failure(
+        repo,
+        ev.harness.as_str(),
+        session_key,
+        whole_worktree_command,
+        exit_code,
+        evidence,
+        Utc::now().timestamp(),
+    )
 }
 
 /// Full adapter entry point returning JSON stdout + optional stderr + exit code.
@@ -433,58 +519,44 @@ pub fn handle_hook_command_full(
                             remembered.as_deref(),
                         ));
                     }
-                    let now_ts = Utc::now().timestamp();
-                    let now_ms = Utc::now().timestamp_millis();
-                    let args_hash = event_args_hash(&ev);
+                    let at_worktree_root = shell_command_in_worktree_root(&ev, &cwd, &repo);
                     match ev.harness {
                         HarnessKind::Claude => {
-                            if ev.error.is_none() {
+                            if at_worktree_root && ev.error.is_none() {
                                 clear_shell_failure_on_success(&repo, &cmd);
                             }
                         }
                         HarnessKind::Antigravity => {
-                            let agy_failure: Option<(i32, String)> =
-                                if let Some(err_text) = ev.error.as_deref() {
-                                    Some((1, err_text.to_string()))
-                                } else if let Some((code, body)) =
-                                    ev.tool_response.as_str().and_then(parse_agy_command_result)
-                                {
-                                    if code != 0 {
-                                        let detail = if body.is_empty() {
-                                            format!("Command exited with code {code}.")
-                                        } else {
-                                            body.to_string()
-                                        };
-                                        Some((code, detail))
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    return HookResponse::ok(format_post_tool_context(
-                                        ev.harness, None,
-                                    ));
-                                };
-
-                            if let Some((exit_code, err_text)) = agy_failure {
-                                let is_dup = check_and_record_dedupe(
+                            let outcome =
+                                ev.tool_response.as_str().and_then(parse_agy_command_result);
+                            let failure = ev
+                                .error
+                                .as_deref()
+                                .map(|err| {
+                                    (
+                                        outcome
+                                            .filter(|(code, _)| *code != 0)
+                                            .map_or(1, |(code, _)| code),
+                                        err,
+                                    )
+                                })
+                                .or_else(|| outcome.filter(|(code, _)| *code != 0));
+                            if let Some((exit_code, output)) = failure {
+                                let command = if at_worktree_root { &cmd } else { "" };
+                                if !is_duplicate_shell_failure(
                                     &repo,
-                                    ev.harness.as_str(),
+                                    &ev,
                                     &session_key,
-                                    "PostToolUseFailure",
-                                    ev.tool_use_id.as_deref(),
-                                    &args_hash,
-                                    now_ms,
-                                )
-                                .unwrap_or(false);
-                                if !is_dup {
-                                    if let Some(warn) = record_shell_failure(
+                                    command,
+                                    exit_code,
+                                ) {
+                                    if let Some(warn) = shell_failure_warning(
                                         &repo,
-                                        ev.harness.as_str(),
+                                        &ev,
                                         &session_key,
-                                        &cmd,
+                                        command,
                                         exit_code,
-                                        &err_text,
-                                        now_ts,
+                                        output,
                                     )
                                     .or(remembered)
                                     {
@@ -492,7 +564,7 @@ pub fn handle_hook_command_full(
                                         let _ = atomic_write(&fb_path, warn.as_bytes());
                                     }
                                 }
-                            } else {
+                            } else if at_worktree_root && outcome.is_some() {
                                 clear_shell_failure_on_success(&repo, &cmd);
                             }
                         }
@@ -761,38 +833,21 @@ pub fn handle_hook_command_full(
             };
 
             let session_key = resolve_session_key(&ev);
-            let args_hash = event_args_hash(&ev);
-            let now_ms = Utc::now().timestamp_millis();
-            let now_ts = Utc::now().timestamp();
-
-            let is_dup = check_and_record_dedupe(
-                &repo,
-                ev.harness.as_str(),
-                &session_key,
-                "PostToolUseFailure",
-                ev.tool_use_id.as_deref(),
-                &args_hash,
-                now_ms,
-            )
-            .unwrap_or(false);
-            if is_dup {
+            let err_text = ev.error.as_deref().unwrap_or("");
+            let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
+            let command = if shell_command_in_worktree_root(&ev, &cwd, &repo) {
+                &cmd
+            } else {
+                ""
+            };
+            if is_duplicate_shell_failure(&repo, &ev, &session_key, command, exit_code) {
                 return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             }
-
-            let err_text = ev.error.as_deref().unwrap_or("");
             let remembered = (cwd == repo.repo_top)
                 .then(|| memory::observe_shell(&repo, cm_home, &ev, &cmd))
                 .flatten();
-            let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
-            let warning = record_shell_failure(
-                &repo,
-                ev.harness.as_str(),
-                &session_key,
-                &cmd,
-                exit_code,
-                err_text,
-                now_ts,
-            );
+            let warning =
+                shell_failure_warning(&repo, &ev, &session_key, command, exit_code, err_text);
             HookResponse::ok(format_post_tool_failure_context(
                 ev.harness,
                 warning.as_deref().or_else(|| {
@@ -926,7 +981,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
-    use super::{handle_hook_command, parse_hook_stdin_bytes};
+    use super::{discover_git_repo, handle_hook_command, parse_hook_stdin_bytes, Utc};
 
     fn init_git_repo(dir: &Path) {
         let run = |args: &[&str]| {
@@ -1324,6 +1379,11 @@ mod tests {
         init_git_repo(repo_x.path());
         init_git_repo(repo_y.path());
 
+        let old_feedback = repo_x.path().join(".git/muninn/agy_feedback.txt");
+        fs::create_dir_all(old_feedback.parent().unwrap()).unwrap();
+        let old_reminder = b"OLD_FEEDBACK_SENTINEL";
+        fs::write(&old_feedback, old_reminder).unwrap();
+
         let db_x = repo_x.path().join("db.py");
         let bad_py = "import os\nos.replace('a.tmp', 'index.sqlite')\n";
         fs::write(&db_x, bad_py).unwrap();
@@ -1348,10 +1408,7 @@ mod tests {
             cm_home.path(),
         );
 
-        assert!(
-            repo_x.path().join(".git/muninn/agy_feedback.txt").is_file(),
-            "AGY feedback must be stored under repo X's `<git-dir>/muninn/agy_feedback.txt`"
-        );
+        assert_eq!(fs::read(&old_feedback).unwrap(), old_reminder);
 
         // PreInvocation in repo Y MUST NOT receive repo X's feedback!
         let pre_inv_y = json!({
@@ -1394,6 +1451,8 @@ mod tests {
                 .contains("win-sqlite-no-os-replace"),
             "Repo X must receive its own AGY feedback, got: {resp_x}"
         );
+        assert!(!resp_x.to_string().contains("OLD_FEEDBACK_SENTINEL"));
+        assert_eq!(fs::read(&old_feedback).unwrap(), old_reminder);
     }
 
     #[test]
@@ -2165,6 +2224,32 @@ mod tests {
     }
 
     #[test]
+    fn idless_repeated_delivery_does_not_trigger_a_retry_warning() {
+        let home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+        let msg = json!({"session_id":"idless", "cwd":ws.path(),
+            "hook_event_name":"PostToolUseFailure","tool_name":"Bash",
+            "tool_input":{"command":"cargo test"}, "error":"Exit code 101\nnot logged"})
+        .to_string();
+        for _ in 0..3 {
+            assert_eq!(
+                handle_hook_command(
+                    "claude",
+                    "PostToolUseFailure",
+                    msg.as_bytes(),
+                    ws.path(),
+                    home.path()
+                ),
+                json!({})
+            );
+        }
+        let repo = muninn_recorder::git_store::discover_git_repo(ws.path()).unwrap();
+        let ledger = muninn_recorder::ledger::FailuresLedger::load(&repo);
+        assert_eq!(ledger.entries.values().next().unwrap().occurrences, 1);
+    }
+
+    #[test]
     fn phase3_e2e_shell_failures_respect_harness_scope_and_interrupt_filter() {
         let cm_home = TempDir::new().unwrap();
         let ws = TempDir::new().unwrap();
@@ -2247,6 +2332,16 @@ mod tests {
             1,
             "Codex must neither capture nor clear shell failures"
         );
+        assert_eq!(
+            muninn_recorder::ledger::FailuresLedger::load(&repo)
+                .entries
+                .values()
+                .next()
+                .unwrap()
+                .diagnostic_code
+                .as_deref(),
+            Some("E0425")
+        );
 
         // 4. Claude PostToolUse(PowerShell) success DOES clear the failure
         let claude_ok = json!({
@@ -2267,6 +2362,116 @@ mod tests {
         assert!(muninn_recorder::ledger::FailuresLedger::load(&repo)
             .entries
             .is_empty());
+    }
+
+    #[test]
+    fn shell_failures_isolate_legacy_and_keep_only_structured_evidence_across_sessions() {
+        use muninn_recorder::ledger::FailuresLedger;
+        use muninn_recorder::signals::collect_worktree_status;
+
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let dir = repo.git_dir.join("muninn");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            ws.path().join("test.rs"),
+            "fn fixture() {}
+",
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["add", "--", "test.rs"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-qm", "track test source"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success());
+        let old_path = dir.join("failures.json");
+        let old = json!({"entries": {
+            "LEGACY_SENTINEL": {
+                "command": "LEGACY_SENTINEL",
+                "exit_code": 101,
+                "signature_hash": "legacy",
+                "stderr_tail": ["LEGACY_SENTINEL"],
+                "occurrences": 9,
+                "session_id": "old-session",
+                "first_at": Utc::now().timestamp(),
+                "at": Utc::now().timestamp()
+            }
+        }})
+        .to_string();
+        fs::write(&old_path, &old).unwrap();
+
+        let failure = json!({
+            "session_id": "first-session-marker",
+            "cwd": ws.path(),
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "Bash",
+            "tool_use_id": "tool-id-fixture",
+            "tool_input": {"command": "cargo test -- COMMAND_SENTINEL"},
+            "error": "Exit code 101
+error[E0308]: OUTPUT_SENTINEL
+ --> test.rs:1:4
+ left: ASSERTION_SENTINEL
+ right: BUSINESS_SENTINEL"
+        });
+        let raw = failure.to_string();
+        for _ in 0..2 {
+            let response = handle_hook_command(
+                "claude",
+                "PostToolUseFailure",
+                raw.as_bytes(),
+                ws.path(),
+                cm_home.path(),
+            );
+            assert_eq!(response, json!({}));
+        }
+        let ledger = FailuresLedger::load(&repo);
+        let [rec] = ledger.entries.values().collect::<Vec<_>>()[..] else {
+            panic!("expected one new failure");
+        };
+        assert_eq!(rec.occurrences, 1);
+        assert_eq!(rec.diagnostic_code.as_deref(), Some("E0308"));
+        assert_eq!(rec.location.as_ref().unwrap().path, "test.rs");
+
+        let next = json!({
+            "session_id": "second-session",
+            "cwd": ws.path(),
+            "hook_event_name": "SessionStart"
+        });
+        let handoff = handle_hook_command(
+            "claude",
+            "SessionStart",
+            next.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        )
+        .to_string();
+        assert!(handoff.contains("Fail(1x) Shell failure (exit 101) E0308 test.rs:1:4"));
+        let status = collect_worktree_status(&repo, "test", Utc::now().timestamp());
+        assert_eq!(status.open_failures.len(), 1);
+        let persisted = fs::read_to_string(FailuresLedger::path(&repo)).unwrap();
+        let status = serde_json::to_string(&status).unwrap();
+        for text in [&persisted, &handoff, &status] {
+            for marker in [
+                "LEGACY_SENTINEL",
+                "COMMAND_SENTINEL",
+                "OUTPUT_SENTINEL",
+                "ASSERTION_SENTINEL",
+                "BUSINESS_SENTINEL",
+                "first-session-marker",
+            ] {
+                assert!(!text.contains(marker), "{marker} leaked");
+            }
+        }
+        assert_eq!(fs::read_to_string(&old_path).unwrap(), old);
     }
 
     #[test]
@@ -2461,7 +2666,7 @@ mod tests {
         let rec = failures.entries.values().next().unwrap();
         assert_eq!(rec.exit_code, 1);
 
-        // Subsequent AGY PostToolUse(run_command) with `Command exited with code 0.` clears failure
+        // A generic command has no safe identity for clearing a failure.
         let agy_cmd_ok = agy_cmd_fail
             .replace("Command exited with code 1.", "Command exited with code 0.")
             .replace("call_10569081333276831954", "call_10569081333276831955");
@@ -2472,11 +2677,12 @@ mod tests {
             ws.path(),
             cm_home.path(),
         );
-        assert!(
+        assert_eq!(
             muninn_recorder::ledger::FailuresLedger::load(&repo)
                 .entries
-                .is_empty(),
-            "AGY PostToolUse(run_command) with code 0 must clear recorded shell failure"
+                .len(),
+            1,
+            "a generic success must not clear unrelated failures"
         );
     }
 

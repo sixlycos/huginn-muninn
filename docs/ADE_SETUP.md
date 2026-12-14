@@ -1,9 +1,9 @@
-# Harness & Orca Setup Guide (`muninn` v4.0)
+# Harness & Orca Setup Guide (`muninn` v0.5.0)
 
 `muninn` is a single native Rust executable (`0` Python, `0` Node daemon, `0` resident MCP) focused on **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY CLI)**, and **Orca**. Every integration below is **100% opt-in**, offline at runtime, and reversible in one command.
 
 > **Read-only preview first.** Running `muninn init` with no flags modifies **0 files**. It looks for [related files and a first check](./CLI.md#first-check), then lists your project layout and available integrations. No suggested check runs during setup.
-> **Legacy `cm` alias**: `cm` remains available as a transitional alias in v4.0 (printing `cm is renamed to muninn; this alias will be removed in v4.1` on stderr). Legacy `~/.cm/rules.toml` and `.cm/rules.toml` are still read without auto-migration (`muninn doctor` prints a migration hint when found).
+> **Legacy `cm` alias**: `cm` remains a transitional alias in source builds and prints `cm is now muninn. Please update your scripts.` on stderr. Legacy `~/.cm/rules.toml` and `.cm/rules.toml` are still read without auto-migration (`muninn doctor` prints a migration hint when found).
 
 ---
 
@@ -22,6 +22,17 @@ muninn doctor
 The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64`, `muninn-windows-x86_64.exe` and a Windows ZIP. Choose a [release](https://github.com/sixlycos/huginn-muninn/releases) with the features you need. Verify its checksum against `SHA256SUMS.txt`. Rename a standalone binary to `muninn` or `muninn.exe` before placing it on PATH.
 
 On Windows, extract the ZIP and open `OPEN-ME.html`. The replay runs offline and needs no installation. Try `.\muninn.exe demo` and `.\muninn.exe guide` in PowerShell. In a checkout, `cargo run --quiet --locked --bin muninn -- demo` works without installation.
+
+### Upgrading from 4.x
+
+0.5.0 resets version numbering. A numeric version comparison can still prefer 4.0.0. Choose the exact build and check `muninn --version` after installation. Keep a copy of the previous binary or use the [4.0.0 release](https://github.com/sixlycos/huginn-muninn/releases/tag/v4.0.0).
+
+1. Pause edits and new automatic triggers in each host with `MUNINN_AUTO=off`. Existing workers keep their environment. Wait for queued and running tests to finish and workers to exit before replacing the executable used by hooks.
+2. Replace the binary at its existing path, then check `muninn --version`, `muninn doctor` and `muninn auto status` in each worktree. Leave personal helpers and hooks in place.
+3. Use `muninn auto list` to review candidates. In a trusted worktree, `muninn auto try SOURCE` runs once. A passing trial can be followed by `muninn auto enable SOURCE` only with explicit approval. Resume triggers only for approved work. Manual tests remain available.
+4. To roll back, pause and drain again. Restore the saved binary, check its version and inspect its old grants before resuming. Old automatic grants and old failure text can become visible again. Neither version synchronizes new records back to the other.
+
+New failure records and automatic approvals use [separate local stores](../SECURITY.md). Legacy files stay in place. Handwritten facts, project rules and independently verified repair facts remain usable. Unfinished checks are not carried across the switch.
 
 ### Use with any local coding agent
 

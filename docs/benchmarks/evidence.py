@@ -54,28 +54,77 @@ def execute(args, cwd, env, expected=0):
     return r.stdout.decode()
 
 
-def batch(commands, cwd, env, limit, focus=False, expected=0):
-    args = [EXE, "run", "--json", "--limit", str(limit)]
+def invocation(commands, limit, focus=False, binary=EXE, as_json=True):
+    args = [binary, "run", "--limit", str(limit)]
+    if as_json:
+        args.append("--json")
     if focus:
         args.append("--focus")
     for i, cmd in enumerate(commands):
         args.extend(["--" if i == 0 else ":::", *cmd])
+    return args
+
+
+def results(commands, cwd, env, limit, focus=False, expected=0, binary=EXE):
+    args = invocation(commands, limit, focus, binary)
     rows = json.loads(execute(args, cwd, env, expected))["results"]
     if len(rows) != len(commands) or any(r["index"] != i or r["exit"] != expected
                                         for i, r in enumerate(rows, 1)):
         raise RuntimeError("Unexpected order or exit status")
-    return [r["stdout"] + r["stderr"] for r in rows]
+    return rows
 
 
-def git_coverage(env):
-    originals = [execute(cmd, ROOT, env).splitlines() for cmd in QUERIES]
-    result = {"total_by_query": list(map(len, originals)), "by_limit": {}}
-    for limit in (64, 128, 256, 512, 1024, 2048, 4096, 8192):
-        previews = batch(QUERIES, ROOT, env, limit)
-        result["by_limit"][limit] = [
-            sum(line in visible for line in full)
-            for full, visible in zip(originals, [set(p.splitlines()) for p in previews])
-        ]
+def batch(commands, cwd, env, limit, focus=False, expected=0, binary=EXE):
+    return [r["stdout"] + r["stderr"]
+            for r in results(commands, cwd, env, limit, focus, expected, binary)]
+
+
+LIMITS = (64, 128, 256, 512, 1024, 2048, 4096, 8192)
+
+
+def oracle(text, limit):
+    """Compute source intervals independently, so repeated rows keep their own identity."""
+    data = text.encode()
+    if len(data) <= limit:
+        return text, len(text.splitlines())
+    keep = max(0, limit - len("…".encode()))
+    first = data[:keep // 2].decode(errors="ignore")
+    last = data[len(data) - (keep + 1) // 2:].decode(errors="ignore")
+    a, b = len(first.encode()), len(data) - len(last.encode())
+    pos = visible = 0
+    for row in data.splitlines(keepends=True):
+        end = pos + len(row)
+        visible += int(end <= a or pos >= b)
+        pos = end
+    return first + ("…" if limit >= 3 else "") + last, visible
+
+
+def git_coverage(env, binary=EXE, check_fields=True):
+    import re
+    originals = [execute(cmd, ROOT, env) for cmd in QUERIES]
+    totals = [len(s.splitlines()) for s in originals]
+    result = {"total_by_query": totals, "by_limit": {}, "definition_visible": {}}
+    for limit in LIMITS:
+        rows = results(QUERIES, ROOT, env, limit, binary=binary)
+        terminal = execute(invocation(QUERIES, limit, binary=binary, as_json=False), ROOT, env)
+        counts = []
+        for i, (full, row) in enumerate(zip(originals, rows)):
+            preview, count = oracle(full, limit)
+            cut = len(full.encode()) > limit
+            if (row["stdout"] != preview or row["stderr"] or row["truncated"] != cut
+                    or row["bytes"] != len(full.encode())):
+                raise ValueError(f"Query {i+1} preview mismatch at {limit}")
+            if check_fields:
+                heading = (rf"^\[{i+1}\] exit=0 \d+ms {row['bytes']}B"
+                           + (" truncated" if cut else "") + f" {count}/{totals[i]} lines\n")
+                if (row.get("total_lines") != totals[i] or row.get("visible_lines") != count
+                        or not re.search(heading + re.escape(preview), terminal, re.M)):
+                    raise ValueError(f"Query {i+1} coverage mismatch at {limit}")
+            counts.append(count)
+        result["by_limit"][limit] = counts
+        result["definition_visible"][limit] = "pub fn keep_blobs_alive" in rows[-1]["stdout"]
+    if "pub fn keep_blobs_alive" not in originals[-1] or result["definition_visible"][256]:
+        raise ValueError("Expected the specific definition to be hidden at 256 bytes")
     return result
 
 
@@ -84,7 +133,7 @@ def covers(text, fields):
                for field in fields)
 
 
-def diagnostic_coverage(cwd, env):
+def diagnostic_coverage(cwd, env, binary=EXE, limits=(32,) + LIMITS):
     padding = "building module 001\n" * 128
     result = {}
     for name, (log, fields) in CASES.items():
@@ -100,10 +149,10 @@ def diagnostic_coverage(cwd, env):
         if not all(covers(execute(c, cwd, env, 1), fields) for c in commands):
             raise RuntimeError("Incomplete reference log")
         result[name] = {}
-        for limit in (32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+        for limit in limits:
             by_mode = {}
             for mode in ("preview", "focus"):
-                outputs = batch(commands, cwd, env, limit, focus=mode == "focus", expected=1)
+                outputs = batch(commands, cwd, env, limit, focus=mode == "focus", expected=1, binary=binary)
                 by_mode[mode] = [int(covers(s, fields)) for s in outputs]
             result[name][limit] = by_mode
     return result

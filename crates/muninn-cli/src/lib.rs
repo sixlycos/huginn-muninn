@@ -35,8 +35,7 @@ use crate::hook::handle_hook_command_full;
 use crate::init::{run_init, run_uninstall, InitOptions};
 use crate::status::{build_worktree_status, format_worktree_status_human};
 
-pub const CM_ALIAS_DEPRECATION_MSG: &str =
-    "cm is renamed to muninn; this alias will be removed in v4.1";
+pub const CM_ALIAS_DEPRECATION_MSG: &str = "cm is now muninn. Please update your scripts.";
 
 pub fn should_emit_cm_alias_warning(arg0: &str) -> bool {
     let base = arg0

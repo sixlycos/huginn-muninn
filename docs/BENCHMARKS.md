@@ -1,5 +1,50 @@
 # Reproducing the numbers
 
+## Version 0.5.0
+
+We compared the 4.0.0 release build and the 0.5.0 candidate on an Apple M4 running macOS 26.5.2 arm64. The [measurement file](./benchmarks/macos-0.5.0.json) identifies both binaries by SHA-256. Both used the same inputs, reference answers and byte limits. The four Git queries at `a8cd4a9` ran with four workers in both wrappers. The direct comparison ran them sequentially. Each process ran locally, without a model or network timing.
+
+### Questions the output could answer
+
+| Check | 4.0.0 | 0.5.0 |
+| --- | ---: | ---: |
+| Locate supported failures, 256 B per command | 15/15 | 15/15 |
+| Locate custom messages, 256 B per command | 2/3 | 2/3 |
+| Show both ordered operands and the right test location in two real Cargo failures | 0/2 | 2/2 |
+| Report exact visible/total counts and truncation in both formats | Fields absent | 32/32 |
+
+The [diagnostic fixtures](#diagnostic-coverage) put each of five supported formats at three positions. All required fields must survive. The unrecognized custom message remains hidden in the middle. Its two matches at the edges come from ordinary excerpts. A passing location test alone says nothing about the operands.
+
+The real assertions compared `5` with `7` and `true` with `false`. Both commands exited 101. Changing the fixture to equal values gave one pass. A filtered suite stopped the next group with exit 3. A separate string assertion exposed no private marker in the focused response, JSON, receipt or inspected stores. [Negative cases](../crates/muninn-cli/tests/focused_assertions.rs) cover incomplete pairs, tiny budgets, separate pipes and panics masked by an outer process. These checks do not estimate model success rates.
+
+**Git coverage.** The [reference calculation](./benchmarks/evidence.py) counts each original row by byte position. It only counts a row if the entire span is inside the kept head or tail. Repeated text elsewhere earns no credit. We compared the body, exit, totals and terminal headings for 4 commands × 8 budgets. At 256 B the complete counts were 2/48, 11/86, 4/62 and 2/69. The targeted definition at `git_store.rs:416` first appeared at 4,096 B. The script runs a separate, predefined exact-symbol query to verify the answer. The CLI does not initiate that query.
+
+![Complete Git lines and output tokens at eight limits](../assets/git-preview.svg)
+
+**Upgrade rehearsal.** The [isolated switch test](./benchmarks/upgrade.py) used real Cargo workers, simulated Codex edits and two binaries installed in turn at the same temporary path. One old test ran while another waited. We let the old queue drain before replacing the executable. Across the first edit, an edit after trial, an authorized edit and the first edit after revocation, automatic starts were 0, 0, 1 and 0. The manual trial ran once. The prior ledger stayed byte-identical. With triggers paused, rollback exposed the old grant for inspection without launching it.
+
+### Timing and output size
+
+Each cell shows the median and observed min–max in milliseconds across 11 runs. Each series used one warmup per Git method and two per Cargo method. We alternated the order for each round and repeated the series because the first showed substantial variation. The two wrapped versions overlap, so we make no speed claim between them.
+
+| Workload | Direct | 4.0.0 | 0.5.0 |
+| --- | ---: | ---: | ---: |
+| Git, first | 72.248 (53.381–122.402) | 28.828 (21.448–41.682) | 26.070 (20.682–43.567) |
+| Git, repeat | 44.553 (43.259–45.922) | 19.493 (18.268–20.421) | 19.282 (18.851–20.262) |
+| 250 tests, first | 59.148 (49.032–108.834) | 81.403 (49.447–128.479) | 80.671 (48.583–160.796) |
+| 250 tests, repeat | 37.774 (37.415–39.631) | 41.743 (41.083–43.237) | 42.164 (41.341–42.979) |
+
+At 256 B per Git query, the median text token counts were 5,837 direct, 369 in 4.0.0 and 389 in 0.5.0. A separate first-series JSON capture used 439 and 479 tokens respectively. The 250-test fixture used 2,134 direct and 11 in either focused text summary. The JSON captures used 40 each. Counts use `o200k_base` on stdout and stderr including headers. Payload framing, prompts and model processing are excluded.
+
+To reproduce, use a trusted checkout with full history, Python 3.9+, Git, Rust and a local copy of 4.0.0. Only the comparison script needs tiktoken 0.12.0 with the encoding already cached. Run it twice to obtain the two timing series. Use a disposable directory for the old executable, outside the build tree.
+
+```sh
+cargo build --release --locked --bin muninn
+python3 docs/benchmarks/evidence.py
+python3 docs/benchmarks/compare.py /path/to/muninn-4.0.0
+python3 docs/benchmarks/upgrade.py /path/to/muninn-4.0.0
+```
+
 ## Apple Silicon
 
 We tested the v4.0.0 release build at `b26d0ea` on an Apple M4 running macOS 26.5.2 arm64, with Apple Git 2.50.1 and Rust 1.94.0. The [Mac measurements](./benchmarks/macos-arm64.json) include the 11 individual wall times for each method. The table reports medians and observed ranges in milliseconds, including process startup. Each invocation used a fresh process with warm caches.
@@ -37,7 +82,7 @@ The plain preview missed every middle case. Focus recovered five, missing the cu
 
 ### Git output coverage
 
-The same script checks **complete lines** in the four fixed Git outputs. The direct results contain 48 commits, 86 paths, 62 diff-stat lines and 69 grep hits. Each original line counts if an identical whole line occurs in its own preview. A partially visible line earns no credit. This measures how much can be inspected verbatim. The importance of a line depends on the question.
+The [4.0.0 scoring script](https://github.com/sixlycos/huginn-muninn/blob/6cc35af/docs/benchmarks/evidence.py) counted a line when identical text appeared anywhere in that query’s preview. This can overcount duplicates. The [position-based check](#version-050) independently confirmed the same totals for these specific inputs. The table below reports historical 4.0.0 token counts, before Git headings included line counts.
 
 | Bytes per command | Complete lines / 265 | Output tokens including headers |
 | ---: | ---: | ---: |

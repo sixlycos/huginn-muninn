@@ -15,6 +15,12 @@ muninn run --jobs 4 --limit 256 --json -- git status -sb ::: git diff --stat
 - `--limit` accepts 1–65,536 UTF-8 bytes per program across both output streams. Metadata and JSON escaping cost extra. Normal previews keep the head and tail within 2,048 bytes by default. Use normal mode for data.
 - `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
 
+### Reading Git previews
+
+A heading such as `[1] exit=0 10ms 7699B truncated 2/69 lines` means the command succeeded and only two whole rows survived. The JSON result adds `"visible_lines": 2` and `"total_lines": 69`. Readers with strict schemas must accept both optional integers. Only direct Git commands in plain mode get counts. Invalid UTF-8 or NUL-delimited data omits both fields. Use `truncated` even when the counts are absent.
+
+Each stream is counted separately, then combined per command. LF ends a row, including an empty row. CRLF counts once. A final nonempty unterminated row counts. A clipped row earns no credit, even when its text occurs elsewhere. Headers, inserted ellipses and summaries do not count. A missing match in truncated output is inconclusive. Only the caller can authorize another query.
+
 ### Run checks
 
 ```sh
@@ -24,6 +30,12 @@ muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo
 - `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
 - `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
 - The first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
+
+### Understanding assertions
+
+For a recognizable Rust equality assertion, a foreground diagnosis may show `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`. The names describe operand order. Either side could be the expected value. Both values must come from one unambiguous block in one stream, fit together and be lowercase booleans or canonical decimal integers from −999 to 999. Suspicious contexts, strings, containers and partial pairs lose both operands. There is no replay cache. Background results contain only a failure category, and later receipts contain counts.
+
+This narrow rule covers recognized assertions in diagnostics. Plain output and unrecognized logs can contain sensitive text. The CLI cannot tell what every small number means. Keep private data out of commands and logs.
 
 ## Try it
 
@@ -43,6 +55,8 @@ Run `muninn init` at the Git root. The read-only preview looks at file names in 
 The preview prefers a focused Cargo test when the associated test maps to a supported target. It also looks for a known single-line `run` test in GitHub Actions, then a compatible root manifest. It does not evaluate YAML, scripts or workflow conditions. Unavailable history and Git output over 2 MiB leave the CI and manifest checks available. Review the suggested command before trying it in a trusted checkout.
 
 ## After-edit tests
+
+Upgrading from 4.x starts with no trials, grants, queued jobs or reusable passes. [Pause new triggers and wait for active workers before switching](./ADE_SETUP.md#upgrading-from-4x).
 
 Use a trusted Git worktree. Each command below is a separate decision. Substitute the root-relative source path shown by `muninn auto list`.
 
@@ -72,7 +86,7 @@ Changing the test, branch, relevant manifests, root lockfile, build or Cargo con
 
 - Each changed approved file counts once per observed content change. A batch with five changes contributes four to `merged`. The fifth change can trigger one Cargo run or reuse a matching pass. Reuse adds no run. These counts describe actual grouping and reuse without estimating time saved.
 - A run starts when Cargo launches, even if multiple files share the command. A completed run has one outcome. Superseded and revoked runs contribute no passing tests. A started run without a recorded outcome stays unfinished. `tests_passed` is present only for an accepted pass.
-- The final line rechecks current approved sources. A previous pass can coexist with an unverified source after an external edit. For the exact path and failure summary use `muninn auto status`. An empty report carries no evidence of passing checks.
+- The final line rechecks current approved sources. A previous pass can coexist with an unverified source after an external edit. For the path and failure category use `muninn auto status`. An empty report carries no evidence of passing checks.
 
 ### Codex turn receipt
 

@@ -25,7 +25,7 @@ if (!bin) {
   process.exit(1);
 }
 if (path.basename(bin) === 'muninn' + ext) {
-  console.error('cm is renamed to muninn; this alias will be removed in v4.1');
+  console.error('cm is now muninn. Please update your scripts.');
 }
 const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });
 if (result.error) console.error(`[cm] ${result.error.message}`);

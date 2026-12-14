@@ -158,6 +158,27 @@ fn login() {{
     assert!(!home.exists() && !runs.exists() && !repo.join(".git/muninn").exists());
     let enable = ["enable", "src/lib.rs"];
     let trial = ["try", "src/lib.rs"];
+    // Model the 4.x storage key for this exact worktree, not a different checkout.
+    let key = blake3::hash(
+        &serde_json::to_vec(&(
+            repo.canonicalize().unwrap(),
+            repo.join(".git").canonicalize().unwrap(),
+        ))
+        .unwrap(),
+    )
+    .to_hex()
+    .to_string();
+    let legacy = home.join("auto").join(&key);
+    fs::create_dir_all(&legacy).unwrap();
+    let old = br#"{"rules":{"src/lib.rs":{"command":"cargo test --test login","test":"tests/login.rs","inputs":"","source_hash":"","state":"queued"}},"history":[]}"#;
+    fs::write(legacy.join("tests.json"), old).unwrap();
+    fs::write(legacy.join("codex.json"), "OLD-TURN-MARKER").unwrap();
+    assert!(auto(&["status"], true).contains("No trials or approvals"));
+    auto(&["--drain"], true);
+    edit("upgrade", 6);
+    assert!(!home.join("auto-v2").join(&key).join("tests.json").exists());
+    assert_eq!(count(), 0);
+    fs::write(&source, "pub fn value() -> i32 { 5 }").unwrap();
     auto(&enable, false);
     auto(&["try", "../src/lib.rs"], false);
     assert!(!cli()
@@ -249,6 +270,13 @@ fn login() {{
     assert_eq!(count(), 2);
     edit("failure", -1);
     wait(3, "failed");
+    let ledger = fs::read(home.join("auto-v2").join(&key).join("tests.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&ledger).unwrap();
+    assert_eq!(
+        saved["rules"]["src/lib.rs"]["state"],
+        json!({"failed":"check"})
+    );
+    assert!(!saved.to_string().contains("private-assertion"));
     assert_eq!(receipt()["current"]["failed"], 1);
     assert!(!receipt().to_string().contains("private-assertion"));
     let handoff = cli().args(["status", "--short"]).output().unwrap();
@@ -357,4 +385,12 @@ fn login() {{
     auto(&["revoke", "--all"], true);
     assert_eq!(receipt()["batches"], json!([]));
     assert!(!auto(&["status"], true).contains("login"));
+    edit("revoked", 54);
+    auto(&["--drain"], true);
+    assert_eq!(count(), 12);
+    assert_eq!(fs::read(legacy.join("tests.json")).unwrap(), old);
+    assert_eq!(
+        fs::read(legacy.join("codex.json")).unwrap(),
+        b"OLD-TURN-MARKER"
+    );
 }

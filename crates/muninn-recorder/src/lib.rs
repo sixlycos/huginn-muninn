@@ -28,8 +28,7 @@ mod tests {
     use crate::signals::{
         build_session_blackbox, check_sibling_worktree_reminder, clear_shell_failure_on_success,
         detect_post_edit_overwrites, evaluate_pre_edit_guard, list_sibling_worktree_edits,
-        normalize_shell_command, parse_claude_exit_code, record_shell_failure, scrub_secrets,
-        PreEditGuardOutcome,
+        parse_claude_exit_code, record_shell_failure, scrub_secrets, PreEditGuardOutcome,
     };
 
     fn init_repo(dir: &std::path::Path) {
@@ -821,7 +820,7 @@ mod tests {
     }
 
     #[test]
-    fn phase3_shell_failures_secret_scrubbing_wall_hit_and_clear_conditions() {
+    fn structured_shell_failures_warn_and_clear_on_source_change_or_known_success() {
         let ws = TempDir::new().unwrap();
         init_repo(ws.path());
         let repo = discover_git_repo(ws.path()).unwrap();
@@ -837,26 +836,45 @@ mod tests {
             scrub_secrets("token=ghp_1234567890abcdef123456 sk-proj-abcdefgh1234567890")
                 .contains("[REDACTED_KEY]")
         );
-        assert_eq!(
-            normalize_shell_command(
-                "cargo test --manifest-path C:\\Users\\dev\\repo\\Cargo.toml 2026-12-11T10:00:00Z"
-            ),
-            "cargo test --manifest-path <PATH> <TS>"
-        );
+        let status = Command::new("git")
+            .args(["add", "--", "src/main.rs"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
 
-        let raw_err = "Exit code 101\nerror[E0308]: mismatched types in src/main.rs with sk-live_secretkey1234567890\n";
+        let issue = Some(("E0308", "src/main.rs", 1, 27));
         let t0 = 1_700_000_000i64;
-        assert!(
-            record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0).is_none()
-        );
-        assert!(
-            record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0 + 60)
-                .is_none()
-        );
-        let w3 = record_shell_failure(&repo, "claude", "s1", "cargo test", 101, raw_err, t0 + 120);
-        let warn_msg = w3.expect("3rd failure within 20 min must trigger wall-hit warning");
+        let _ = record_shell_failure(&repo, "claude", "s1", "cargo test", 101, issue, t0 - 1);
+        let staged = FailuresLedger::load(&repo);
+        let record = staged.entries.values().next().unwrap();
+        assert_eq!(record.diagnostic_code.as_deref(), Some("E0308"));
+        assert!(record.location.is_none());
+
+        assert!(Command::new("git")
+            .args(["commit", "-qm", "track test source"])
+            .current_dir(ws.path())
+            .status()
+            .unwrap()
+            .success());
+        clear_shell_failure_on_success(&repo, "cargo test");
+        for seconds in [0, 60] {
+            assert!(record_shell_failure(
+                &repo,
+                "claude",
+                "s1",
+                "cargo test",
+                101,
+                issue,
+                t0 + seconds
+            )
+            .is_none());
+        }
+        let warn_msg =
+            record_shell_failure(&repo, "claude", "s1", "cargo test", 101, issue, t0 + 120)
+                .expect("3rd failure within 20 min must trigger wall-hit warning");
         assert!(warn_msg.contains("Same failure 3x in 20 min:"));
-        assert!(!warn_msg.contains("sk-live_secretkey1234567890"));
+        assert!(warn_msg.contains("E0308 src/main.rs:1:27"));
 
         // Changing mentioned file clears failure automatically on next prune/read
         fs::write(&src_file, "fn main() { let x: i32 = 42; }\n").unwrap();
@@ -875,12 +893,21 @@ mod tests {
             "s1",
             "npm test",
             1,
-            "FAILED: auth spec",
+            Some(("E0308", "src/secret-fixture.ts", 1, 2)),
             t0 + 200,
         );
-        assert_eq!(FailuresLedger::load(&repo).entries.len(), 1);
+        let failures = FailuresLedger::load(&repo);
+        assert_eq!(failures.entries.len(), 1);
+        assert!(failures.entries.values().next().unwrap().location.is_none());
         clear_shell_failure_on_success(&repo, "npm test");
         assert!(FailuresLedger::load(&repo).entries.is_empty());
+
+        for cmd in ["custom-a", "custom-b", "custom-c"] {
+            assert!(record_shell_failure(&repo, "claude", "s1", cmd, 1, None, t0 + 201).is_none());
+        }
+        let ledger = FailuresLedger::load(&repo);
+        assert_eq!(ledger.entries.values().next().unwrap().occurrences, 1);
+        assert!(!serde_json::to_string(&ledger).unwrap().contains("custom-"));
     }
 
     #[test]
@@ -958,15 +985,7 @@ mod tests {
                 fs::write(ws.path().join(&rel), v2).unwrap();
             }
         }
-        let _ = record_shell_failure(
-            &repo,
-            "claude",
-            "sess-drift",
-            "npm run build",
-            2,
-            "Error: Cannot find module './missing-dep'",
-            now,
-        );
+        let _ = record_shell_failure(&repo, "claude", "sess-drift", "npm run build", 2, None, now);
 
         // Same session (`sess-drift`) MUST NOT receive its own edits/failure
         assert_eq!(build_session_blackbox(&repo, "sess-drift", now + 5), None);
@@ -980,7 +999,7 @@ mod tests {
             bb.chars().count()
         );
         assert!(bb.contains("Ext `src/module_very_long_name_"));
-        assert!(bb.contains("Fail(1x) `npm run build`"));
+        assert!(bb.contains("Fail(1x) JavaScript build (exit 2)"));
         // At most 3 Ext lines
         let ext_count = bb.lines().filter(|l| l.starts_with("- Ext ")).count();
         assert!(ext_count <= 3, "expected <= 3 Ext lines, got {ext_count}");

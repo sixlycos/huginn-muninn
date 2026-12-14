@@ -273,9 +273,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
         fs::write(dir.join("tests.json"), br#"{"a.rs":{"command":"cargo test --test a","test":"tests/a.rs","inputs":"","source_hash":"","state":{"passed":1}}}"#).unwrap();
-        let old = load(dir).unwrap();
-        assert!(old.history.is_empty());
-        assert!(matches!(old.rules["a.rs"].state, State::Passed(1)));
+        assert!(load(dir).is_err(), "a legacy rules map is not an approval");
+        fs::write(dir.join("tests.json"), br#"{"rules":{},"history":[]}"#).unwrap();
+        assert!(load(dir).is_err(), "never import a 4.x ledger");
+        let empty = serde_json::to_vec(&Ledger::default()).unwrap();
+        store::publish(&dir.join("tests.json"), &empty).unwrap();
         update(dir, |ledger| {
             for i in 0..=LIMIT {
                 record(
@@ -296,10 +298,10 @@ mod tests {
         })
         .unwrap();
         let ledger = load(dir).unwrap();
-        assert!(ledger.rules.contains_key("a.rs"));
+        assert!(ledger.rules.is_empty());
         assert_eq!(ledger.history.len(), LIMIT);
         assert_eq!(ledger.history[0].source_changes, 1);
-        store::publish(&dir.join("tests.json"), b"{}").unwrap();
+        store::publish(&dir.join("tests.json"), &empty).unwrap();
         update(dir, |ledger| {
             finish(
                 &mut ledger.history,

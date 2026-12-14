@@ -11,6 +11,9 @@ use serde::Serialize;
 
 use crate::diagnostic::{Issue, Report, Scan};
 
+mod lines;
+use lines::Lines;
+
 const MAX_COMMANDS: usize = 16;
 const MAX_LIMIT: usize = 65_536;
 const USAGE: &str =
@@ -23,6 +26,10 @@ pub(crate) struct Outcome {
     pub elapsed_ms: u128,
     pub bytes: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub visible_lines: Option<usize>,
     pub stdout: String,
     pub stderr: String,
     #[serde(skip)]
@@ -53,13 +60,15 @@ impl Outcome {
 // Each pipe can borrow the other's unused budget once both reach EOF.
 struct Capture {
     bytes: usize,
+    lines: Option<usize>,
     head: String,
     tail: VecDeque<u8>,
     report: Report,
 }
 
 impl Capture {
-    fn drain(mut pipe: impl Read, limit: usize, scan: bool) -> io::Result<Self> {
+    fn drain(mut pipe: impl Read, limit: usize, scan: bool, count: bool) -> io::Result<Self> {
+        let mut lines = count.then(Lines::default);
         let mut scanner = Scan::default();
         let mut head = Vec::new();
         let mut tail = VecDeque::new();
@@ -72,6 +81,9 @@ impl Capture {
                 other => other?,
             };
             bytes += n;
+            if let Some(lines) = &mut lines {
+                lines.push(&buf[..n]);
+            }
             if scan {
                 scanner.push(&buf[..n]);
             }
@@ -83,26 +95,30 @@ impl Capture {
         let head = String::from_utf8_lossy(&head).into_owned();
         Ok(Self {
             bytes,
+            lines: lines.and_then(Lines::finish),
             head,
             tail,
             report: scanner.finish(),
         })
     }
 
-    fn preview(mut self, budget: usize) -> (String, bool) {
+    fn preview(mut self, budget: usize) -> (String, bool, Option<usize>) {
         let head = self.head;
         if self.bytes <= budget && head.len() <= budget {
-            return (head, false);
+            return (head, false, self.lines);
         }
         let marker = "…";
         if budget < marker.len() {
-            return (String::new(), true);
+            return (String::new(), true, self.lines.map(|_| 0));
         }
         let keep = budget - marker.len();
-        let tail = String::from_utf8_lossy(self.tail.make_contiguous());
+        let bytes = self.tail.make_contiguous();
+        let tail = String::from_utf8_lossy(bytes);
         let left = head.floor_char_boundary(keep / 2);
         let right = tail.ceil_char_boundary(tail.len() - keep.div_ceil(2));
-        (format!("{}{marker}{}", &head[..left], &tail[right..]), true)
+        let (first, last) = (&head[..left], &tail[right..]);
+        let visible = self.lines.map(|_| lines::visible(first, last, bytes));
+        (format!("{first}{marker}{last}"), true, visible)
     }
 }
 
@@ -126,14 +142,40 @@ fn focused(out: &Report, err: &Report, exit: i32, limit: usize) -> Option<(Strin
         || out.has_test_failure()
         || err.has_test_failure()
     {
-        if (out.error_count(), out.has_test_failure()) > (err.error_count(), err.has_test_failure())
-        {
-            return Some((compact(&out.highlight()?, limit), String::new()));
+        let rank = |r: &Report| {
+            (
+                r.has_rust_location(),
+                r.error_count(),
+                r.has_test_failure(),
+                r.has_assertion(),
+            )
+        };
+        let err_message = err.highlight();
+        let from_stdout = rank(out) > rank(err) || err_message.is_none();
+        let (message, selected, other) = if from_stdout {
+            (out.highlight(), out, err)
+        } else {
+            (err_message, err, out)
+        };
+        let Some(message) = message else {
+            // An unrecognized or incomplete assertion must not expose its raw preview.
+            return (out.has_assertion() || err.has_assertion()).then(Default::default);
+        };
+        let mut compacted = compact(&message, limit);
+        if compacted == message {
+            if let Some(pair) = selected
+                .assertion_pair(other)
+                .filter(|pair| compacted.len() + 2 + pair.len() <= limit)
+            {
+                compacted.push_str("  ");
+                compacted.push_str(&pair);
+            }
         }
-        if let Some(msg) = err.highlight() {
-            return Some((String::new(), compact(&msg, limit)));
-        }
-        return Some((compact(&out.highlight()?, limit), String::new()));
+        return Some(if from_stdout {
+            (compacted, String::new())
+        } else {
+            (String::new(), compacted)
+        });
     }
     let stdout = out.summary();
     let stderr = err.summary();
@@ -178,12 +220,13 @@ fn collect(
     mut child: std::process::Child,
     limit: usize,
     scan: bool,
+    count: bool,
 ) -> io::Result<(i32, usize, Capture, Capture)> {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (out, err) = thread::scope(|scope| {
-        let out = scope.spawn(|| Capture::drain(stdout, limit, scan));
-        let err = Capture::drain(stderr, limit, scan);
+        let out = scope.spawn(|| Capture::drain(stdout, limit, scan, count));
+        let err = Capture::drain(stderr, limit, scan, count);
         (out.join().expect("stdout reader panicked"), err)
     });
     let exit = child.wait()?.code().unwrap_or(1);
@@ -193,14 +236,16 @@ fn collect(
 
 /// Only recognized, nonempty Cargo test results can authorize later runs.
 pub(crate) fn test_receipt(child: std::process::Child) -> Result<usize> {
-    let (exit, _, out, err) = collect(child, 384, true)?;
+    let (exit, _, out, err) = collect(child, 0, true, false)?;
     if exit != 0 || out.report.contradicts_success() || err.report.contradicts_success() {
-        let reason = out
-            .report
-            .highlight()
-            .or_else(|| err.report.highlight())
-            .unwrap_or_else(|| format!("exit {exit}, no confirmed pass"));
-        anyhow::bail!("{}", compact(&reason, 140).replace(char::is_control, " "));
+        let reason = if out.report.error_count() + err.report.error_count() > 0 {
+            "compiler reported errors"
+        } else if out.report.has_test_failure() || err.report.has_test_failure() {
+            "Rust test failed"
+        } else {
+            "no confirmed Rust test pass"
+        };
+        anyhow::bail!("exit {exit}, {reason}");
     }
     out.report.rust_passed().context("no passing Rust tests")
 }
@@ -209,6 +254,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
     let start = Instant::now();
     let check = crate::memory::start_run(argv);
     let scan = focus || check.is_some();
+    let count = !focus && lines::git(&argv[0]);
     let child = launch(&argv[0], argv);
     #[cfg(windows)]
     let child = child.or_else(|error| {
@@ -220,12 +266,12 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         Err(error)
     });
     let (exit, bytes, out, err) = match child {
-        Ok(child) => collect(child, limit, scan)?,
+        Ok(child) => collect(child, limit, scan, count)?,
         Err(e) => (
             127,
             0,
-            Capture::drain(io::empty(), limit, false)?,
-            Capture::drain(format!("spawn: {e}").as_bytes(), limit, false)?,
+            Capture::drain(io::empty(), limit, false, false)?,
+            Capture::drain(format!("spawn: {e}").as_bytes(), limit, false, false)?,
         ),
     };
     let inconclusive =
@@ -241,20 +287,26 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
     let selected = focus
         .then(|| focused(&out.report, &err.report, exit, limit))
         .flatten();
-    let (stdout, stderr, truncated) = if let Some((stdout, stderr)) = selected {
+    let total_lines = out.lines.zip(err.lines).map(|(a, b)| a + b);
+    let (stdout, stderr, truncated, visible_lines) = if let Some((stdout, stderr)) = selected {
         let omitted = out.bytes != stdout.len()
             || err.bytes != stderr.len()
             || out.head != stdout
             || err.head != stderr;
-        (stdout, stderr, omitted)
+        (stdout, stderr, omitted, None)
     } else {
         let out_budget = out
             .head
             .len()
             .min((limit / 2).max(limit.saturating_sub(err.head.len())));
-        let (stdout, cut_out) = out.preview(out_budget);
-        let (stderr, cut_err) = err.preview(limit - out_budget);
-        (stdout, stderr, cut_out || cut_err)
+        let (stdout, cut_out, out_lines) = out.preview(out_budget);
+        let (stderr, cut_err, err_lines) = err.preview(limit - out_budget);
+        (
+            stdout,
+            stderr,
+            cut_out || cut_err,
+            out_lines.zip(err_lines).map(|(a, b)| a + b),
+        )
     };
     Ok(Outcome {
         index,
@@ -262,6 +314,8 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         elapsed_ms: start.elapsed().as_millis(),
         bytes,
         truncated,
+        total_lines,
+        visible_lines,
         stdout,
         stderr,
         issue,
@@ -402,7 +456,9 @@ only if the current group passes. Later commands are reported as skipped on fail
 With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with exit 3.
 --limit 1..65536 sets the UTF-8 budget per command, shared by stdout and stderr.
 --receipt enables --focus and adds one line with command outcomes and history hints.
---json includes original byte counts, elapsed time and truncation flags."
+--json includes original byte counts, elapsed time and truncation flags.
+Git previews count complete visible lines / total lines when known.
+A missing match in truncated output does not prove absence."
                 );
                 return Ok(0);
             }
@@ -504,10 +560,24 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
                 continue;
             }
             let cut = if r.truncated { " truncated" } else { "" };
+            let coverage = match (r.visible_lines, r.total_lines) {
+                (Some(n), Some(total)) => format!(" {n}/{total} lines"),
+                _ => String::new(),
+            };
             println!(
-                "[{}] exit={} {}ms {}B{cut}",
+                "[{}] exit={} {}ms {}B{cut}{coverage}",
                 r.index, r.exit, r.elapsed_ms, r.bytes
             );
+            if r.total_lines.is_some() {
+                // Preserve blank rows, including the ones at the end of a pipe.
+                for (label, body) in [("", &r.stdout), ("stderr: ", &r.stderr)] {
+                    if !body.is_empty() {
+                        let end = if body.ends_with('\n') { "" } else { "\n" };
+                        print!("{label}{body}{end}");
+                    }
+                }
+                continue;
+            }
             if !r.stdout.is_empty() {
                 println!("{}", r.stdout.trim_end_matches(['\n', '\r']));
             }

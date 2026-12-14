@@ -41,7 +41,7 @@ pub(crate) fn watched(
     repo: &GitRepoPaths,
     home: &Path,
 ) -> Result<std::collections::HashSet<String>> {
-    if disabled() || !home.join("auto").is_dir() {
+    if disabled() || !home.join(AUTO_DIR).is_dir() {
         return Ok(Default::default());
     }
     let rules = load(&directory(repo, home)?)?.rules;
@@ -58,7 +58,7 @@ pub(crate) fn after_edit(
     paths: &[&str],
     codex: Option<(&str, usize)>,
 ) -> Result<Vec<String>> {
-    if disabled() || !home.join("auto").is_dir() {
+    if disabled() || !home.join(AUTO_DIR).is_dir() {
         return Ok(Vec::new());
     }
     let dir = directory(repo, home)?;
@@ -134,7 +134,7 @@ pub(crate) fn after_edit(
         edit(&dir, |rules| {
             for rule in rules.values_mut().filter(|r| r.state == State::Queued) {
                 rule.receipt = None;
-                rule.state = State::Failed("could not start worker".into());
+                rule.state = State::Failed(Failure::Worker);
             }
             Ok(())
         })?;
@@ -249,7 +249,7 @@ fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
                 rule.pending_turn = None;
                 State::Running
             } else {
-                State::Failed("could not launch Cargo".into())
+                State::Failed(Failure::Launch)
             };
         } else if matches!(
             rule.state,
@@ -334,9 +334,9 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
                             result = Outcome::Passed;
                             State::Passed(*count)
                         }
-                        Err(err) => {
+                        Err(_) => {
                             result = Outcome::Failed;
-                            State::Failed(err.to_string())
+                            State::Failed(Failure::Check)
                         }
                     }
                 };
@@ -391,7 +391,9 @@ pub(super) fn status(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
             State::Unverified => "unverified, waiting for edit".into(),
             State::Passed(n) => format!("{n} passed"),
             State::Reused(n) => format!("{n} passed (reused)"),
-            State::Failed(msg) => format!("failed: {msg}"),
+            State::Failed(Failure::Check) => "failed: test did not confirm a pass".into(),
+            State::Failed(Failure::Launch) => "failed: could not launch Cargo".into(),
+            State::Failed(Failure::Worker) => "failed: could not start worker".into(),
             State::Paused => "paused, run a fresh trial".into(),
         };
         let changed = if check.is_ok() {
@@ -416,7 +418,7 @@ pub(super) fn next_warning(
     home: &Path,
     mut fresh: impl FnMut(&str, i64) -> bool,
 ) -> Option<String> {
-    if disabled() || !home.join("auto").is_dir() {
+    if disabled() || !home.join(AUTO_DIR).is_dir() {
         return None;
     }
     let rules = load(&directory(repo, home).ok()?).ok()?.rules;
@@ -462,7 +464,7 @@ mod tests {
             let (send, recv) = mpsc::channel();
             scope.spawn(move || send.send(load(dir).unwrap().rules.len()).unwrap());
             let early = recv.recv_timeout(Duration::from_millis(100));
-            store::publish(&path, b"{}").unwrap();
+            store::publish(&path, &serde_json::to_vec(&Ledger::default()).unwrap()).unwrap();
             writer.unlock().unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
             assert_eq!(recv.recv().unwrap(), 0);

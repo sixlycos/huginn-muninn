@@ -2,8 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
 use regex::Regex;
@@ -17,14 +18,13 @@ use crate::git_store::{
     BlobReader, GitRepoPaths,
 };
 use crate::ledger::{
-    repo_relative_path, DeliveredLedger, FailureRecord, FailuresLedger, RevertRecord,
-    RevertsLedger, WriteEntry, WritesLedger,
+    repo_relative_path, DeliveredLedger, FailureKind, FailureLocation, FailureRecord,
+    FailuresLedger, RevertRecord, RevertsLedger, WriteEntry, WritesLedger,
 };
 
 const DENY_REASON_MAX_CHARS: usize = 400;
 pub const BLACKBOX_MAX_CHARS: usize = 600;
 const PIN_MAX_CHARS: usize = 120;
-const FAILURE_LINE_MAX_CHARS: usize = 200;
 const FAILURE_TTL_SECS: i64 = 24 * 3600;
 const WALL_HIT_WINDOW_SECS: i64 = 20 * 60;
 const WALL_HIT_THRESHOLD: usize = 3;
@@ -254,84 +254,10 @@ pub fn scrub_secrets(input: &str) -> String {
     out
 }
 
-pub fn normalize_shell_command(cmd: &str) -> String {
-    static WIN_ABS: OnceLock<Regex> = OnceLock::new();
-    static POSIX_ABS: OnceLock<Regex> = OnceLock::new();
-    static TIMESTAMP: OnceLock<Regex> = OnceLock::new();
-
-    let win_re = WIN_ABS.get_or_init(|| Regex::new(r"[A-Za-z]:\\[^\s'\x22]+").unwrap());
-    let posix_re = POSIX_ABS.get_or_init(|| {
-        Regex::new(r"(?:^|[\s=])(/(?:Users|home|tmp|var|opt|etc|mnt|private)/[^\s'\x22]+)").unwrap()
-    });
-    let ts_re = TIMESTAMP.get_or_init(|| {
-        Regex::new(
-            r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?\b|\b\d{2}:\d{2}:\d{2}\b",
-        )
-        .unwrap()
-    });
-
-    let s = scrub_secrets(cmd);
-    let s = win_re.replace_all(&s, "<PATH>");
-    let s = posix_re.replace_all(&s, " <PATH>");
-    let s = ts_re.replace_all(&s, "<TS>");
-    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, 160)
-}
-
-fn extract_error_tail(raw_error: &str) -> Vec<String> {
-    static ERR_RE: OnceLock<Regex> = OnceLock::new();
-    let re = ERR_RE.get_or_init(|| Regex::new(r"error|Error|FAILED|panic").unwrap());
-
-    let matched: Vec<String> = raw_error
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && re.is_match(l))
-        .map(|l| truncate_chars(&scrub_secrets(l), FAILURE_LINE_MAX_CHARS))
-        .collect();
-
-    if !matched.is_empty() {
-        let start = matched.len().saturating_sub(3);
-        return matched[start..].to_vec();
-    }
-
-    raw_error
-        .lines()
-        .rev()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(|l| vec![truncate_chars(&scrub_secrets(l), FAILURE_LINE_MAX_CHARS)])
-        .unwrap_or_default()
-}
-
-fn extract_mentioned_file_hashes(repo: &GitRepoPaths, raw_error: &str) -> BTreeMap<String, String> {
-    static FILE_RE: OnceLock<Regex> = OnceLock::new();
-    let re = FILE_RE.get_or_init(|| {
-        Regex::new(r"([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|jsx|py|go|toml|json|yaml|yml|vue|svelte|astro))\b")
-            .unwrap()
-    });
-
-    let mut out = BTreeMap::new();
-    for cap in re.captures_iter(raw_error) {
-        let cand = cap[1].replace('\\', "/");
-        let trimmed = cand.trim_start_matches("./");
-        let full = repo.repo_top.join(trimmed);
-        if full.is_file() {
-            if let Ok(bytes) = fs::read(&full) {
-                let rel = repo_relative_path(repo, &full);
-                out.insert(rel, blake3::hash(&bytes).to_hex().to_string());
-                if out.len() >= 8 {
-                    break;
-                }
-            }
-        }
-    }
-    out
-}
-
 /// Parse exit code from Claude `PostToolUseFailure` `error` first line (`Exit code N`), if present.
 pub fn parse_claude_exit_code(error_text: &str) -> Option<i32> {
     static EXIT_RE: OnceLock<Regex> = OnceLock::new();
-    let re = EXIT_RE.get_or_init(|| Regex::new(r"(?i)^exit\s+code\s+(-?\d+)").unwrap());
+    let re = EXIT_RE.get_or_init(|| Regex::new(r"(?i)^exit\s+code\s+(-?\d+)$").unwrap());
     let first_line = error_text.lines().next()?.trim();
     let cap = re.captures(first_line)?;
     cap[1].parse::<i32>().ok()
@@ -352,109 +278,207 @@ pub fn parse_agy_command_result(result_text: &str) -> Option<(i32, &str)> {
     Some((code, rest))
 }
 
-/// Remove failures older than 24 h or whose mentioned source files changed on disk.
+pub fn classify_check(command: &str) -> FailureKind {
+    match command.trim() {
+        "cargo check" => FailureKind::CargoCheck,
+        "cargo build" => FailureKind::CargoBuild,
+        "cargo test" => FailureKind::CargoTest,
+        "npm run build" => FailureKind::JavaScriptBuild,
+        "npm test" => FailureKind::JavaScriptTest,
+        _ => FailureKind::Shell,
+    }
+}
+
+fn source_modified_ns(repo: &GitRepoPaths, path: &str) -> Option<u64> {
+    let candidate = Path::new(path);
+    if candidate
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        return None;
+    }
+    let root = repo.repo_top.canonicalize().ok()?;
+    let expected = root.join(candidate);
+    if expected.canonicalize().ok()? != expected {
+        return None;
+    }
+    let metadata = fs::metadata(expected).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    metadata
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos()
+        .try_into()
+        .ok()
+}
+
+fn tracked_source_location(
+    repo: &GitRepoPaths,
+    path: &str,
+    line: usize,
+    column: usize,
+) -> Option<(FailureLocation, u64)> {
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let candidate = Path::new(path);
+    if line == 0
+        || column == 0
+        || path.len() > 240
+        || !path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+        })
+        || candidate
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || !matches!(candidate.extension()?.to_str(), Some("rs" | "ts" | "tsx"))
+    {
+        return None;
+    }
+    // Only retain locations proven by the existing process-free HEAD lookup.
+    // Packed histories and staged-only paths may still contribute a code/count.
+    read_loose_head_blob_oid(repo, path)?;
+    Some((
+        FailureLocation {
+            path: path.to_owned(),
+            line,
+            column,
+        },
+        source_modified_ns(repo, path)?,
+    ))
+}
+
+fn compiler_code(code: &str) -> Option<String> {
+    let digits = code.strip_prefix("TS").or_else(|| code.strip_prefix('E'))?;
+    (digits.len() == 4 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| code.to_owned())
+}
+
+/// Drop expired failures and observations whose recorded source file has changed.
 pub fn prune_stale_failures(repo: &GitRepoPaths, ledger: &mut FailuresLedger, now_ts: i64) -> bool {
     let before = ledger.entries.len();
     ledger.entries.retain(|_, rec| {
-        if now_ts - rec.at > FAILURE_TTL_SECS {
-            return false;
-        }
-        for (rel, recorded_hash) in &rec.mentioned_file_hashes {
-            let full = repo.repo_top.join(rel);
-            let Ok(bytes) = fs::read(&full) else {
-                return false;
-            };
-            let cur_hash = blake3::hash(&bytes).to_hex().to_string();
-            if &cur_hash != recorded_hash {
-                return false;
-            }
-        }
-        true
+        now_ts.saturating_sub(rec.at) <= FAILURE_TTL_SECS
+            && rec.location.as_ref().is_none_or(|location| {
+                rec.source_modified_ns.is_some()
+                    && source_modified_ns(repo, &location.path) == rec.source_modified_ns
+            })
     });
     ledger.entries.len() != before
 }
 
-/// Record a confirmed shell failure (only called on harnesses with deterministic exit/error signals).
-/// Returns a wall-hit warning line if the same `(normalized_cmd, signature_hash)` occurred >= 3x in 20 min.
-#[allow(clippy::too_many_arguments)]
+fn failure_detail(
+    kind: FailureKind,
+    exit_code: i32,
+    diagnostic_code: Option<&str>,
+    location: Option<&FailureLocation>,
+) -> String {
+    let mut detail = format!("{} (exit {exit_code})", kind.label());
+    if let Some(code) = diagnostic_code {
+        detail.push(' ');
+        detail.push_str(code);
+    }
+    if let Some(loc) = location {
+        detail.push_str(&format!(" {}:{}:{}", loc.path, loc.line, loc.column));
+    }
+    detail
+}
+
+fn failure_summary(record: &FailureRecord) -> String {
+    failure_detail(
+        record.kind,
+        record.exit_code,
+        record.diagnostic_code.as_deref(),
+        record.location.as_ref(),
+    )
+}
+
+/// Record typed evidence from a confirmed shell failure. The caller may supply
+/// a compiler code and location parsed from a single diagnostic.
 pub fn record_shell_failure(
     repo: &GitRepoPaths,
     harness: &str,
     session_id: &str,
-    raw_command: &str,
+    command: &str,
     exit_code: i32,
-    raw_error: &str,
+    diagnostic: Option<(&str, &str, usize, usize)>,
     now_ts: i64,
 ) -> Option<String> {
-    let norm_cmd = normalize_shell_command(raw_command);
-    if norm_cmd.is_empty() {
+    if exit_code == 0 {
         return None;
     }
-    let tail = extract_error_tail(raw_error);
-    let sig_input = format!("{norm_cmd}\n{}", tail.join("\n"));
-    let sig_hash = blake3::hash(sig_input.as_bytes()).to_hex().to_string();
-    let key = format!("{norm_cmd}|{}", &sig_hash[..16]);
-    let mentioned = extract_mentioned_file_hashes(repo, raw_error);
 
-    let mut ledger = FailuresLedger::load(repo);
-    prune_stale_failures(repo, &mut ledger, now_ts);
-
-    let rec = ledger.entries.entry(key).or_insert_with(|| FailureRecord {
-        command: norm_cmd.clone(),
-        exit_code,
-        signature_hash: sig_hash.clone(),
-        stderr_tail: tail.clone(),
-        occurrences: 0,
-        recent_ats: Vec::new(),
-        mentioned_file_hashes: mentioned.clone(),
-        harness: harness.to_string(),
-        session_id: session_id.to_string(),
-        first_at: now_ts,
-        at: now_ts,
-    });
-
-    rec.exit_code = exit_code;
-    rec.stderr_tail = tail;
-    rec.mentioned_file_hashes = mentioned;
-    rec.harness = harness.to_string();
-    rec.session_id = session_id.to_string();
-    rec.at = now_ts;
-    rec.occurrences = rec.occurrences.saturating_add(1);
-    rec.recent_ats
-        .retain(|&ts| now_ts - ts <= WALL_HIT_WINDOW_SECS);
-    rec.recent_ats.push(now_ts);
-
-    let count_20m = rec.recent_ats.len();
-    let sig_summary = rec
-        .stderr_tail
-        .last()
-        .cloned()
-        .unwrap_or_else(|| format!("exit {exit_code}"));
-    let warning = if count_20m >= WALL_HIT_THRESHOLD {
-        let sig_short = truncate_chars(&format!("{norm_cmd} ({sig_summary})"), 140);
-        Some(format!(
-            "Same failure {count_20m}x in 20 min: {sig_short}. Change approach before retrying."
-        ))
-    } else {
-        None
-    };
-
-    let _ = ledger.save(repo);
-    warning
+    let kind = classify_check(command);
+    let diagnostic_code = diagnostic.and_then(|(code, _, _, _)| compiler_code(code));
+    let (location, source_modified_ns) = diagnostic
+        .filter(|_| diagnostic_code.is_some())
+        .and_then(|(_, path, line, column)| tracked_source_location(repo, path, line, column))
+        .map_or((None, None), |(location, modified)| {
+            (Some(location), Some(modified))
+        });
+    // The key is derived entirely from the same structured fields as the record.
+    let key = serde_json::to_string(&(kind, exit_code, &diagnostic_code, &location)).ok()?;
+    FailuresLedger::update(repo, |ledger| {
+        prune_stale_failures(repo, ledger, now_ts);
+        let rec = ledger.entries.entry(key).or_insert_with(|| FailureRecord {
+            kind,
+            exit_code,
+            diagnostic_code,
+            location,
+            occurrences: 0,
+            recent_ats: Vec::new(),
+            source_modified_ns,
+            harness: String::new(),
+            session_hash: String::new(),
+            at: now_ts,
+        });
+        rec.harness = match harness {
+            "claude" => "claude",
+            "antigravity" => "antigravity",
+            _ => "unknown",
+        }
+        .into();
+        rec.session_hash = blake3::hash(session_id.as_bytes()).to_hex().to_string();
+        rec.at = now_ts;
+        // An exit code alone cannot establish that two arbitrary commands
+        // are the same failure. Retain only the most recent observation.
+        if kind == FailureKind::Shell && rec.location.is_none() {
+            rec.occurrences = 1;
+            rec.recent_ats.clear();
+            return (None, true);
+        }
+        rec.occurrences = rec.occurrences.saturating_add(1);
+        rec.recent_ats
+            .retain(|&ts| now_ts.saturating_sub(ts) <= WALL_HIT_WINDOW_SECS);
+        rec.recent_ats.push(now_ts);
+        let count = rec.recent_ats.len();
+        let warning = (count >= WALL_HIT_THRESHOLD).then(|| {
+            let detail = truncate_chars(&failure_summary(rec), 140);
+            format!("Same failure {count}x in 20 min: {detail}. Change approach before retrying.")
+        });
+        (warning, true)
+    })
+    .ok()
+    .flatten()
 }
 
-/// Clear all recorded failures matching the same normalized command after an exit-0 success.
-pub fn clear_shell_failure_on_success(repo: &GitRepoPaths, raw_command: &str) {
-    let norm_cmd = normalize_shell_command(raw_command);
-    if norm_cmd.is_empty() {
+/// An unambiguous, complete check can clear observations for the same check.
+/// Generic or parameterized shell commands have no safe success identity.
+pub fn clear_shell_failure_on_success(repo: &GitRepoPaths, command: &str) {
+    let kind = classify_check(command);
+    if kind == FailureKind::Shell || !FailuresLedger::path(repo).is_file() {
         return;
     }
-    let mut ledger = FailuresLedger::load(repo);
-    let before = ledger.entries.len();
-    ledger.entries.retain(|_, rec| rec.command != norm_cmd);
-    if ledger.entries.len() != before {
-        let _ = ledger.save(repo);
-    }
+    let _ = FailuresLedger::update(repo, |ledger| {
+        let before = ledger.entries.len();
+        ledger.entries.retain(|_, rec| rec.kind != kind);
+        ((), ledger.entries.len() != before)
+    });
 }
 
 // ============================================================================
@@ -773,31 +797,21 @@ pub fn build_session_blackbox(
         let _ = writes.save(repo);
     }
 
-    // 2. Load & prune `failures.json`
     let mut failures = FailuresLedger::load(repo);
-    if prune_stale_failures(repo, &mut failures, now_ts) {
-        let _ = failures.save(repo);
-    }
+    prune_stale_failures(repo, &mut failures, now_ts);
 
     // Priority 1: External hunks <= 3 (most recent first)
     ext_items.sort_by(|a, b| b.0.cmp(&a.0));
     let top_ext: Vec<String> = ext_items.into_iter().take(3).map(|(_, s)| s).collect();
 
     // Priority 2: Active shell failure <= 1 (from another session)
+    let session_hash = blake3::hash(session_id.as_bytes()).to_hex();
     let top_fail: Option<String> = failures
         .entries
         .values()
-        .filter(|f| f.session_id != session_id)
+        .filter(|f| f.session_hash != session_hash.as_str())
         .max_by_key(|f| f.at)
-        .map(|f| {
-            let err_line = f
-                .stderr_tail
-                .last()
-                .map(|s| truncate_chars(s, 80))
-                .unwrap_or_else(|| format!("exit {}", f.exit_code));
-            let cmd_short = truncate_chars(&f.command, 60);
-            format!("- Fail({}x) `{cmd_short}`: {err_line}", f.occurrences)
-        });
+        .map(|f| format!("- Fail({}x) {}", f.occurrences, failure_summary(f)));
 
     // Priority 3: Uncommitted AI-edited files <= 5 (most recent first)
     recent_files.sort_by(|a, b| b.0.cmp(&a.0));
@@ -884,12 +898,26 @@ pub struct ExternalChangeStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenFailureStatus {
+    pub kind: FailureKind,
+    pub diagnostic_code: Option<String>,
+    pub location: Option<FailureLocation>,
     pub command: String,
     pub exit_code: i32,
     pub occurrences: u32,
     pub stderr_tail: Vec<String>,
     pub harness: String,
     pub at: i64,
+}
+
+impl OpenFailureStatus {
+    pub fn summary(&self) -> String {
+        failure_detail(
+            self.kind,
+            self.exit_code,
+            self.diagnostic_code.as_deref(),
+            self.location.as_ref(),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -932,7 +960,7 @@ pub struct WorktreeStatusReport {
 }
 
 /// Strictly read-only worktree status snapshot for `cm status --json` and Orca sidebar.
-/// Never mutates `writes.json`, `delivered.json`, `failures.json`, or `cochange.bin`.
+/// Never mutates any worktree ledger.
 pub fn collect_worktree_status(
     repo: &GitRepoPaths,
     version: &str,
@@ -1016,10 +1044,13 @@ pub fn collect_worktree_status(
         .entries
         .values()
         .map(|f| OpenFailureStatus {
-            command: f.command.clone(),
+            kind: f.kind,
+            diagnostic_code: f.diagnostic_code.clone(),
+            location: f.location.clone(),
+            command: f.kind.label().to_owned(),
             exit_code: f.exit_code,
             occurrences: f.occurrences,
-            stderr_tail: f.stderr_tail.clone(),
+            stderr_tail: Vec::new(),
             harness: f.harness.clone(),
             at: f.at,
         })
@@ -1060,15 +1091,9 @@ pub fn collect_worktree_status(
         .take(3)
         .map(|(_, s)| s)
         .collect();
-    let top_fail: Option<String> = open_failures.first().map(|f| {
-        let err_line = f
-            .stderr_tail
-            .last()
-            .map(|s| truncate_chars(s, 80))
-            .unwrap_or_else(|| format!("exit {}", f.exit_code));
-        let cmd_short = truncate_chars(&f.command, 60);
-        format!("- Fail({}x) `{cmd_short}`: {err_line}", f.occurrences)
-    });
+    let top_fail: Option<String> = open_failures
+        .first()
+        .map(|f| format!("- Fail({}x) {}", f.occurrences, f.summary()));
     recent_preview_items.sort_by(|a, b| b.0.cmp(&a.0));
     let top_recent: Vec<String> = recent_preview_items
         .into_iter()

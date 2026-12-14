@@ -1,8 +1,10 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+mod assertions;
 mod suites;
 
 const MAX_LINE: usize = 2048;
@@ -21,6 +23,7 @@ pub(crate) struct Issue {
 pub(crate) struct Scan {
     partial: Vec<u8>,
     oversized: bool,
+    after_cr: bool,
     pub report: Report,
 }
 
@@ -30,6 +33,9 @@ pub(crate) struct Report {
     errors: usize,
     headline: Option<String>,
     failed_test: Option<String>,
+    rust_panicked: bool,
+    rust_location: bool,
+    assertion: assertions::Assertion,
     warning: Option<String>,
     suites: suites::Suites,
 }
@@ -39,57 +45,80 @@ impl Scan {
         let mut start = 0;
         for end in memchr::memchr2_iter(b'\n', b'\r', bytes) {
             let line = &bytes[start..end];
+            let crlf = self.after_cr && line.is_empty() && bytes[end] == b'\n';
+            if self.after_cr && !crlf {
+                self.report.assertion.ambiguous_boundary();
+            }
+            self.after_cr = bytes[end] == b'\r';
+            start = end + 1;
+            if crlf {
+                continue;
+            }
             if self.partial.is_empty() && !self.oversized {
-                self.report.inspect(line);
+                self.report.inspect(line, line.len() > MAX_LINE);
             } else {
                 self.extend(line);
                 self.flush();
             }
-            start = end + 1;
         }
-        self.extend(&bytes[start..]);
+        let rest = &bytes[start..];
+        if self.after_cr && !rest.is_empty() {
+            self.report.assertion.ambiguous_boundary();
+            self.after_cr = false;
+        }
+        self.extend(rest);
     }
 
     // Only copy the line that crosses a read boundary.
     fn extend(&mut self, fragment: &[u8]) {
-        self.oversized |= fragment.len() > MAX_LINE - self.partial.len();
-        if !self.oversized {
-            self.partial.extend_from_slice(fragment);
-        }
+        let n = fragment.len().min(MAX_LINE - self.partial.len());
+        self.oversized |= n != fragment.len();
+        self.partial.extend_from_slice(&fragment[..n]);
     }
 
     fn flush(&mut self) {
-        if !self.oversized {
-            self.report.inspect(&self.partial);
-        }
+        self.report.inspect(&self.partial, self.oversized);
         self.oversized = false;
         self.partial.clear();
     }
 
     pub fn finish(mut self) -> Report {
+        if self.after_cr {
+            self.report.assertion.ambiguous_boundary();
+        }
         self.flush();
+        self.report.assertion.inspect(Some(""), "");
         self.report
     }
 }
 
 impl Report {
-    fn inspect(&mut self, bytes: &[u8]) {
+    fn inspect(&mut self, bytes: &[u8], oversized: bool) {
+        let bytes = &bytes[..bytes.len().min(MAX_LINE)];
+        let line = String::from_utf8_lossy(bytes);
+        static ANSI: OnceLock<Regex> = OnceLock::new();
+        let normalized = if line.contains('\x1b') {
+            ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap())
+                .replace_all(&line, "")
+        } else {
+            Cow::Borrowed(line.as_ref())
+        };
+        let exact = matches!(line, Cow::Borrowed(_))
+            .then_some(line.as_ref())
+            .filter(|s| !oversized && !s.contains(char::is_control));
+        let normalized = normalized.trim();
+        self.rust_panicked |= assertions::is_panic(normalized);
+        self.assertion.inspect(exact, normalized);
+
         if bytes.is_empty()
-            || bytes.len() > MAX_LINE
+            || oversized
             || bytes.starts_with(b"    Checking ")
             || bytes.starts_with(b"   Compiling ")
             || (bytes.starts_with(b"test ") && bytes.ends_with(b" ... ok"))
         {
             return;
         }
-        let line = String::from_utf8_lossy(bytes);
-        if line.contains('\x1b') {
-            static ANSI: OnceLock<Regex> = OnceLock::new();
-            let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap());
-            self.line(ansi.replace_all(&line, "").trim());
-        } else {
-            self.line(line.trim());
-        }
+        self.line(normalized);
     }
     fn line(&mut self, line: &str) {
         if line.is_empty() {
@@ -149,6 +178,21 @@ impl Report {
             }
         }
         self.suites.inspect(line);
+        // Rust panic headers can carry an arbitrary message after the source location.
+        if assertions::is_panic(line) {
+            if let Some(panic) = assertions::panic(line) {
+                let mut name = format!("FAIL {}", panic.name);
+                if self.failed_test.as_ref().is_none_or(|t| *t == name) {
+                    if let Some(site) = panic.site {
+                        name.push(' ');
+                        name.push_str(&site.replace('\\', "/"));
+                        self.rust_location = true;
+                    }
+                    self.failed_test = Some(name);
+                }
+            }
+            return;
+        }
         self.test_failure(line);
         if self.headline.is_none()
             && (line.starts_with("error")
@@ -173,20 +217,7 @@ impl Report {
     }
 
     fn test_failure(&mut self, line: &str) {
-        if let Some(thread) = line.strip_prefix("thread '") {
-            let Some((name, tail)) = thread.split_once('\'') else {
-                return;
-            };
-            let Some((_, site)) = tail.split_once("panicked at ") else {
-                return;
-            };
-            let name = format!("FAIL {name}");
-            if self.failed_test.as_ref().is_none_or(|t| *t == name) {
-                self.failed_test = Some(format!(
-                    "{name} {}",
-                    site.trim_end_matches(':').replace('\\', "/")
-                ));
-            }
+        if self.has_assertion() && self.failed_test.is_some() {
             return;
         }
         if let Some(test) = self.failed_test.as_mut() {
@@ -261,16 +292,46 @@ impl Report {
     }
 
     pub fn contradicts_success(&self) -> bool {
-        self.errors != 0 || self.failed_test.is_some() || self.suites.contradicts_success()
+        self.errors != 0 || self.has_test_failure() || self.suites.contradicts_success()
     }
 
     pub fn has_test_failure(&self) -> bool {
-        self.failed_test.is_some()
+        self.failed_test.is_some() || self.rust_panicked
+    }
+
+    pub fn has_assertion(&self) -> bool {
+        self.assertion.seen()
+    }
+
+    pub fn has_rust_location(&self) -> bool {
+        self.rust_location
+    }
+
+    pub fn assertion_pair(&self, other: &Self) -> Option<String> {
+        if !self.rust_location || self.errors != 0 || other.has_assertion() {
+            return None;
+        }
+        let name = self.failed_test.as_deref()?.split(' ').nth(1)?;
+        if other
+            .failed_test
+            .as_deref()
+            .is_some_and(|t| t.strip_prefix("FAIL ") != Some(name))
+        {
+            return None;
+        }
+        self.assertion.pair()
     }
 
     pub fn highlight(&self) -> Option<String> {
+        if self.has_assertion() && self.has_test_failure() {
+            return self.failed_test.clone();
+        }
         let Some(issue) = &self.issue else {
-            return self.failed_test.clone().or_else(|| self.headline.clone());
+            return if self.has_assertion() {
+                None
+            } else {
+                self.failed_test.clone().or_else(|| self.headline.clone())
+            };
         };
         let message = self.headline.as_deref()?;
         let mut text = issue.code.clone();
@@ -436,6 +497,114 @@ mod tests {
                 report.highlight().unwrap(),
                 "TS2322 src/类型.ts:12:7  number -> string"
             );
+        }
+    }
+
+    #[test]
+    fn assertion_blocks_survive_read_boundaries_and_accept_only_exact_scalars() {
+        const PANIC: &str = "thread 'calculate' (172) panicked at src/lib.rs:8:9:";
+        const ASSERT: &str = "assertion `left == right` failed";
+        for newline in ["\n", "\r\n"] {
+            let body = [PANIC, ASSERT, "  left: -17", " right: 702", ""].join(newline);
+            for size in [1, 2, 7, body.len()] {
+                let mut scan = Scan::default();
+                for chunk in body.as_bytes().chunks(size) {
+                    scan.push(chunk);
+                }
+                let report = scan.finish();
+                assert_eq!(
+                    report.assertion_pair(&Report::default()).as_deref(),
+                    Some("left: -17, right: 702")
+                );
+            }
+        }
+
+        let strings = [
+            "+2",
+            "01",
+            "-0",
+            "017",
+            "1234",
+            "-3210",
+            "True",
+            "\"29\"",
+            "'3'",
+            "[42]",
+            "(21,)",
+            "Some(15)",
+            "3.0",
+            "3 (len=17)",
+            "３",
+        ];
+        let huge = "3".repeat(MAX_LINE + 1);
+        for left in strings.into_iter().chain([huge.as_str()]) {
+            let body = format!("{PANIC}\n{ASSERT}\n  left: {left}\n right: 702\n");
+            let report = read(&body);
+            assert_eq!(
+                report.highlight().as_deref(),
+                Some("FAIL calculate src/lib.rs:8:9")
+            );
+            assert_eq!(report.assertion_pair(&Report::default()), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_panic_material_never_exposes_a_pair() {
+        const PANIC: &str = "thread 'calculate' panicked at src/lib.rs:8:9:";
+        const ASSERT: &str = "assertion `left == right` failed";
+        const VALUES: &str = "  left: false\n right: true\n";
+        let incomplete = read("thread 'calculate' panicked at");
+        assert!(incomplete.contradicts_success());
+        assert_eq!(incomplete.highlight(), None);
+        for body in [
+            format!("{PANIC} caller-message\n{ASSERT}\n{VALUES}"),
+            format!("{}\n{ASSERT}\n{VALUES}", PANIC.trim_end_matches(':')),
+            format!("{PANIC}\n{ASSERT}: private-message\n{VALUES}"),
+            format!("{PANIC}\n{ASSERT}\r{VALUES}"),
+            format!("{PANIC}\n{ASSERT}\n  left: false\n\n right: true"),
+            format!("{PANIC}\n{ASSERT}\n  left: false\n{PANIC}\n right: true"),
+            format!("{PANIC}\n{ASSERT}\n{VALUES}another line of the value"),
+            format!("{PANIC}\n{ASSERT}\n{VALUES}\n{PANIC}\n{ASSERT}\n{VALUES}"),
+            format!("{PANIC}\n{ASSERT}\n{VALUES}\n right: 77"),
+            format!("{PANIC}\nassertion `left != right` failed\n{VALUES}"),
+            PANIC.to_owned(),
+            format!("{PANIC}\n{ASSERT}\n  left: false\n right:"),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("calculate", "check_token")
+            ),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("calculate", "check_length")
+            ),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("calculate", "check_TOKEN")
+            ),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("calculate", "verifyApiKey")
+            ),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("calculate", "validatePinCode")
+            ),
+            format!(
+                "{}\n{ASSERT}\n{VALUES}",
+                PANIC.replace("lib.rs", "checkPassword.rs")
+            ),
+        ] {
+            let report = read(&body);
+            assert!(report.has_rust_location());
+            assert_eq!(report.assertion_pair(&Report::default()), None, "{body}");
+        }
+        let report = read(&format!("{PANIC}\n{ASSERT}\n{}", VALUES.trim_end()));
+        assert_eq!(
+            report.assertion_pair(&Report::default()).as_deref(),
+            Some("left: false, right: true")
+        );
+        for other in [PANIC, ASSERT, " right: true", "test another ... FAILED"] {
+            assert_eq!(report.assertion_pair(&read(other)), None, "{other}");
         }
     }
 }

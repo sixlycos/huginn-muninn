@@ -10,6 +10,62 @@ const BIN: &str = env!("CARGO_BIN_EXE_muninn");
 const MISSING: &str = "muninn-nonexistent-for-tests-3cb8fc";
 
 #[test]
+fn git_previews_report_physical_rows_in_both_formats_and_omit_unknown_counts() {
+    let dir = tempdir().unwrap();
+    let cwd = dir.path();
+    assert!(Command::new("git")
+        .current_dir(cwd)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    for name in ["aa", "bb", "cc", "dd"] {
+        std::fs::write(cwd.join(name), b"").unwrap();
+    }
+    let run = |json: bool| {
+        let mut cmd = Command::new(BIN);
+        cmd.current_dir(cwd)
+            .env("MUNINN_LEARN", "off")
+            .args(["run", "--limit", "9"]);
+        if json {
+            cmd.arg("--json");
+        }
+        let out = cmd
+            .args([
+                "--",
+                "git",
+                "ls-files",
+                "--others",
+                ":::",
+                "git",
+                "ls-files",
+                "--others",
+                "-z",
+                ":::",
+                "git",
+                "rev-parse",
+                "--is-inside-work-tree",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let report: Value = serde_json::from_str(&run(true)).unwrap();
+    let rows = report["results"].as_array().unwrap();
+    assert_eq!(rows[0]["total_lines"], 4);
+    assert_eq!(rows[0]["visible_lines"], 2);
+    assert_eq!(rows[0]["stdout"], "aa\n…dd\n");
+    assert_eq!(rows[1]["truncated"], true);
+    assert!(rows[1].get("total_lines").is_none() && rows[1].get("visible_lines").is_none());
+    assert_eq!(rows[2]["total_lines"], 1);
+    assert_eq!(rows[2]["visible_lines"], 1);
+    let text = run(false);
+    assert!(text.contains("truncated 2/4 lines\naa\n…dd\n"));
+    assert!(text.contains("truncated\n") && text.contains("1/1 lines\ntrue\n"));
+}
+
+#[test]
 fn flow_waits_for_the_whole_group_and_skips_the_rest_on_failure() {
     let dir = tempdir().unwrap();
     let output = Command::new(BIN)

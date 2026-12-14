@@ -34,15 +34,23 @@ jobs:
 
       - name: Set up Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
         uses: Swatinem/rust-cache@v2
 
+      - name: Check formatting and lint all Rust targets
+        if: runner.os == 'Linux'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Run pure-Rust workspace unit & integration tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build single-binary `muninn` (and `cm` alias) release executables
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Verify `muninn init` read-only default, CLI smoke checks & `cm` alias notice
         shell: bash
@@ -67,6 +75,6 @@ jobs:
           "$BIN" lang list
           "$BIN" status --json
           "$ALIAS_BIN" --version 2>alias.stderr.txt
-          grep -F "cm is renamed to muninn; this alias will be removed in v4.1" alias.stderr.txt
+          grep -F "cm is now muninn. Please update your scripts." alias.stderr.txt
           rm -f alias.stderr.txt
           git diff --exit-code

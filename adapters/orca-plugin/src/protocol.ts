@@ -9,6 +9,10 @@ export interface ExternalChangeStatus {
 }
 
 export interface OpenFailureStatus {
+  // Optional for clients that can also connect to a 4.x binary.
+  kind?: 'cargo_check' | 'cargo_build' | 'cargo_test' | 'javascript_build' | 'javascript_test' | 'shell'
+  diagnostic_code?: string | null
+  location?: { path: string; line: number; column: number } | null
   command: string
   exit_code: number
   occurrences: number

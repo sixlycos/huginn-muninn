@@ -16,16 +16,18 @@
 
 **Huginn** runs independent commands in parallel and finds errors in long logs. **Muninn** remembers checks that passed and fixes worth trying again. Both are part of `muninn`, a local Rust CLI for coding agents.
 
-On our [Mac test run](#mac-benchmarks), the pass count and exit code took 11 tokens. When we deliberately broke a Rust assertion, the same mode returned the failing test and its location.
+**What changed in 0.5.0?** On [the same failing Rust test](./docs/BENCHMARKS.md#version-050), 4.0.0 located the assertion on line 3. Now the agent can also see how the two sides differ during that same run.
 
 ```text
 [1] exit=101 summary
-FAIL check_discount src/lib.rs:3:5
+FAIL check_discount src/lib.rs:3:5  left: 5, right: 7
 ```
 
-The two-line report leaves out the expected and actual values. Use it to find the failing assertion. Read the full failure when you need to understand the mismatch.
+Left and right follow the assertion. Either side could be the expected value. Only unambiguous pairs of short integers or booleans qualify. Strings, sensitive contexts, interleaved output or too little space hide both values. Muninn never saves the pair or launches another command to fill a gap.
 
 ## Quick start
+
+> **Upgrading from 4.0.0?** Version numbering resets to 0.5.0. Check the download version or build this checkout if the package is pending. Pause new triggers and let workers finish first. Old failures stay isolated. Verified fixes and manual notes remain available. Each automatic test needs a fresh trial and explicit approval per worktree. [Upgrade and roll back](./docs/ADE_SETUP.md#upgrading-from-4x) · [4.0.0 downloads](https://github.com/sixlycos/huginn-muninn/releases/tag/v4.0.0)
 
 [Download a release](https://github.com/sixlycos/huginn-muninn/releases/latest) for macOS, Linux or Windows. Verify the file against `SHA256SUMS.txt`, rename the executable to `muninn` (`muninn.exe` on Windows) and put it on your `PATH`. The Windows ZIP also includes an offline replay in `OPEN-ME.html`.
 
@@ -72,9 +74,24 @@ We placed six kinds of failure at the start, middle and end of a log. A case cou
   <img src="./assets/diagnostics.svg" width="800" alt="At 256 bytes per command, focus kept all required fields in 17 of 18 synthetic failures. A plain preview kept them in 12. Both reached 18 at 8,192 bytes." />
 </p>
 
-At **256 bytes per command**, a plain preview kept **12/18** cases intact. `--focus` kept **17/18**. Both missed a custom error buried in the middle. These are controlled log replays. They measure which clues stay visible. An agent still has to diagnose and fix the bug. [Cases, scoring and reproduction](./docs/BENCHMARKS.md#diagnostic-coverage)
+With **256 bytes per command**, plain previews kept every required field in 12 of 18 synthetic logs. Focus kept 17. Scoring each question separately shows what changed.
 
-**Use plain mode for data.** In four real Git queries at the same limit, just **19 of 265 lines** survived intact. One omitted line defined `keep_blobs_alive`. A missing match in a preview is inconclusive. Narrow the query or raise the limit before drawing a conclusion.
+| Question | 4.0.0 | 0.5.0 |
+| --- | ---: | ---: |
+| Locate a failure in five supported formats at three positions? | 15/15 | 15/15 |
+| Locate the custom log failure? | 2/3 | 2/3 |
+| See both sides of a real Rust assertion? | 0/2 | **2/2** |
+| Count complete and total Git rows correctly? | No counts | **32/32** |
+
+Both versions missed the custom error in the middle. The two real assertions used integers and booleans. We checked four Git queries at eight budgets in both text and JSON. These small tests measure what a reader can see. They cannot predict a model’s fix rate. [Cases, scoring and reproduction](./docs/BENCHMARKS.md#version-050)
+
+**Can a missing search result prove a symbol is absent?** Git found `keep_blobs_alive`, but the preview cut out the definition. The heading shows why the answer is still open.
+
+```text
+[1] exit=0 10ms 7699B truncated 2/69 lines
+```
+
+Only two lines are complete. JSON reports `visible_lines: 2`, `total_lines: 69` and `truncated: true`. Unreliable counts are omitted. The caller decides whether to run another query. Leave off `--focus` when reading data.
 
 ## What changed in this checkout?
 
@@ -122,24 +139,24 @@ When a compatible project B hits the same error **and type pair**, Muninn can ad
 
 ## Mac benchmarks
 
-On an Apple M4, parallel Git queries saved time. For an already fast test suite, the benefit was a smaller result.
+The new headings cost **20 extra output tokens across four Git queries**. The same 19 of 265 rows fit in the previews. Each result now tells the reader how much was left out.
 
-| Workload | Direct | With Huginn |
-| --- | ---: | ---: |
-| Four fixed Git queries, elapsed | 55.1 ms | **23.0 ms** |
-| Git output, tokens | 5,837 | **369** |
-| 250 passing Rust tests, elapsed | **39.5 ms** | 44.5 ms |
-| Test output, tokens | 2,134 | **11** |
+| Apple M4, median elapsed time | Direct | 4.0.0 | 0.5.0 |
+| --- | ---: | ---: | ---: |
+| Four Git queries, first / repeat | 72.2 / 44.6 ms | 28.8 / 19.5 ms | 26.1 / 19.3 ms |
+| Git output tokens | 5,837 | 369 | 389 |
+| 250 Rust tests, first / repeat | 59.1 / 37.8 ms | 81.4 / 41.7 ms | 80.7 / 42.2 ms |
+| Test output tokens | 2,134 | 11 | 11 |
 
-Medians of 11 warm runs per method on macOS 26.5.2, including process startup. Git compared sequential execution with four workers and `--limit 256` on [four longer queries](./docs/BENCHMARKS.md#parallel-execution). Tests compared `cargo test` with `--focus`. Token counts include command output and headers only. They do not predict your bill. [Ranges and reproduction](./docs/BENCHMARKS.md#apple-silicon) · [Raw measurements](./docs/benchmarks/macos-arm64.json)
+Each series used 11 warm runs per method on macOS 26.5.2, including startup. Direct Git ran sequentially. Both versions used four workers and 256 bytes per command. Cargo ran directly or through `--focus`. Times varied enough that we cannot claim a version speedup. Tokens include headings and exclude model processing and tool protocol overhead. [Ranges and method](./docs/BENCHMARKS.md#version-050) · [Measurements](./docs/benchmarks/macos-0.5.0.json)
 
 ### How much Git output fits?
 
 <p align="center">
-  <img src="./assets/git-preview.svg" width="780" alt="Four Git queries. Full output was 5,837 tokens. At 256 bytes per command the preview was 369 tokens, at 2,048 it was 2,513, and at 8,192 it was 5,893 including headers." />
+  <img src="./assets/git-preview.svg" width="820" alt="Four Git queries returned 265 rows. At 256 bytes each, 19 rows fit in 389 output tokens. The definition first appeared at 4,096 bytes. At 8,192 every row fit." />
 </p>
 
-`--limit` sets a byte budget **per command**. Start small for an overview. A preview keeps the beginning and end, so a match in the middle can vanish. For an exact answer, narrow the query or raise the limit. At 8,192 bytes all four results fit and the headers pushed the total slightly above direct Git. [Line counts at all eight limits](./docs/BENCHMARKS.md#git-output-coverage)
+At 2,048 bytes per command, complete rows rise from 19 to 143, yet the definition is still missing. It first appears at 4,096 bytes in this sweep. If you only need the definition, search for the exact symbol.
 
 ## What stays local?
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0] – version reset after 4.0.0
+
+- Foreground diagnostics can show the left and right operands of a Rust equality failure together. Only short decimal integers and booleans qualify. Ambiguous pairs are omitted. No extra lookup or retry is scheduled.
+- Plain Git previews label complete rows out of total rows. JSON adds optional `visible_lines` and `total_lines`. Check `truncated` if either count is unavailable.
+- Shell failure records store structured signals. The legacy status fields now contain a fixed category label and an empty stderr list. Background failures use fixed categories. Old records are left intact. Confirmed repairs and manual notes remain available.
+- **Upgrade action required.** Pause new triggers, let workers finish, then switch binaries. Re-run each desired trial and explicitly enable it per worktree. [Upgrade and rollback](./docs/ADE_SETUP.md#upgrading-from-4x). This release supersedes the former 4.1 alias removal schedule.
+- The packaging workflow verifies four native binaries and the Windows archive. Publication and selection of the default release are separate steps.
+
 ## [4.0.0] - 2026-12-14
 
 - The executable is now `muninn`. Source builds still include the transitional `cm` alias in 4.0. Update scripts before 4.1. The standalone release downloads use the new name.

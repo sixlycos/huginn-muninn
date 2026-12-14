@@ -117,7 +117,7 @@ fn focused_tests_need_independent_passes_stay_local_and_expire_with_the_target()
     assert_eq!(local[0]["evidence"], "passed");
     assert_eq!(local[0]["scope"], "project");
     assert!(recall(root, "b", &[]).is_empty());
-    assert!(!root.join("private-home/memory/learned.json").exists());
+    assert!(!root.join("private-home/memory/learned-v2.json").exists());
     pass("four", "cargo test --workspace");
     pass("five", "cargo test --workspace");
     assert_eq!(recall(root, "a", &["test"]).len(), 2);
@@ -135,7 +135,7 @@ fn focused_tests_need_independent_passes_stay_local_and_expire_with_the_target()
         format!("{cmd} --locked")
     );
     assert!(
-        !fs::read_to_string(root.join("private-home/memory/learned.json"))
+        !fs::read_to_string(root.join("private-home/memory/learned-v2.json"))
             .unwrap()
             .contains("login")
     );
@@ -220,7 +220,7 @@ fn confirmation_sharing_replacement_and_manual_priority_need_no_training_command
         .unwrap();
     assert!(line.contains("cargo test") && line.chars().count() <= 100);
     assert_eq!(prompts(root, "b", "怎么跑测试？"), json!({}));
-    let global = root.join("private-home/memory/learned.json");
+    let global = root.join("private-home/memory/learned-v2.json");
     let bytes = fs::read(&global).unwrap();
     let payload = String::from_utf8_lossy(&bytes);
     assert!(!payload.contains("private-") && !payload.contains("test-call"));
@@ -557,7 +557,7 @@ fn repeated_recoveries_share_only_a_validated_recheck_command() {
         hint.contains("recheck") && hint.contains("cargo check"),
         "{hint}"
     );
-    let bytes = fs::read_to_string(root.join("private-home/memory/learned.json")).unwrap();
+    let bytes = fs::read_to_string(root.join("private-home/memory/learned-v2.json")).unwrap();
     assert!(
         !bytes.contains("private") && !bytes.contains("secret_project") && !bytes.contains(".rs")
     );
@@ -649,7 +649,7 @@ fn runner_hands_off_only_the_pending_check_in_this_worktree_then_goes_quiet() {
     assert!(
         initial.contains("E0308")
             && initial.contains("src/lib.rs:2:5")
-            && initial.contains("cargo check"),
+            && !initial.contains("cargo check"),
         "{initial}"
     );
     assert!(
@@ -673,7 +673,7 @@ fn runner_hands_off_only_the_pending_check_in_this_worktree_then_goes_quiet() {
         "pub fn f() -> String {\n    \"private\".to_owned()\n}",
     )
     .unwrap();
-    let before = fs::read(root.join("a/.git/muninn/memory/learned.json")).unwrap();
+    let before = fs::read(root.join("a/.git/muninn/memory/learned-v2.json")).unwrap();
     let edited = status("a");
     assert!(
         edited.contains("changed") && edited.contains("unverified"),
@@ -681,7 +681,7 @@ fn runner_hands_off_only_the_pending_check_in_this_worktree_then_goes_quiet() {
     );
     assert_eq!(
         before,
-        fs::read(root.join("a/.git/muninn/memory/learned.json")).unwrap()
+        fs::read(root.join("a/.git/muninn/memory/learned-v2.json")).unwrap()
     );
     let start = json!({"session_id":"next-ide","hook_event_name":"SessionStart"});
     let ctx = hook(&mut cli(root, "a"), "codex", start.clone());
@@ -749,8 +749,8 @@ fn real_rust_recovery_learns_an_edit_and_reuses_it_only_for_a_matching_signature
     fs::write(&file, "pub fn changed_after_check() {}").unwrap();
     assert_eq!(recall(root, "a", &["E0308"])[0]["file_state"], "changed");
     for relative in [
-        "a/.git/muninn/memory/learned.json",
-        "private-home/memory/learned.json",
+        "a/.git/muninn/memory/learned-v2.json",
+        "private-home/memory/learned-v2.json",
     ] {
         let record = fs::read_to_string(root.join(relative)).unwrap();
         assert!(!record.contains("private-value") && !record.contains("internal_"));
@@ -838,7 +838,7 @@ fn typescript_hook_recovery_keeps_private_names_and_unrelated_edits_out() {
         }
     }
     assert!(
-        !fs::read_to_string(root.join("private-home/memory/learned.json"))
+        !fs::read_to_string(root.join("private-home/memory/learned-v2.json"))
             .unwrap()
             .contains("String(x)")
     );
@@ -1093,15 +1093,39 @@ fn zero_tests_or_diagnostics_with_success_status_never_confirm_a_workflow() {
 }
 
 #[test]
+fn upgrading_keeps_confirmed_facts_without_replaying_old_attempts() {
+    let tmp = workspace();
+    let root = tmp.path();
+    let dir = root.join("a/.git/muninn/memory");
+    let fresh = dir.join("learned-v2.json");
+    for id in ["one", "two"] {
+        hook(&mut cli(root, "a"), "claude", shell(id, "cargo test"));
+    }
+    let mut data: Value = serde_json::from_slice(&fs::read(&fresh).unwrap()).unwrap();
+    data["attempts"] = json!({"old":{"command":"OLD-FAILURE-MARKER"}});
+    data["pending"] = json!({"old":{"command":"OLD-TRIAL-MARKER"}});
+    let old = serde_json::to_vec(&data).unwrap();
+    let path = dir.join("learned.json");
+    fs::rename(&fresh, &path).unwrap();
+    fs::write(&path, &old).unwrap();
+    assert_eq!(recall(root, "a", &[])[0]["text"], "cargo test");
+    assert!(!fresh.exists(), "reads must not migrate anything");
+    hook(&mut cli(root, "a"), "claude", shell("new", "cargo check"));
+    let next = fs::read_to_string(fresh).unwrap();
+    assert!(!next.contains("MARKER") && next.contains("cargo test"));
+    assert_eq!(fs::read(path).unwrap(), old);
+}
+
+#[test]
 fn invalid_or_busy_automatic_storage_never_blocks_commands_or_overwrites_notes() {
     let tmp = workspace();
     let root = tmp.path();
     let dir = root.join("a/.git/muninn/memory");
     fs::create_dir_all(&dir).unwrap();
-    let lock = fs::File::create(dir.join("learned.lock")).unwrap();
+    let lock = fs::File::create(dir.join("learned-v2.lock")).unwrap();
     lock.lock().unwrap();
     hook(&mut cli(root, "a"), "claude", shell("1", "cargo test"));
-    let file = dir.join("learned.json");
+    let file = dir.join("learned-v2.json");
     assert!(!file.exists());
     drop(lock);
     fs::write(&file, "{broken").unwrap();

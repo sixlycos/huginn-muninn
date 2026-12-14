@@ -1,18 +1,19 @@
 ---
 name: muninn
-description: Run multiple CLI commands in one tool call and recall verified fixes.
+description: Batch commands and recall verified fixes.
 ---
 
-At the Git root, batch up to 16 non-interactive commands. Authorize each one.
+At the Git root, authorize each command. Up to 16, non-interactive.
 
 ```sh
-muninn run --limit 256 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
+muninn run --limit 256 -- git status -sb ::: git diff --stat
 muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
 ```
 
-`:::` runs independent commands in parallel (4 workers by default). `--flow` gates `:then:` on success.
-For data, use `--limit` (bytes per command). For checks, use `--focus`. `--json` reports exits and skips.
-Treat summaries, truncation and inconclusive checks as partial evidence.
+`:::` runs in parallel. `--flow` gates `:then:` on success.
+Use `--focus` for checks, plain previews for data. `--json` gives exits and skips.
+Git `visible_lines` / `total_lines` count complete rows when known.
+Truncated output cannot prove absence. Never expand or retry without approval.
 
-`muninn status --short` shows pending work. `muninn recall --auto E0308` finds past fixes.
-Verify hints locally. Learning is automatic. Install hooks only on request.
+`muninn status --short` shows pending work. Verify `muninn recall --auto E0308` hints locally.
+Install hooks only on request. After 4.x, each auto test needs a fresh passing trial and explicit approval.

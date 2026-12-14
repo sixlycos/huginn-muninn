@@ -8,7 +8,7 @@ use muninn_recorder::cochange::CochangeCache;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use muninn_recorder::signals::{parse_agy_command_result, parse_claude_exit_code};
 
-use super::book::{Book, Evidence, Fact, DAY};
+use super::book::{Book, Evidence, Fact, BOOK_FILE, DAY};
 use super::recipe::{recognize, Recipe};
 use super::repair::{self, Attempt, Recovery, Repair, Verification};
 use super::{topic_matches, Hit, Memory};
@@ -107,9 +107,9 @@ fn reject(
 ) {
     let dir = repo.common_git_dir.join("muninn/memory");
     let now = Utc::now().timestamp_millis();
-    let attempt = issue
-        .and_then(|i| Attempt::capture(&repo.repo_top, recipe, i, exit, now, session.is_none()));
-    if attempt.is_none() && !dir.join("learned.json").is_file() {
+    let attempt =
+        issue.and_then(|i| Attempt::capture(repo, recipe, i, exit, now, session.is_none()));
+    if attempt.is_none() && !dir.join(BOOK_FILE).is_file() {
         return;
     }
     let _ = Book::edit(&dir, |book| {
@@ -364,7 +364,9 @@ pub(crate) fn observe_edits(repo: &GitRepoPaths, history: &CochangeCache, paths:
             })
             .collect();
     if changes.is_empty()
-        || (changes.iter().all(|(_, test)| test.is_none()) && !dir.join("learned.json").is_file())
+        || (changes.iter().all(|(_, test)| test.is_none())
+            && !dir.join(BOOK_FILE).is_file()
+            && !dir.join("learned.json").is_file())
     {
         return;
     }

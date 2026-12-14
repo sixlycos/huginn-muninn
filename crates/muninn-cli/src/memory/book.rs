@@ -13,6 +13,16 @@ use super::store::{self, Note};
 
 pub(super) const DAY: i64 = 86_400_000;
 const CAPACITY: usize = 64;
+pub(super) const BOOK_FILE: &str = "learned-v2.json";
+
+// Deliberately skip legacy in-flight failures and unconfirmed observations,
+// even when the old representation of an attempt is no longer decodable.
+#[derive(Deserialize)]
+struct LegacyFacts {
+    revision: u64,
+    active: VecDeque<Fact>,
+    archive: VecDeque<Fact>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,17 +79,32 @@ impl Book {
     }
 
     fn read(dir: &Path) -> Result<(Self, Vec<u8>)> {
-        let path = dir.join("learned.json");
-        let file = match File::open(path) {
+        let (file, legacy) = match File::open(dir.join(BOOK_FILE)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((Self::default(), Vec::new()))
+                match File::open(dir.join("learned.json")) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok((Self::default(), Vec::new()))
+                    }
+                    result => (result?, true),
+                }
             }
-            result => result?,
+            result => (result?, false),
         };
         let mut bytes = Vec::new();
         file.take(MAX_LEDGER_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_LEDGER_BYTES, "Oversized learning data");
+        if legacy {
+            let facts: LegacyFacts = serde_json::from_slice(&bytes)?;
+            let book = Self {
+                revision: facts.revision,
+                active: facts.active,
+                archive: facts.archive,
+                ..Self::default()
+            };
+            let before = serde_json::to_vec(&book)?;
+            return Ok((book, before));
+        }
         Ok((serde_json::from_slice(&bytes)?, bytes))
     }
 
@@ -91,14 +116,14 @@ impl Book {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(dir.join("learned.lock"))?;
+            .open(dir.join("learned-v2.lock"))?;
         lock.try_lock()?;
         let (mut book, before) = Self::read(dir)?;
         change(&mut book);
         let after = serde_json::to_vec(&book)?;
         ensure!(after.len() <= MAX_LEDGER_BYTES, "Oversized learning data");
         if before != after {
-            store::publish(&dir.join("learned.json"), &after)?;
+            store::publish(&dir.join(BOOK_FILE), &after)?;
         }
         Ok(())
     }

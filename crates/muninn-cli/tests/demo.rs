@@ -91,7 +91,10 @@ fn empty_report_is_offline_and_excludes_manual_notes() {
     assert_eq!(data["demo"], false);
     assert!(data["cases"].as_array().unwrap().is_empty());
     assert!(data["commands"].as_array().unwrap().is_empty());
-    assert!(!tmp.path().join(".git/muninn/memory/learned.json").exists());
+    assert!(!tmp
+        .path()
+        .join(".git/muninn/memory/learned-v2.json")
+        .exists());
 }
 
 #[test]

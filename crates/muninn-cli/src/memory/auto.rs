@@ -17,6 +17,10 @@ pub(crate) mod turn;
 mod worker;
 pub(crate) use worker::{after_edit, warning, watched};
 
+// Keep the entire permission domain separate, including worker locks, prior
+// trials, queued work, undo receipts and pending Codex notifications.
+const AUTO_DIR: &str = "auto-v2";
+
 const USAGE: &str =
     "muninn auto list | try SOURCE | enable SOURCE | status | receipt [--json] | revoke SOURCE | revoke --all
 Use Git-root-relative paths. Try runs project code once. Enable allows that test on future
@@ -32,8 +36,16 @@ enum State {
     Unverified,
     Passed(usize),
     Reused(usize),
-    Failed(String),
+    Failed(Failure),
     Paused,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Failure {
+    Worker,
+    Launch,
+    Check,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,9 +74,17 @@ struct Rule {
 
 type Rules = BTreeMap<String, Rule>;
 
+// A copied 4.x ledger must not confer authority even in a new directory.
+#[derive(Default, Serialize, Deserialize)]
+enum ApprovalFormat {
+    #[default]
+    V2,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ledger {
+    format: ApprovalFormat,
     rules: Rules,
     history: activity::History,
 }
@@ -73,7 +93,7 @@ fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
     let root = repo.repo_top.canonicalize()?;
     let git = repo.git_dir.canonicalize()?;
     let id = blake3::hash(&serde_json::to_vec(&(&root, git))?);
-    let dir = home.join("auto").join(id.to_hex().as_str());
+    let dir = home.join(AUTO_DIR).join(id.to_hex().as_str());
     ensure!(
         dir.is_absolute()
             && !dir
@@ -109,13 +129,7 @@ fn load_locked(dir: &Path) -> Result<Ledger> {
     );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     File::open(path)?.take(128 * 1024).read_to_end(&mut bytes)?;
-    // Older worktrees have only a source-to-rule map. Do not infer past runs.
-    Ok(serde_json::from_slice(&bytes).or_else(|_| {
-        serde_json::from_slice(&bytes).map(|rules| Ledger {
-            rules,
-            ..Default::default()
-        })
-    })?)
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn lockfile(dir: &Path, name: &str) -> Result<File> {
@@ -365,7 +379,10 @@ pub(crate) fn command(repo: Option<&GitRepoPaths>, home: &Path, args: &[String])
             } else if *source == "--all" {
                 let writer = lockfile(&dir, "writer.lock")?;
                 writer.lock()?;
-                store::publish(&dir.join("tests.json"), b"{}")?;
+                store::publish(
+                    &dir.join("tests.json"),
+                    &serde_json::to_vec(&Ledger::default())?,
+                )?;
                 println!("Cleared all trials and approvals. Already started tests may finish.");
             } else {
                 let removed = edit(&dir, |rules| Ok(rules.remove(*source).is_some()))?;

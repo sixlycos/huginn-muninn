@@ -89,8 +89,9 @@ pub fn format_worktree_status_human(rep: &WorktreeStatusReport) -> String {
     }
     for fail in &rep.open_failures {
         lines.push(format!(
-            "  • [Failure {}x] `{}` (exit {})",
-            fail.occurrences, fail.command, fail.exit_code
+            "  • [Failure {}x] {}",
+            fail.occurrences,
+            fail.summary()
         ));
     }
     for sib in &rep.sibling_worktrees {
@@ -208,7 +209,7 @@ mod tests {
             "sess-a",
             "npm test",
             1,
-            "Error: expected 2 got 1",
+            None,
             Utc::now().timestamp(),
         );
 
@@ -223,7 +224,11 @@ mod tests {
         assert_eq!(status.external_changes.len(), 1);
         assert_eq!(status.external_changes[0].path, "src/app.ts");
         assert_eq!(status.open_failures.len(), 1);
-        assert_eq!(status.open_failures[0].command, "npm test");
+        assert_eq!(
+            status.open_failures[0].kind,
+            muninn_recorder::ledger::FailureKind::JavaScriptTest
+        );
+        assert!(status.open_failures[0].stderr_tail.is_empty());
         assert_eq!(status.recent_denials.len(), 1);
         assert_eq!(status.recent_denials[0].path, "src/app.ts");
         assert!(status

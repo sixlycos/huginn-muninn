@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 description = "Run up to 16 commands in one tool call, trim output and recall verified fixes across projects. A local Rust CLI for coding agents."
