@@ -19,6 +19,8 @@ pub(super) enum Outcome {
 #[derive(Serialize, Deserialize)]
 pub(super) struct Batch {
     at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<String>,
     command: String,
     source_changes: u64,
     outcome: Outcome,
@@ -31,9 +33,11 @@ pub(super) fn record(
     command: String,
     source_changes: u64,
     outcome: Outcome,
+    turn: Option<String>,
 ) {
     history.push_back(Batch {
         at_ms: chrono::Utc::now().timestamp_millis(),
+        turn,
         command,
         source_changes,
         outcome,
@@ -66,8 +70,8 @@ struct Current {
     unverified: usize,
 }
 
-#[derive(Default, Serialize)]
-struct Report {
+#[derive(Default, Serialize, Deserialize)]
+struct Totals {
     source_changes: u64,
     merged: u64,
     runs: usize,
@@ -77,32 +81,43 @@ struct Report {
     superseded: usize,
     revoked: usize,
     unfinished: usize,
+}
+
+impl Totals {
+    fn add(&mut self, batch: &Batch) {
+        self.source_changes = self.source_changes.saturating_add(batch.source_changes);
+        self.merged = self
+            .merged
+            .saturating_add(batch.source_changes.saturating_sub(1));
+        if batch.outcome != Outcome::Reused {
+            self.runs += 1;
+        }
+        match batch.outcome {
+            Outcome::Started => self.unfinished += 1,
+            Outcome::Passed => self.passed += 1,
+            Outcome::Failed => self.failed += 1,
+            Outcome::Reused => self.reused += 1,
+            Outcome::Superseded => self.superseded += 1,
+            Outcome::Revoked => self.revoked += 1,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+struct Report {
+    #[serde(flatten)]
+    totals: Totals,
     current: Current,
     batches: History,
 }
 
 impl Report {
     fn build(repo: &GitRepoPaths, ledger: Ledger) -> Self {
-        let mut report = Self {
-            batches: ledger.history,
-            ..Self::default()
-        };
-        for batch in &report.batches {
-            report.source_changes = report.source_changes.saturating_add(batch.source_changes);
-            report.merged = report
-                .merged
-                .saturating_add(batch.source_changes.saturating_sub(1));
-            if batch.outcome != Outcome::Reused {
-                report.runs += 1;
-            }
-            match batch.outcome {
-                Outcome::Started => report.unfinished += 1,
-                Outcome::Passed => report.passed += 1,
-                Outcome::Failed => report.failed += 1,
-                Outcome::Reused => report.reused += 1,
-                Outcome::Superseded => report.superseded += 1,
-                Outcome::Revoked => report.revoked += 1,
-            }
+        let mut report = Self::default();
+        for mut batch in ledger.history {
+            report.totals.add(&batch);
+            batch.turn = None;
+            report.batches.push_back(batch);
         }
         let mut stale = worker::stale_results(repo, &ledger.rules);
         let live = &mut report.current;
@@ -126,16 +141,19 @@ impl Report {
             println!("  Recent batches in this worktree · {}", self.batches.len());
             println!(
                 "  {} source changes · {} merged · {} Cargo runs · {} passes reused",
-                self.source_changes, self.merged, self.runs, self.reused
+                self.totals.source_changes,
+                self.totals.merged,
+                self.totals.runs,
+                self.totals.reused
             );
             counts(
                 "Runs",
                 &[
-                    (self.passed, "passed"),
-                    (self.failed, "failed"),
-                    (self.superseded, "superseded"),
-                    (self.revoked, "revoked"),
-                    (self.unfinished, "unfinished"),
+                    (self.totals.passed, "passed"),
+                    (self.totals.failed, "failed"),
+                    (self.totals.superseded, "superseded"),
+                    (self.totals.revoked, "revoked"),
+                    (self.totals.unfinished, "unfinished"),
                 ],
             );
             let label = match last.outcome {
@@ -178,6 +196,64 @@ fn counts(title: &str, fields: &[(usize, &str)]) {
     }
 }
 
+// Consume only the delivery tags, never the history shown by auto receipt.
+pub(super) fn take_turn(ledger: &mut Ledger, id: &str) -> TurnAuto {
+    let mut report = Totals::default();
+    for batch in &mut ledger.history {
+        if batch.turn.as_deref() == Some(id) {
+            batch.turn = None;
+            report.add(batch);
+        }
+    }
+    let mut queued = std::collections::BTreeSet::new();
+    let mut skipped = 0;
+    for rule in ledger.rules.values_mut() {
+        if rule.pending_turn.as_deref() == Some(id) {
+            rule.pending_turn = None;
+            if rule.state == State::Queued {
+                queued.insert(&rule.command);
+            } else {
+                skipped += 1;
+            }
+        }
+    }
+    TurnAuto {
+        totals: report,
+        queued: queued.len(),
+        unverified: skipped,
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(super) struct TurnAuto {
+    #[serde(flatten)]
+    totals: Totals,
+    queued: usize,
+    unverified: usize,
+}
+
+impl TurnAuto {
+    pub(super) fn describe(&self, parts: &mut Vec<String>) {
+        use super::turn::count;
+        let report = &self.totals;
+        let pending = self.queued.saturating_add(report.unfinished);
+        count(parts, report.passed, "auto run(s) passed");
+        count(parts, report.failed, "auto run(s) failed");
+        count(parts, report.merged as usize, "change(s) merged");
+        count(parts, report.reused, "reused pass(es)");
+        count(parts, report.superseded, "superseded");
+        count(parts, report.revoked, "revoked");
+        count(parts, pending, "auto check(s) pending");
+        count(parts, self.unverified, "source(s) unverified");
+        if [report.failed, pending, self.unverified, report.superseded]
+            .iter()
+            .any(|n| *n > 0)
+        {
+            parts.push("muninn auto status".to_owned());
+        }
+    }
+}
+
 pub(super) fn show(repo: &GitRepoPaths, ledger: Ledger, json: bool) -> Result<()> {
     let report = Report::build(repo, ledger);
     if json {
@@ -207,6 +283,7 @@ mod tests {
                     "cargo test --test a".into(),
                     i as u64,
                     Outcome::Started,
+                    None,
                 );
                 finish(
                     &mut ledger.history,

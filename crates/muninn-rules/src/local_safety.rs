@@ -77,6 +77,15 @@ pub fn find_live_secret_line(text: &str) -> Option<(usize, &'static str)> {
     None
 }
 
+/// Storage must reject a whole file even when only one credential would be redacted.
+pub fn contains_secret(text: &str) -> bool {
+    let p = safety_patterns();
+    find_live_secret_line(text).is_some()
+        || p.inline_credential
+            .find_iter(text)
+            .any(|m| !p.placeholder.is_match(m.as_str()))
+}
+
 pub fn scrub_secrets(text: &str) -> String {
     let p = safety_patterns();
     let s1 = p.live_secret.replace_all(text, "[REDACTED_SECRET]");

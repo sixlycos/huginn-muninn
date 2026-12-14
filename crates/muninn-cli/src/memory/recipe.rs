@@ -53,6 +53,7 @@ const RECIPES: &[(&str, &[&str])] = &[
             "cargo clippy --workspace --all-targets",
             "cargo clippy -- -D warnings",
             "cargo clippy --workspace --all-targets -- -D warnings",
+            "cargo clippy --workspace --all-targets --locked -- -D warnings",
         ],
     ),
     (

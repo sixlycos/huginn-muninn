@@ -12,13 +12,18 @@ use serde_json::{json, Value};
 pub struct InitOptions {
     pub claude: bool,
     pub codex: bool,
+    pub codex_workflow: bool,
     pub antigravity: bool,
     pub project_rules: bool,
 }
 
 impl InitOptions {
     pub fn is_read_only_preview(&self) -> bool {
-        !(self.claude || self.codex || self.antigravity || self.project_rules)
+        !(self.claude
+            || self.codex
+            || self.codex_workflow
+            || self.antigravity
+            || self.project_rules)
     }
 }
 
@@ -31,7 +36,12 @@ pub fn detect_installed_ades(cwd: &Path, user_home: &Path) -> Vec<(&'static str,
         ));
     }
     if user_home.join(".codex").exists() || cwd.join(".codex").exists() {
-        found.push(("Codex", "Opt-in Hook via `muninn init --codex`".to_string()));
+        let flag = if cwd.join(".git").exists() {
+            "--codex-workflow"
+        } else {
+            "--codex"
+        };
+        found.push(("Codex", format!("Opt in via `muninn init {flag}`")));
     }
     if user_home.join(".gemini/config").exists() || cwd.join(".agents").exists() {
         found.push((
@@ -84,6 +94,17 @@ fn current_muninn_command_str() -> String {
 /// - With NO flags: 100% read-only! Auto-senses polyglot repo layout + installed ADEs and prints explicit opt-in commands.
 /// - With explicit flags: writes ONLY the requested integration after creating a `.muninn.bak` backup.
 pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<String> {
+    anyhow::ensure!(
+        !(opts.codex && opts.codex_workflow),
+        "Choose one Codex integration at a time"
+    );
+    if opts.codex_workflow {
+        anyhow::ensure!(
+            cwd.join(".git").exists(),
+            "Codex workflow requires a Git worktree"
+        );
+        check_workflow_paths(cwd)?;
+    }
     let scan = scan_workspace_topology(cwd);
     let ades = detect_installed_ades(cwd, user_home);
     let mut out = Vec::new();
@@ -135,6 +156,9 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
             for (name, _) in &ades {
                 match *name {
                     "Claude Code" => suggested_flags.push("--claude"),
+                    "Codex" if cwd.join(".git").exists() => {
+                        suggested_flags.push("--codex-workflow")
+                    }
                     "Codex" => suggested_flags.push("--codex"),
                     "Antigravity" => suggested_flags.push("--antigravity"),
                     _ => {}
@@ -155,7 +179,8 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
                 .to_string(),
         );
         out.push("  muninn init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .muninn.bak)".to_string());
-        out.push("  muninn init --codex           Register Pre/Post hooks in `~/.codex/hooks.json` (creates .muninn.bak)".to_string());
+        out.push("  muninn init --codex-workflow  Focus checks, run approved edit tests and report at Stop in this project (.codex/hooks.json)".to_string());
+        out.push("  muninn init --codex           Register full recording hooks in ~/.codex/hooks.json (creates .muninn.bak)".to_string());
         out.push("  muninn init --antigravity     Register Pre/Post hooks in `~/.gemini/config/hooks.json` (creates .muninn.bak)".to_string());
         return Ok(out.join("\n"));
     }
@@ -216,6 +241,14 @@ disabled_rules = []
                 out.push(format!("  • Registered Codex hooks in {}", p.display()))
             }
             InstallOutcome::Skipped(msg) => out.push(format!("  • Codex: {msg}")),
+        }
+    }
+    if opts.codex_workflow {
+        match install_harness_hook(cwd, "codex-workflow", &muninn_bin)? {
+            InstallOutcome::Installed(p) => out.push(format!(
+                "  • Registered project Codex workflow in {}\n    Review PreToolUse (Bash), PostToolUse (apply_patch) and Stop in /hooks. No tests approved.\n    Remove with muninn uninstall --codex-workflow", p.display()
+            )),
+            InstallOutcome::Skipped(msg) => out.push(format!("  • Codex workflow: {msg}")),
         }
     }
     if opts.antigravity {
@@ -297,7 +330,14 @@ fn is_cm_or_muninn_hook_handler(handler: &Value, harness: &str) -> bool {
             }
         }
     }
-    matches!(tokens.as_slice(), [exe, command, target, ..]
+    let words = match tokens.as_slice() {
+        [amp, rest @ ..] if amp == "&" && matches!(harness, "codex" | "codex-workflow") => rest,
+        rest => rest,
+    };
+    if harness == "codex-workflow" {
+        return matches!(words, [exe, command] if is_cm_or_muninn_bin(exe) && command == "codex-hook");
+    }
+    matches!(words, [exe, command, target, ..]
         if is_cm_or_muninn_bin(exe) && command.eq_ignore_ascii_case("hook")
             && harness_matches_arg(target, harness))
 }
@@ -358,6 +398,42 @@ fn strip_managed_hooks_from_event_map(
     changed
 }
 
+// Project configuration is in the checkout. Do not follow links to a user's
+// global hook file or restore a backup from outside this worktree.
+fn check_workflow_paths(root: &Path) -> Result<()> {
+    let dir = root.join(".codex");
+    for path in [
+        dir.clone(),
+        dir.join("hooks.json"),
+        dir.join("hooks.json.muninn.bak"),
+        dir.join("hooks.json.cm.bak"),
+    ] {
+        let metadata = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            other => other?,
+        };
+        anyhow::ensure!(
+            (if path == dir {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            }) && path.canonicalize()?.starts_with(root.canonicalize()?),
+            "Unsafe Codex workflow path {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn write_hook_file(harness: &str, path: &Path, bytes: &[u8]) -> Result<()> {
+    if harness == "codex-workflow" {
+        // Replace the directory entry. A checkout may hard-link the old file.
+        crate::memory::publish(path, bytes)
+    } else {
+        Ok(fs::write(path, bytes)?)
+    }
+}
+
 fn install_harness_hook(
     user_home: &Path,
     harness: &str,
@@ -365,12 +441,21 @@ fn install_harness_hook(
 ) -> Result<InstallOutcome> {
     let cfg_path = match harness {
         "claude" => user_home.join(".claude").join("settings.json"),
-        "codex" => user_home.join(".codex").join("hooks.json"),
+        "codex" | "codex-workflow" => user_home.join(".codex").join("hooks.json"),
         "antigravity" => user_home.join(".gemini").join("config").join("hooks.json"),
         _ => anyhow::bail!("Unsupported harness `{harness}`"),
     };
 
     let mut root = read_config(&cfg_path)?;
+    if harness == "codex-workflow" {
+        anyhow::ensure!(
+            !root
+                .get("hooks")
+                .is_some_and(|v| value_invokes_cm_hook(v, "codex")),
+            "A full project Codex hook already exists in {}",
+            cfg_path.display()
+        );
+    }
     if harness == "antigravity" {
         if let Some((group, _)) = root.iter().find(|(_, v)| value_invokes_cm_hook(v, harness)) {
             return Ok(InstallOutcome::Skipped(format!(
@@ -392,13 +477,14 @@ fn install_harness_hook(
         )));
     }
 
-    let cmd_for = |ev: &str| {
-        if muninn_bin == "muninn" {
-            format!("muninn hook {harness} --event {ev}")
-        } else {
-            format!("\"{muninn_bin}\" hook {harness} --event {ev}")
-        }
+    let invoke = if matches!(harness, "codex" | "codex-workflow") {
+        crate::hook::codex::invocation(muninn_bin).context("Unsupported Muninn executable path")?
+    } else if muninn_bin == "muninn" {
+        muninn_bin.to_owned()
+    } else {
+        format!("\"{muninn_bin}\"")
     };
+    let cmd_for = |ev: &str| format!("{invoke} hook {harness} --event {ev}");
 
     if harness == "antigravity" {
         // Antigravity `hooks.json` uses named top-level hook groups that merge sequentially
@@ -431,12 +517,25 @@ fn install_harness_hook(
             if event == "PostToolUseFailure" && harness != "claude" {
                 continue;
             }
-            let mut entry = json!({ "hooks": [{ "type": "command", "command": cmd_for(event) }] });
-            match event {
-                "PreToolUse" | "PostToolUse" => entry["matcher"] = json!(".*"),
-                "PostToolUseFailure" => entry["matcher"] = json!("Bash|PowerShell"),
-                _ => {}
-            }
+            let entry = if harness == "codex-workflow" {
+                let mut entry = json!({"hooks":[{"type":"command","command":format!("{invoke} codex-hook"),"timeout":5}]});
+                match event {
+                    "PreToolUse" => entry["matcher"] = json!("^Bash$"),
+                    "PostToolUse" => entry["matcher"] = json!("^apply_patch$"),
+                    "Stop" => (),
+                    _ => continue,
+                }
+                entry
+            } else {
+                let mut entry =
+                    json!({ "hooks": [{ "type": "command", "command": cmd_for(event) }] });
+                match event {
+                    "PreToolUse" | "PostToolUse" => entry["matcher"] = json!(".*"),
+                    "PostToolUseFailure" => entry["matcher"] = json!("Bash|PowerShell"),
+                    _ => {}
+                }
+                entry
+            };
             hooks
                 .entry(event)
                 .or_insert_with(|| json!([]))
@@ -455,12 +554,12 @@ fn install_harness_hook(
         fs::create_dir_all(parent)?;
     }
     backup_file_once(&cfg_path)?;
-    fs::write(&cfg_path, serde_json::to_string_pretty(&root)?)
+    write_hook_file(harness, &cfg_path, &serde_json::to_vec_pretty(&root)?)
         .with_context(|| format!("Failed writing {}", cfg_path.display()))?;
     Ok(InstallOutcome::Installed(cfg_path))
 }
 
-pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
+pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
     let home = user_home
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_user_home);
@@ -475,6 +574,11 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
         ),
         ("--codex", "codex", home.join(".codex").join("hooks.json")),
         (
+            "--codex-workflow",
+            "codex-workflow",
+            cwd.join(".codex").join("hooks.json"),
+        ),
+        (
             "--antigravity",
             "antigravity",
             home.join(".gemini").join("config").join("hooks.json"),
@@ -482,6 +586,12 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
     ] {
         if !all && !args.iter().any(|a| a == flag) {
             continue;
+        }
+        if harness == "codex-workflow" {
+            if args.is_empty() || !cwd.join(".git").exists() {
+                continue;
+            }
+            check_workflow_paths(cwd)?;
         }
         let muninn_bak = PathBuf::from(format!("{}.muninn.bak", file.display()));
         let legacy_bak = PathBuf::from(format!("{}.cm.bak", file.display()));
@@ -531,16 +641,24 @@ pub fn run_uninstall(_cwd: &Path, user_home: Option<&Path>, args: &[String]) -> 
             continue;
         }
         // Reuse the exact original bytes only when no unrelated settings changed.
-        if let Some((bak, label)) = active_bak {
+        if let Some((bak, label)) = &active_bak {
             if root == original {
-                fs::copy(&bak, &file)?;
-                fs::remove_file(&bak)?;
+                if harness == "codex-workflow" {
+                    write_hook_file(harness, &file, &fs::read(bak)?)?;
+                } else {
+                    fs::copy(bak, &file)?;
+                }
+                fs::remove_file(bak)?;
                 actions.push(format!("Restored {} from {label} backup", file.display()));
                 continue;
             }
             actions.push(format!("Kept later settings and backup {}", bak.display()));
         }
-        fs::write(&file, serde_json::to_string_pretty(&root)?)?;
+        if harness == "codex-workflow" && root.is_empty() && active_bak.is_none() {
+            fs::remove_file(&file)?;
+        } else {
+            write_hook_file(harness, &file, &serde_json::to_vec_pretty(&root)?)?;
+        }
         actions.push(format!(
             "Removed muninn/cm `{harness}` hook entries from {}",
             file.display()

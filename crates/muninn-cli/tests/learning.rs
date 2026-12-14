@@ -376,6 +376,13 @@ fn real_edits_reuse_cached_git_partners_and_retire_weaker_associations() {
     use muninn_recorder::{cochange::CochangeCache, git_store::discover_git_repo};
     let tmp = workspace();
     let root = tmp.path();
+    // The Codex edit filter asks Git to evaluate local and global ignore rules.
+    assert!(Command::new("git")
+        .current_dir(root.join("a"))
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
     let repo = discover_git_repo(&root.join("a")).unwrap();
     fs::write(
         repo.repo_top.join("Cargo.toml"),

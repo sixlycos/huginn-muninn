@@ -407,16 +407,8 @@ impl GateVerdict {
                 "decision": "deny",
                 "reason": msg,
             }),
-            HarnessKind::Codex => json!({
-                "permissionDecision": "deny",
-                "permissionDecisionReason": msg,
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": msg,
-                }
-            }),
-            HarnessKind::Claude => json!({
+            // Codex ignores the entire verdict if duplicate top-level fields are present.
+            HarnessKind::Claude | HarnessKind::Codex => json!({
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",

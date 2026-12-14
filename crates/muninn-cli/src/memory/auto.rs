@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::{learned, store, target};
 
 mod activity;
+pub(crate) mod turn;
 mod worker;
-pub(crate) use worker::{after_edit, warning};
+pub(crate) use worker::{after_edit, warning, watched};
 
 const USAGE: &str =
     "muninn auto list | try SOURCE | enable SOURCE | status | receipt [--json] | revoke SOURCE | revoke --all
@@ -53,6 +54,8 @@ struct Rule {
     queued_at_ms: i64,
     #[serde(default)]
     pending_changes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<Receipt>,
 }
@@ -229,6 +232,7 @@ fn candidate(root: &Path, cache: &CochangeCache, source: &str) -> Option<Rule> {
         state: State::Trial,
         queued_at_ms: 0,
         pending_changes: 0,
+        pending_turn: None,
         receipt: None,
     })
 }

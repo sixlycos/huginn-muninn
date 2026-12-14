@@ -35,7 +35,29 @@ fn launch(repo: &GitRepoPaths) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Result<Vec<String>> {
+// Filter by the approval list before opening any file mentioned in a Codex
+// patch. The enqueue operation below checks the rules again under lock.
+pub(crate) fn watched(
+    repo: &GitRepoPaths,
+    home: &Path,
+) -> Result<std::collections::HashSet<String>> {
+    if disabled() || !home.join("auto").is_dir() {
+        return Ok(Default::default());
+    }
+    let rules = load(&directory(repo, home)?)?.rules;
+    Ok(rules
+        .into_iter()
+        .filter(|(_, r)| !matches!(r.state, State::Trial | State::Paused))
+        .map(|(source, _)| source)
+        .collect())
+}
+
+pub(crate) fn after_edit(
+    repo: &GitRepoPaths,
+    home: &Path,
+    paths: &[&str],
+    codex: Option<(&str, usize)>,
+) -> Result<Vec<String>> {
     if disabled() || !home.join("auto").is_dir() {
         return Ok(Vec::new());
     }
@@ -50,6 +72,7 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
         // An observed edit outside the watched group makes an undo inconclusive.
         let group = paths
             .first()
+            .filter(|_| codex.is_none_or(|(_, total)| total == paths.len()))
             .and_then(|p| rules.get(*p))
             .filter(|first| {
                 paths.iter().all(|p| {
@@ -75,6 +98,7 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
                 continue;
             }
             let Ok(hash) = digest(&repo.repo_top, source) else {
+                rule.pending_turn = codex.map(|(id, _)| id.to_owned());
                 rule.state = State::Paused;
                 continue;
             };
@@ -82,6 +106,10 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
             if rule.source_hash != hash || rule.state == State::Unverified {
                 if rule.state != State::Queued {
                     rule.pending_changes = 0;
+                    rule.pending_turn = codex.map(|(id, _)| id.to_owned());
+                } else if rule.pending_turn.as_deref() != codex.map(|(id, _)| id) {
+                    // Coalesced edits from different turns have no single owner.
+                    rule.pending_turn = None;
                 }
                 if rule.source_hash != hash {
                     rule.pending_changes = rule.pending_changes.saturating_add(1);
@@ -190,6 +218,12 @@ fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
         .values()
         .filter(|r| queued(r))
         .fold(0u64, |sum, r| sum.saturating_add(r.pending_changes));
+    let turn = first.pending_turn.clone().filter(|id| {
+        rules
+            .values()
+            .filter(|r| queued(r))
+            .all(|r| r.pending_turn.as_ref() == Some(id))
+    });
     if let Some(count) = rules.values().filter(|r| queued(r)).find_map(|r| {
         r.receipt
             .as_ref()
@@ -198,12 +232,13 @@ fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
     }) {
         for rule in rules.values_mut().filter(|r| queued(r)) {
             rule.state = State::Reused(count);
+            rule.pending_turn = None;
             rule.receipt = Some(Receipt {
                 snapshot: key.clone(),
                 passed: Some(count),
             });
         }
-        activity::record(&mut ledger.history, command, changes, Outcome::Reused);
+        activity::record(&mut ledger.history, command, changes, Outcome::Reused, turn);
         return Next::Again;
     }
     let child = spawn_test(&repo.repo_top, first);
@@ -211,6 +246,7 @@ fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
         rule.receipt = None;
         if rule.state == State::Queued {
             rule.state = if child.is_ok() {
+                rule.pending_turn = None;
                 State::Running
             } else {
                 State::Failed("could not launch Cargo".into())
@@ -229,6 +265,7 @@ fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
                 command.clone(),
                 changes,
                 Outcome::Started,
+                turn,
             );
             Next::Run(command, key, child)
         }
@@ -371,6 +408,14 @@ pub(super) fn status(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
 }
 
 pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
+    next_warning(repo, home, |_, _| true)
+}
+
+pub(super) fn next_warning(
+    repo: &GitRepoPaths,
+    home: &Path,
+    mut fresh: impl FnMut(&str, i64) -> bool,
+) -> Option<String> {
     if disabled() || !home.join("auto").is_dir() {
         return None;
     }
@@ -380,7 +425,7 @@ pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
         if !learned::source_path(path) || !learned::source_path(&rule.test) {
             return None;
         }
-        match rule.state {
+        let hint = match rule.state {
             State::Failed(_) if current(repo, path, rule).is_ok() && !stale(rule) => Some(format!(
                 "[auto test failed] {path} -> {} | muninn auto status",
                 rule.test
@@ -389,7 +434,8 @@ pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
                 "[auto test paused] {path} | muninn auto try {path}"
             )),
             _ => None,
-        }
+        }?;
+        fresh(&hint, rule.queued_at_ms).then_some(hint)
     })
 }
 

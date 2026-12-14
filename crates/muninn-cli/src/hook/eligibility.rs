@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use muninn_protocol::NormalizedEvent;
 use muninn_recorder::git_store::GitRepoPaths;
-use muninn_rules::local_safety::{find_live_secret_line, is_env_secret_file};
+use muninn_rules::local_safety::{contains_secret, is_env_secret_file};
 use serde_json::Value;
 
 const MAX_BYTES: u64 = 300 * 1024;
@@ -121,7 +121,7 @@ fn clean_text(path: &Path) -> bool {
     file.take(MAX_BYTES + 1).read_to_string(&mut text).is_ok()
         && text.len() <= MAX_BYTES as usize
         && !text.contains('\0')
-        && find_live_secret_line(&text).is_none()
+        && !contains_secret(&text)
 }
 
 // Ask Git once, including tracked files that now match an ignore rule.

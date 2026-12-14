@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `muninn init --codex-workflow` registers three project hooks for focused checks, approved tests after local patches and a turn receipt. Read the latest recorded turn with `muninn receipt [--json]`.
+- Codex recording hooks filter private, ignored, linked and nonlocal targets before taking snapshots. Denials now use the nested permission fields accepted by Codex.
 - `muninn run --focus` distills long logs into diagnostics and test counts. `--flow` chains parallel groups and reports skipped steps. In combination, the flags also stop on recognized empty tests or failures masked by a zero exit.
 - Rust and TypeScript checks can learn a verified edit from a single diagnostic, source change and passing retry. Repeated type-specific fixes become reusable in compatible local projects. A pending direct check can appear in the next worktree handoff for up to one hour.
 - `muninn guide` prints the portable agent skill. `demo --html` and `recall --html` create offline replays for examples and local project evidence. Windows ZIPs include `OPEN-ME.html`.

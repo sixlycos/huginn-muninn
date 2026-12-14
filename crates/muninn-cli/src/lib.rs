@@ -71,9 +71,10 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn auto list|status          Discover related tests or inspect this worktree's approvals
   muninn auto receipt [--json]     Show actual runs, merged changes and reused passes
+  muninn receipt [--json]          Read the last recorded Codex turn in this worktree
   muninn auto try|enable|revoke SOURCE     Trial, approve or revoke one after-edit test
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
-  muninn init [--claude|--codex|--antigravity|--project-rules]
+  muninn init [--claude|--codex|--codex-workflow|--antigravity|--project-rules]
   muninn uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
   muninn doctor                    Verify local Git, rules, legacy ~/.cm hints & environment health
 
@@ -326,6 +327,28 @@ fn run() -> Result<i32> {
     let rest = &args[1..];
 
     match sub {
+        "receipt" => {
+            ensure!(
+                rest.is_empty() || rest == ["--json"],
+                "Usage: muninn receipt [--json]"
+            );
+            memory::auto::turn::show(
+                git_repo
+                    .as_ref()
+                    .context("Run muninn receipt in a Git worktree")?,
+                &muninn_home,
+                !rest.is_empty(),
+            )?;
+            Ok(0)
+        }
+        "codex-hook" => {
+            ensure!(rest.is_empty(), "Usage: muninn codex-hook");
+            let mut raw = Vec::new();
+            io::stdin().read_to_end(&mut raw)?;
+            let payload = hook::parse_hook_stdin_bytes(&raw);
+            println!("{}", hook::codex::handle(&payload, &cwd, &muninn_home));
+            Ok(0)
+        }
         "auto" => memory::auto::command(git_repo.as_ref(), &muninn_home, rest),
         "remember" | "recall" | "archive" => {
             memory::Memory::new(git_repo.as_ref(), &muninn_home).command(sub, rest)
@@ -334,6 +357,7 @@ fn run() -> Result<i32> {
             let opts = InitOptions {
                 claude: rest.iter().any(|a| a == "--claude"),
                 codex: rest.iter().any(|a| a == "--codex"),
+                codex_workflow: rest.iter().any(|a| a == "--codex-workflow"),
                 antigravity: rest.iter().any(|a| a == "--antigravity"),
                 project_rules: rest.iter().any(|a| a == "--project-rules"),
             };

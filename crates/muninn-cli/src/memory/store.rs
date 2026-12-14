@@ -36,7 +36,7 @@ fn load(dir: &Path) -> Result<Catalog> {
         .with_context(|| format!("Cannot read {}", path.display()))
 }
 
-pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = NamedTempFile::new_in(path.parent().context("Missing memory directory")?)?;
     tmp.write_all(bytes)?;
     tmp.persist(path)?;

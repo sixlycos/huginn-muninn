@@ -51,6 +51,20 @@ Changing the test, branch, relevant manifests, root lockfile, build or Cargo con
 - A run starts when Cargo launches, even if multiple files share the command. A completed run has one outcome. Superseded and revoked runs contribute no passing tests. A started run without a recorded outcome stays unfinished. `tests_passed` is present only for an accepted pass.
 - The final line rechecks current approved sources. A previous pass can coexist with an unverified source after an external edit. For the exact path and failure summary use `muninn auto status`. An empty report carries no evidence of passing checks.
 
+### Codex turn receipt
+
+The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at Stop for a turn with recorded activity. There is no success message in the model context. A repeated Stop or a turn with no work is silent. `muninn receipt` reads the last recorded turn in this worktree with its UTC timestamp. Reading it again has no side effects. `muninn receipt --json` returns `null` before the first receipt.
+
+| JSON field | Evidence |
+| --- | --- |
+| `at_ms` | UTC time of the Stop snapshot in Unix milliseconds |
+| `checks.passed`, `failed`, `inconclusive` | Foreground checks completed by the runner. A zero exit with a recognized empty suite or error is inconclusive |
+| `checks.hidden_bytes` | Sum of stdout and stderr bytes withheld from successful foreground checks. This measures output volume only |
+| `checks.hints` | History hints actually included with a diagnostic |
+| `auto` | Batch counters from the worktree receipt, restricted to the same session and turn. `queued` counts distinct commands waiting to start, `unfinished` counts started batches with no recorded outcome and `unverified` counts queued sources that could not proceed |
+
+The snapshot reflects the moment the turn ended. A background test can finish later. Use `muninn auto status` for its current result. If a batch combines edits from several turns, only the worktree report takes credit. Successful checks are still quiet if storage is unavailable, and an unwritten result contributes no count.
+
 ## Run checks
 
 ```sh
@@ -87,8 +101,9 @@ Discovery supports conventional `tests/NAME.rs` files in root packages and expli
 | Command | Result |
 | --- | --- |
 | `muninn init` | Preview related files, a first check when available, project topology and compatible IDEs without writing files |
-| `muninn init --claude\|--codex\|--antigravity\|--project-rules` | Explicitly enable the selected integration or starter project rules |
-| `muninn uninstall --claude\|--codex\|--antigravity\|--all` | Remove managed hooks, preserving later settings |
+| `muninn init --codex-workflow` | Register three project handlers in `.codex/hooks.json`. Review them in Codex. No tests are approved by setup |
+| `muninn init --claude\|--codex\|--antigravity\|--project-rules` | Register full hooks in the selected user profile or create starter project rules |
+| `muninn uninstall --claude\|--codex\|--codex-workflow\|--antigravity\|--all` | Remove managed hooks, preserving later settings |
 | `muninn doctor` | Inspect local Git, the Muninn home, legacy config and rules |
 | `muninn brief [paths...]` | Inspect subprojects, exports, import-bound callers and the branch pin |
 | `muninn check [files...] [--fast] [--json]` | Check code rules, caller signatures and affected subprojects. Fast mode skips subproject checks |

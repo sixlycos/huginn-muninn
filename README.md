@@ -43,6 +43,14 @@ Start with **`muninn init`** at your Git root. Muninn looks for tests, docs and 
 
 Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155 tokens in `o200k_base`). [Claude Code, Codex and Antigravity hooks](./docs/ADE_SETUP.md) are optional.
 
+## Let Codex handle routine checks
+
+Run `muninn init` at the Git root to preview the project. To opt in for this worktree, run `muninn init --codex-workflow` and review the three project handlers in Codex `/hooks`. Keep the generated `.codex/hooks.json` local. It contains an absolute executable path.
+
+Huginn runs recognized checks such as `cargo test --workspace --locked` once when Codex requests them. On success the tool returns the exit status with no log. Failures and inconclusive checks keep their diagnostics. Muninn listens for successful local patches and runs only the tests you approve below. The project handlers create no undo snapshots.
+
+At the end of a turn, Codex receives one human-readable receipt if there is work to report. Use `muninn receipt` to read the last recorded turn or `muninn uninstall --codex-workflow` to remove the integration. [Setup and limits](./docs/ADE_SETUP.md#openai-codex)
+
 ## Run a related test after edits
 
 In a trusted Rust checkout, `muninn auto list` shows which sources and tests changed together, how often and which command would run. In this repo, `muninn auto try crates/muninn-cli/src/memory.rs` runs the `learning` suite once. A passing trial shows a separate `muninn auto enable` command for you to approve.

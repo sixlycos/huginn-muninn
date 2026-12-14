@@ -43,6 +43,14 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 内置 `muninn guide` 与 [Agent 技能](./skills/muninn/SKILL.md) 一致（`o200k_base` 下 155 tokens）。[Claude Code、Codex 或 Antigravity Hook](./docs/ADE_SETUP.md) 可按需启用。
 
+## 让 Codex 接手日常检查
+
+在 Git 根目录运行 `muninn init` 预览。想在当前工作树启用时，运行 `muninn init --codex-workflow`，再到 Codex 的 `/hooks` 审核三个项目处理器。`.codex/hooks.json` 含本机程序的绝对路径，请保留在本地。
+
+Codex 发起 `cargo test --workspace --locked` 这类能在项目清单中核对的检查时，福金接手执行一次。成功时只保留退出状态，失败或没有测到用例时留下诊断。雾尼只在本地补丁成功后触发下方已授权的测试。这套项目接入不会保存撤销快照。
+
+本轮有记录时，Codex 会收到一条给人看的回执。用 `muninn receipt` 重看最近一次有记录的任务，用 `muninn uninstall --codex-workflow` 移除接入。[接入范围与限制](./docs/ADE_SETUP.md#openai-codex)
+
 ## 修改后自动跑关联测试
 
 在可信的 Rust 仓库运行 `muninn auto list`，查看源码、关联测试、共同提交比例和具体命令。例如在本仓库，`muninn auto try crates/muninn-cli/src/memory.rs` 会试跑一次 `learning` 测试组。试跑通过后，只有明确执行输出中的 `muninn auto enable` 命令才会授权。

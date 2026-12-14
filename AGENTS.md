@@ -21,7 +21,7 @@ This measures two local commands and replays simulated hook events in temporary 
 
 Build with `cargo build --release --locked`. The executables live in `target/release`. Use `muninn doctor` to check an installation. Always preview with `muninn init` first. It writes no files.
 
-Enable only the requested target with `muninn init --claude`, `muninn init --codex`, `muninn init --antigravity` or `muninn init --project-rules`. See [setup, backups and removal](./docs/ADE_SETUP.md). Remove one integration with the matching uninstall flag. Reserve `muninn uninstall --all` for an explicit request to remove all managed hooks.
+Enable only the requested target with `muninn init --claude`, `muninn init --codex-workflow` (project checks and receipts), `muninn init --codex` (full user-level recording), `muninn init --antigravity` or `muninn init --project-rules`. See [setup, backups and removal](./docs/ADE_SETUP.md). Remove one integration with the matching uninstall flag. Reserve `muninn uninstall --all` for an explicit request to remove all managed hooks.
 
 ## Verify changes to this repo
 

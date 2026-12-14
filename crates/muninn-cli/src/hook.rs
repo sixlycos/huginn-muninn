@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub(crate) mod codex;
 mod eligibility;
 
 use std::collections::HashMap;
@@ -95,7 +96,7 @@ fn push_unique_path(
 /// Extract all edited/added/moved/deleted target file paths from a normalized hook event.
 /// Supports single-file tools (`Path`, `file_path`, `TargetFile`, `AbsolutePath`, ...) as well as
 /// Codex `apply_patch` multi-file patches (`tool_input.command` per HOOK_FACTS.md F3).
-pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec<PathBuf> {
+fn edit_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -132,6 +133,11 @@ pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec
         }
     }
 
+    paths
+}
+
+fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec<PathBuf> {
+    let paths = edit_paths(ev, cwd);
     if ev.harness == HarnessKind::Codex {
         return discover_git_repo(cwd)
             .map(|repo| eligibility::eligible(&repo, paths))
@@ -654,7 +660,7 @@ pub fn handle_hook_command_full(
                     && ev.tool_response["is_error"] != true
                     && discover_git_repo(&cwd).as_ref() == Some(repo)
                 {
-                    memory::auto::after_edit(repo, cm_home, &paths).unwrap_or_else(|_| {
+                    memory::auto::after_edit(repo, cm_home, &paths, None).unwrap_or_else(|_| {
                         cochange_notes
                             .push("Auto test unavailable. Check muninn auto status.".into());
                         Vec::new()
@@ -1164,7 +1170,7 @@ mod tests {
             "got: {r_post}"
         );
 
-        // Codex PreToolUse deny on root wipe preserves legacy + hookSpecificOutput format
+        // Codex rejects duplicate top-level permission fields.
         let codex_wipe = json!({
             "session_id": "thr-codex-1",
             "cwd": ws.path().to_string_lossy(),
@@ -1180,7 +1186,7 @@ mod tests {
             ws.path(),
             cm_home.path(),
         );
-        assert_eq!(r_codex["permissionDecision"], "deny");
+        assert_eq!(r_codex.as_object().unwrap().len(), 1);
         assert_eq!(r_codex["hookSpecificOutput"]["hookEventName"], "PreToolUse");
         assert_eq!(r_codex["hookSpecificOutput"]["permissionDecision"], "deny");
     }
@@ -2102,8 +2108,9 @@ mod tests {
             ws.path(),
             cm_home.path(),
         );
-        assert_eq!(deny_resp["permissionDecision"], "deny");
-        let deny_reason = deny_resp["permissionDecisionReason"].as_str().unwrap_or("");
+        let verdict = &deny_resp["hookSpecificOutput"];
+        assert_eq!(verdict["permissionDecision"], "deny");
+        let deny_reason = verdict["permissionDecisionReason"].as_str().unwrap_or("");
         assert!(deny_reason.contains("File changed outside any agent since the last AI write:"));
         assert!(deny_reason.contains("Retry the edit to proceed."));
 

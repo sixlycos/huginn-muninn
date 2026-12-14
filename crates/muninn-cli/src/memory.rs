@@ -23,7 +23,19 @@ pub(crate) use discovery::first_check;
 pub(crate) use learned::{observe_batch, observe_edits, observe_shell, pending, start_run, Check};
 use repair::Repair;
 pub(crate) use replay::demo_report;
+pub(crate) use store::publish;
 use store::Note;
+
+// The exact string will be passed back to the host shell. Accept only a single
+// printable literal, including Cargo integration tests verified in this checkout.
+pub(crate) fn codex_check(cmd: &str, root: &Path) -> bool {
+    cmd.trim() == cmd
+        && cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" -_./".contains(&b))
+        && recipe::recognize(cmd, root)
+            .is_some_and(|r| !matches!(r.key.as_str(), "rust.build" | "node.build"))
+}
 
 const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
 muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]

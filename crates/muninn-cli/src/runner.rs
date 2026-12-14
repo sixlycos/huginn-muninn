@@ -30,7 +30,7 @@ pub(crate) struct Outcome {
     #[serde(skip)]
     pub check: Option<crate::memory::Check>,
     #[serde(skip)]
-    history_hint: bool,
+    pub(crate) history_hint: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
 }
@@ -356,9 +356,21 @@ pub(crate) fn run(args: &[String]) -> Result<i32> {
     let mut flow = false;
     let mut json = false;
     let mut show_receipt = false;
+    let mut codex_turn = None;
     let mut rest = args.iter();
     while let Some(flag) = rest.as_slice().first() {
         match flag.as_str() {
+            "--codex-turn" => {
+                rest.next();
+                let id = rest.next().context(USAGE)?;
+                ensure!(
+                    codex_turn.is_none()
+                        && id.len() == 32
+                        && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "{USAGE}"
+                );
+                codex_turn = Some(id);
+            }
             "--jobs" | "--limit" => {
                 let is_jobs = flag == "--jobs";
                 rest.next();
@@ -410,6 +422,25 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
         ends.push(commands.len());
     }
     validate(&commands, jobs, limit)?;
+    let codex = if let Some(turn) = codex_turn {
+        let cwd = std::env::current_dir()?;
+        let repo = muninn_recorder::git_store::discover_git_repo(&cwd)
+            .filter(|r| r.repo_top == cwd)
+            .context("Codex check requires a Git root")?;
+        ensure!(
+            focus
+                && !flow
+                && !json
+                && !show_receipt
+                && commands.len() == 1
+                && !commands[0].iter().any(|s| s.contains(char::is_whitespace))
+                && crate::memory::codex_check(&commands[0].join(" "), &cwd),
+            "Expected a single recognized Codex check"
+        );
+        Some((repo, turn))
+    } else {
+        None
+    };
     let start = Instant::now();
     let mut results = Vec::with_capacity(commands.len());
     let witness = format!(
@@ -432,6 +463,19 @@ With --flow --focus an inconclusive check (e.g. zero tests) stops the flow with 
         results.append(&mut group);
         if exit != 0 {
             break;
+        }
+    }
+    if let Some((repo, turn)) = codex {
+        let row = &results[0];
+        // Receipt storage may be read-only in the host sandbox.
+        let _ = crate::memory::auto::turn::focused(
+            &repo,
+            &muninn_protocol::resolve_muninn_home(),
+            turn,
+            row,
+        );
+        if row.exit == 0 && !row.inconclusive {
+            return Ok(exit);
         }
     }
     if json {

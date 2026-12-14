@@ -1,0 +1,126 @@
+//! Project-scoped Codex integration. Never enter the recording or undo hooks.
+use super::*;
+use crate::memory::auto::turn;
+
+fn id<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
+    payload[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+}
+
+pub(crate) fn invocation(path: &str) -> Option<String> {
+    if !Path::new(path).is_absolute()
+        || path.contains(['\'', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}'])
+        || path.contains(char::is_control)
+    {
+        return None;
+    }
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    let invoke = if cfg!(windows) { "& " } else { "" };
+    Some(format!("{invoke}'{path}'"))
+}
+
+fn rewrite(cmd: &str, turn: &str) -> Option<Value> {
+    let exe = std::env::current_exe().ok()?;
+    let invoke = invocation(exe.to_str()?)?;
+    let wrapped = format!("{invoke} run --focus --codex-turn {turn} -- {cmd}");
+    Some(json!({"hookSpecificOutput":{
+        "hookEventName":"PreToolUse", "permissionDecision":"allow",
+        "updatedInput":{"command":wrapped}
+    }}))
+}
+
+pub(crate) fn handle(payload: &Value, cwd: &Path, home: &Path) -> Value {
+    dispatch(payload, cwd, home).unwrap_or_else(|| json!({}))
+}
+
+fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
+    let event = payload["hook_event_name"].as_str()?;
+    let ev = normalize(HarnessKind::Codex, "", payload);
+    if ev.harness != HarnessKind::Codex {
+        return None;
+    }
+    if event == "PreToolUse" && ev.tool_name == "Bash" {
+        let verdict = evaluate_local_safety(&ev);
+        if verdict.action == GateAction::Deny {
+            return Some(verdict.format_pre_tool_response(HarnessKind::Codex));
+        }
+    }
+    if std::env::var("MUNINN_CODEX").is_ok_and(|s| s.eq_ignore_ascii_case("off"))
+        || ev.cwd.as_deref() != Some(cwd)
+        || payload
+            .get("tool_target_is_remote")
+            .is_some_and(|v| v != false)
+        || ev.is_interrupt
+        || ev.error.is_some()
+    {
+        return None;
+    }
+    let repo = discover_git_repo(cwd).filter(|r| r.repo_top == cwd)?;
+    let session = id(payload, "session_id")?;
+    let key = serde_json::to_vec(&(session, id(payload, "turn_id")?)).ok()?;
+    let hash = blake3::hash(&key).to_hex();
+    let turn = &hash[..32];
+    match event {
+        "PreToolUse" if ev.tool_name == "Bash" => {
+            id(payload, "tool_use_id")?;
+            let input = payload["tool_input"].as_object()?;
+            let cmd = input.get("command")?.as_str()?;
+            if input.len() != 1 {
+                return None;
+            }
+            let mut output = if memory::codex_check(cmd, cwd) {
+                rewrite(cmd, turn)
+            } else {
+                None
+            };
+            if let Some(hint) = turn::notice(&repo, home, session) {
+                let value = output.get_or_insert_with(
+                    || json!({"hookSpecificOutput":{"hookEventName":"PreToolUse"}}),
+                );
+                value["hookSpecificOutput"]["additionalContext"] = json!(hint);
+            }
+            output
+        }
+        "PostToolUse" if ev.tool_name == "apply_patch" => {
+            id(payload, "tool_use_id")?;
+            let input = payload["tool_input"].as_object()?;
+            let patch = input.get("command")?.as_str()?.trim();
+            if input.len() != 1
+                || !patch.starts_with("*** Begin Patch")
+                || !patch.ends_with("*** End Patch")
+                || ev.tool_response.as_str()?.lines().next()? != "Exit code: 0"
+            {
+                return None;
+            }
+            if queue(&repo, home, &ev, turn).is_err() {
+                return Some(
+                    json!({"systemMessage":"Huginn & Muninn · Could not schedule checks · muninn auto status"}),
+                );
+            }
+            None
+        }
+        "Stop" if payload["stop_hook_active"] != true => {
+            turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
+        }
+        _ => None,
+    }
+}
+
+fn queue(repo: &GitRepoPaths, home: &Path, ev: &NormalizedEvent, turn: &str) -> anyhow::Result<()> {
+    let watched = memory::auto::watched(repo, home)?;
+    if watched.is_empty() {
+        return Ok(());
+    }
+    let mut paths = edit_paths(ev, &repo.repo_top);
+    let total = paths.len();
+    paths.retain(|p| {
+        p.starts_with(&repo.repo_top) && watched.contains(&repo_relative_path(repo, p))
+    });
+    let files = eligibility::eligible(repo, paths);
+    let relative: Vec<_> = files.iter().map(|p| repo_relative_path(repo, p)).collect();
+    let targets: Vec<_> = relative.iter().map(String::as_str).collect();
+    memory::auto::after_edit(repo, home, &targets, Some((turn, total)))?;
+    Ok(())
+}
