@@ -86,6 +86,13 @@ pub struct CausalCallSite {
     pub callee: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandaloneTestKind {
+    Node,
+    Python { uses_pytest: bool },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CausalFileNode {
     pub rel_path: String,
@@ -93,6 +100,7 @@ pub struct CausalFileNode {
     pub size: u64,
     pub blake3_hex: String,
     pub is_test_file: bool,
+    pub standalone_test: Option<StandaloneTestKind>,
     pub symbols: Vec<CausalSymbol>,
     pub imports: Vec<ResolvedImportEdge>,
     pub embedded_assets: Vec<String>,
@@ -117,6 +125,7 @@ pub enum VerifierKind {
     PytestFiles,
     GoPackages,
     ZoneCommand,
+    StandaloneScript,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -205,6 +214,7 @@ pub struct CausalWorkspaceGraph {
     pub report: PolyglotScanReport,
     pub ts_aliases: HashMap<String, TsPathAliases>,
     pub rust_packages: Vec<RustPackageMeta>,
+    pub manifest_fingerprint: String,
     pub files: BTreeMap<String, CausalFileNode>,
     /// target_file (or `dir:<go_pkg>`) -> set of importer rel_paths
     pub reverse_importers: BTreeMap<String, BTreeSet<String>>,
@@ -222,6 +232,13 @@ const IGNORED_DIRS: &[&str] = &[
     ".nuxt",
     ".svelte-kit",
     ".turbo",
+    ".wrangler",
+    ".cloudflare",
+    ".vercel",
+    ".netlify",
+    ".output",
+    ".cache",
+    ".pytest_cache",
     ".venv",
     "venv",
     "vendor",
@@ -230,6 +247,47 @@ const IGNORED_DIRS: &[&str] = &[
     ".muninn",
     ".raven",
 ];
+
+pub const PY_UNIVERSAL_TEST_RUNNER: &str = concat!(
+    "import asyncio,importlib.util,inspect,os,runpy,sys,unittest\n",
+    "cwd=os.getcwd()\n",
+    "for rel in sys.argv[1:]:\n",
+    "  absp=os.path.abspath(rel);d=os.path.dirname(absp)\n",
+    "  if cwd not in sys.path: sys.path.insert(0,cwd)\n",
+    "  if d in sys.path: sys.path.remove(d)\n",
+    "  sys.path.insert(0,d)\n",
+    "  sp=importlib.util.spec_from_file_location('_mt_'+str(abs(hash(absp))),absp)\n",
+    "  m=importlib.util.module_from_spec(sp);sys.modules[sp.name]=m;sp.loader.exec_module(m)\n",
+    "  st=unittest.defaultTestLoader.loadTestsFromModule(m);ran=st.countTestCases()\n",
+    "  if ran>0 and not unittest.TextTestRunner(verbosity=1).run(st).wasSuccessful(): sys.exit(1)\n",
+    "  for k in sorted(dir(m)):\n",
+    "    fn=getattr(m,k)\n",
+    "    if k.startswith('test_') and inspect.isfunction(fn) and getattr(fn,'__module__',None)==m.__name__:\n",
+    "      ran+=1;r=fn()\n",
+    "      if inspect.iscoroutine(r): asyncio.run(r)\n",
+    "  if ran==0:\n",
+    "    saved_argv=sys.argv[:];sys.argv=[absp]\n",
+    "    try:\n",
+    "      runpy.run_path(absp,run_name='__main__')\n",
+    "    except SystemExit as e:\n",
+    "      if e.code not in (None,0): sys.exit(1)\n",
+    "    finally:\n",
+    "      sys.argv=saved_argv\n",
+);
+
+pub fn format_verifier_command_display(v: &AffectedVerifier) -> String {
+    if v.args.is_empty() {
+        return v.program.clone();
+    }
+    if v.args.len() >= 3 && v.args[0] == "-c" && v.args[1] == PY_UNIVERSAL_TEST_RUNNER {
+        return format!("{} {}", v.program, v.args[2..].join(" "));
+    }
+    if v.program == "node" && v.args.len() == 2 && v.args[0] == "--" && !v.args[1].starts_with('-')
+    {
+        return format!("node {}", v.args[1]);
+    }
+    format!("{} {}", v.program, v.args.join(" "))
+}
 
 pub fn estimate_tokens(text: &str) -> usize {
     // Standard ~4 UTF-8 bytes per BPE token heuristic on source code (never zero for non-empty).
@@ -259,15 +317,126 @@ fn short_ast_hash(text: &str) -> String {
 fn is_test_rel_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
     lower.starts_with("tests/")
         || lower.contains("/tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/test/")
         || lower.contains("/__tests__/")
         || base.starts_with("test_")
-        || base.ends_with("_test.go")
-        || base.ends_with("_test.py")
-        || base.ends_with("_test.rs")
+        || base.starts_with("test-")
+        || stem.ends_with("_test")
+        || stem.ends_with("-test")
         || base.contains(".test.")
         || base.contains(".spec.")
+}
+
+fn detect_standalone_test_kind(rel: &str, raw_source: &str) -> Option<StandaloneTestKind> {
+    let lower = rel.to_ascii_lowercase();
+    // Never execute static web frontend files under public/static/assets as CLI test runners!
+    if lower.starts_with("public/")
+        || lower.contains("/public/")
+        || lower.starts_with("static/")
+        || lower.contains("/static/")
+        || lower.starts_with("assets/")
+        || lower.contains("/assets/")
+    {
+        return None;
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let (stem, ext) = base.rsplit_once('.')?;
+    let is_named_test = base.starts_with("test_")
+        || base.starts_with("test-")
+        || stem.ends_with("_test")
+        || stem.ends_with("-test")
+        || base.contains(".test.")
+        || base.contains(".spec.");
+    if !is_named_test {
+        return None;
+    }
+    match ext {
+        "mjs" | "js" | "cjs" => {
+            static EXT_RUNNER_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                    r#"['"](?:@?vitest(?:/[^'"]*)?|jest(?:/[^'"]*)?|@jest/[^'"]+|@playwright/[^'"]+|playwright(?:-[^'"]+|/[^'"]*)?|mocha(?:/[^'"]*)?|cypress(?:/[^'"]*)?|ava(?:/[^'"]*)?|tape(?:/[^'"]*)?)['"]"#,
+                )
+                .unwrap()
+            });
+            static GLOBAL_DSL_RE: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"\b(?:describe|it|cy)\s*\(").unwrap());
+            static CUSTOM_DSL_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"\b(?:function|const|let|var)\s+(?:describe|it)\b").unwrap()
+            });
+            static NODE_SELF_TEST_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                    r#"(?:node:assert|node:test|['"]assert(?:/strict)?['"]|\bassert\s*[.(]|\bconsole\.assert\s*\(|\bprocess\.exit(?:Code)?\b)"#,
+                )
+                .unwrap()
+            });
+            if EXT_RUNNER_RE.is_match(raw_source) {
+                return None;
+            }
+            if !raw_source.contains("node:test")
+                && GLOBAL_DSL_RE.is_match(raw_source)
+                && !CUSTOM_DSL_DEF_RE.is_match(raw_source)
+            {
+                return None;
+            }
+            if !NODE_SELF_TEST_SIGNAL_RE.is_match(raw_source) {
+                return None;
+            }
+            Some(StandaloneTestKind::Node)
+        }
+        "py" if base != "conftest.py" && base != "__init__.py" => {
+            static PY_TEST_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                    r#"(?:\b(?:async\s+)?def\s+test_|\bTestCase\b|\bimport\s+unittest\b|\bimport\s+pytest\b|\bfrom\s+pytest\b|__name__\s*==\s*['"]__main__['"])"#,
+                )
+                .unwrap()
+            });
+            if !PY_TEST_SIGNAL_RE.is_match(raw_source) {
+                return None;
+            }
+            static PYTEST_IMPORT_RE: LazyLock<Regex> =
+                LazyLock::new(|| Regex::new(r"\b(?:import\s+pytest|from\s+pytest)\b").unwrap());
+            Some(StandaloneTestKind::Python {
+                uses_pytest: PYTEST_IMPORT_RE.is_match(raw_source),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn is_watched_manifest_name(file_name: &str) -> bool {
+    matches!(
+        file_name,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "rust-toolchain.toml"
+            | "package.json"
+            | "tsconfig.json"
+            | "jsconfig.json"
+            | "pyproject.toml"
+            | "setup.py"
+            | "setup.cfg"
+            | "pytest.ini"
+            | "uv.lock"
+            | "requirements.txt"
+            | "go.mod"
+            | "contracts.toml"
+    )
+}
+
+fn hash_manifests(mut manifests: Vec<(String, u64, u64)>) -> String {
+    manifests.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hasher = blake3::Hasher::new();
+    for (rel, mtime, size) in manifests {
+        hasher.update(rel.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(&mtime.to_le_bytes());
+        hasher.update(&size.to_le_bytes());
+    }
+    hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
 impl CausalWorkspaceGraph {
@@ -275,7 +444,7 @@ impl CausalWorkspaceGraph {
         if let Some(gd) = git_dir {
             let cache_path = gd.join("muninn").join("causal.bin");
             if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.starts_with(b"MUNCSL01") {
+                if bytes.starts_with(b"MUNCSL02") {
                     if let Ok(mut cached) = postcard::from_bytes::<Self>(&bytes[8..]) {
                         let changed = cached.refresh_incremental(ws_root);
                         if changed > 0 {
@@ -298,7 +467,7 @@ impl CausalWorkspaceGraph {
         if fs::create_dir_all(&dir).is_ok() {
             if let Ok(body) = postcard::to_stdvec(self) {
                 let mut out = Vec::with_capacity(8 + body.len());
-                out.extend_from_slice(b"MUNCSL01");
+                out.extend_from_slice(b"MUNCSL02");
                 out.extend_from_slice(&body);
                 let p = dir.join("causal.bin");
                 let tmp = dir.join(format!("causal.bin.tmp.{}", std::process::id()));
@@ -318,6 +487,7 @@ impl CausalWorkspaceGraph {
             report,
             ts_aliases,
             rust_packages,
+            manifest_fingerprint: String::new(),
             files: BTreeMap::new(),
             reverse_importers: BTreeMap::new(),
             asset_embedders: BTreeMap::new(),
@@ -326,29 +496,36 @@ impl CausalWorkspaceGraph {
         graph
     }
 
-    /// Incrementally refresh only added, modified, or deleted source files on disk.
-    /// Returns the number of re-parsed files.
+    /// Incrementally refresh only added, modified, or deleted source files (and workspace manifests) on disk.
+    /// Returns the number of re-parsed files (+1 if workspace manifests changed).
     pub fn refresh_incremental(&mut self, ws_root: &Path) -> usize {
         let mut disk = Vec::new();
-        walk_workspace_sources(ws_root, ws_root, &mut disk);
+        let mut manifests = Vec::new();
+        walk_workspace_sources(ws_root, ws_root, &mut disk, &mut manifests);
+
+        let new_manifest_fp = hash_manifests(manifests);
+        let mut manifest_reloaded = false;
+        let mut force_reparse_all = false;
+        if !self.manifest_fingerprint.is_empty() && self.manifest_fingerprint != new_manifest_fp {
+            self.report = scan_workspace_topology(ws_root);
+            self.ts_aliases = load_tsconfig_aliases(ws_root, &self.report);
+            self.rust_packages = discover_rust_packages(ws_root);
+            manifest_reloaded = true;
+            force_reparse_all = true;
+        }
+        self.manifest_fingerprint = new_manifest_fp;
 
         let mut seen = BTreeSet::new();
-        let mut reparsed = 0usize;
-        let mut topology_changed = false;
+        let mut reparsed = usize::from(manifest_reloaded);
+        let mut topology_changed = manifest_reloaded;
 
         for (rel, full_path, mtime, size) in disk {
-            if rel.ends_with("Cargo.toml")
-                || rel.ends_with("package.json")
-                || rel.ends_with("tsconfig.json")
-                || rel.ends_with("go.mod")
-            {
-                continue;
-            }
             seen.insert(rel.clone());
-            let unchanged = self
-                .files
-                .get(&rel)
-                .is_some_and(|n| n.mtime_nanos == mtime && n.size == size);
+            let unchanged = !force_reparse_all
+                && self
+                    .files
+                    .get(&rel)
+                    .is_some_and(|n| n.mtime_nanos == mtime && n.size == size);
             if unchanged {
                 continue;
             }
@@ -386,7 +563,7 @@ impl CausalWorkspaceGraph {
             }
         }
 
-        if topology_changed {
+        if topology_changed && !manifest_reloaded {
             self.rust_packages = discover_rust_packages(ws_root);
         }
         if reparsed > 0 || topology_changed {
@@ -436,6 +613,22 @@ impl CausalWorkspaceGraph {
                         queue.push_back(emb.clone());
                     }
                 }
+            }
+            // Also wake embedders watching an ancestor directory (e.g. `dir:worker/migrations` when a new `.sql` file is added!)
+            let mut anc = norm.as_str();
+            while let Some((parent, _)) = anc.rsplit_once('/') {
+                if parent.is_empty() {
+                    break;
+                }
+                let dir_key = format!("dir:{parent}");
+                if let Some(embedders) = self.asset_embedders.get(&dir_key) {
+                    for emb in embedders {
+                        if visited.insert(emb.clone()) {
+                            queue.push_back(emb.clone());
+                        }
+                    }
+                }
+                anc = parent;
             }
         }
 
@@ -676,7 +869,7 @@ impl CausalWorkspaceGraph {
                 let use_uv = ws_root.join(&cwd_rel).join("uv.lock").is_file();
                 let venv_pytest_unix = ws_root.join(&cwd_rel).join(".venv/bin/pytest");
                 let venv_pytest_win = ws_root.join(&cwd_rel).join(".venv/Scripts/pytest.exe");
-                let (program, mut args, uses_unittest) = if use_uv {
+                let (program, mut args, uses_universal_py) = if use_uv {
                     (
                         "uv".to_string(),
                         vec!["run".into(), "pytest".into(), "-q".into()],
@@ -699,11 +892,16 @@ impl CausalWorkspaceGraph {
                 } else {
                     (
                         if cfg!(windows) { "python" } else { "python3" }.to_string(),
-                        vec!["-m".into(), "unittest".into()],
+                        Vec::new(),
                         true,
                     )
                 };
                 if !py_tests.is_empty() {
+                    if uses_universal_py {
+                        args.extend(["-c".into(), PY_UNIVERSAL_TEST_RUNNER.into()]);
+                    } else {
+                        args.push("--".into());
+                    }
                     args.extend(py_tests.clone());
                     let id = format!("python.pytest:{}:{}", cwd_rel, py_tests.join(","));
                     verifiers.insert(
@@ -719,14 +917,32 @@ impl CausalWorkspaceGraph {
                         },
                     );
                 } else {
-                    if uses_unittest {
-                        args.extend([
-                            "discover".into(),
-                            "-s".into(),
-                            ".".into(),
-                            "-p".into(),
-                            "test*.py".into(),
-                        ]);
+                    let all_zone_py_tests: Vec<String> = self
+                        .files
+                        .keys()
+                        .filter(|f| {
+                            (z_prefix.is_empty() || f.starts_with(&z_prefix))
+                                && f.ends_with(".py")
+                                && is_test_rel_path(f)
+                                && ws_root.join(f).is_file()
+                        })
+                        .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string())
+                        .collect();
+                    if uses_universal_py {
+                        if !all_zone_py_tests.is_empty() {
+                            args.extend(["-c".into(), PY_UNIVERSAL_TEST_RUNNER.into()]);
+                            args.extend(all_zone_py_tests);
+                        } else {
+                            args.extend([
+                                "-m".into(),
+                                "unittest".into(),
+                                "discover".into(),
+                                "-s".into(),
+                                ".".into(),
+                                "-p".into(),
+                                "test*.py".into(),
+                            ]);
+                        }
                     }
                     let id = format!("python.pytest_all:{cwd_rel}");
                     verifiers.insert(
@@ -816,7 +1032,171 @@ impl CausalWorkspaceGraph {
             }
         }
 
+        // Zero-config standalone self-test scripts (e.g. `node tools/worker-test.mjs` or
+        // `python3 tools/radar/test_radar.py` in repos without a configured test runner!)
+        let has_node = executable_on_path("node");
+        let py_bin = if cfg!(windows) { "python" } else { "python3" };
+        let has_pytest = executable_on_path("pytest");
+        let has_py = has_pytest || executable_on_path(py_bin);
+
+        for (rel, fnode) in &self.files {
+            let Some(st_kind) = fnode.standalone_test else {
+                continue;
+            };
+            if !cone.contains(rel) || !ws_root.join(rel).is_file() {
+                continue;
+            }
+            match st_kind {
+                StandaloneTestKind::Node => {
+                    if !has_node || self.is_covered_by_configured_node_test_zone(rel) {
+                        continue;
+                    }
+                    let id = format!("node.script:{rel}");
+                    let cone_files = self.collect_script_closure_files(ws_root, rel);
+                    verifiers.insert(
+                        id.clone(),
+                        AffectedVerifier {
+                            id,
+                            kind: VerifierKind::StandaloneScript,
+                            cwd_rel: ".".to_string(),
+                            program: "node".to_string(),
+                            args: vec!["--".into(), rel.clone()],
+                            reason: format!(
+                                "Standalone Node self-test `{rel}` depends on modified causal cone"
+                            ),
+                            cone_files,
+                        },
+                    );
+                }
+                StandaloneTestKind::Python { uses_pytest } => {
+                    if !has_py || self.is_covered_by_python_zone(rel) {
+                        continue;
+                    }
+                    let id = format!("python.script:{rel}");
+                    let (program, args) = if has_pytest && uses_pytest {
+                        (
+                            "pytest".to_string(),
+                            vec!["-q".into(), "--".into(), rel.clone()],
+                        )
+                    } else if executable_on_path(py_bin) {
+                        (
+                            py_bin.to_string(),
+                            vec!["-c".into(), PY_UNIVERSAL_TEST_RUNNER.into(), rel.clone()],
+                        )
+                    } else {
+                        (
+                            "pytest".to_string(),
+                            vec!["-q".into(), "--".into(), rel.clone()],
+                        )
+                    };
+                    let cone_files = self.collect_script_closure_files(ws_root, rel);
+                    verifiers.insert(
+                        id.clone(),
+                        AffectedVerifier {
+                            id,
+                            kind: VerifierKind::StandaloneScript,
+                            cwd_rel: ".".to_string(),
+                            program,
+                            args,
+                            reason: format!(
+                                "Standalone Python test `{rel}` depends on modified causal cone"
+                            ),
+                            cone_files,
+                        },
+                    );
+                }
+            }
+        }
+
         verifiers.into_values().collect()
+    }
+
+    pub fn total_verifier_targets_count(&self) -> usize {
+        let mut count = 0usize;
+        for pkg in &self.rust_packages {
+            count += 1 + pkg.integration_tests.len();
+        }
+        for zone in &self.report.zones {
+            if zone.ecosystem == "rust" {
+                continue;
+            }
+            if zone.ecosystem == "python" || zone.ecosystem == "go" {
+                count += 1;
+            } else {
+                if zone.check_cmd.is_some() {
+                    count += 1;
+                }
+                if zone.test_cmd.is_some() && zone.test_cmd != zone.check_cmd {
+                    count += 1;
+                }
+            }
+        }
+        for (rel, fnode) in &self.files {
+            match fnode.standalone_test {
+                Some(StandaloneTestKind::Node)
+                    if !self.is_covered_by_configured_node_test_zone(rel) =>
+                {
+                    count += 1;
+                }
+                Some(StandaloneTestKind::Python { .. }) if !self.is_covered_by_python_zone(rel) => {
+                    count += 1;
+                }
+                _ => {}
+            }
+        }
+        count.max(1)
+    }
+
+    fn is_covered_by_configured_node_test_zone(&self, rel: &str) -> bool {
+        self.report.zones.iter().any(|z| {
+            matches!(z.ecosystem.as_str(), "node/ts" | "typescript")
+                && z.test_cmd.is_some()
+                && (z.rel_root.is_empty()
+                    || z.rel_root == "."
+                    || rel.starts_with(&format!("{}/", z.rel_root)))
+        })
+    }
+
+    fn is_covered_by_python_zone(&self, rel: &str) -> bool {
+        self.report.zones.iter().any(|z| {
+            z.ecosystem == "python"
+                && (z.rel_root.is_empty()
+                    || z.rel_root == "."
+                    || rel.starts_with(&format!("{}/", z.rel_root)))
+        })
+    }
+
+    fn collect_script_closure_files(&self, ws_root: &Path, entry_rel: &str) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if out.insert(entry_rel.to_string()) {
+            queue.push_back(entry_rel.to_string());
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(node) = self.files.get(&cur) {
+                for imp in &node.imports {
+                    if out.insert(imp.target_file.clone()) {
+                        queue.push_back(imp.target_file.clone());
+                    }
+                }
+                for asset in &node.embedded_assets {
+                    if out.insert(asset.clone()) && self.files.contains_key(asset) {
+                        queue.push_back(asset.clone());
+                    }
+                }
+            }
+        }
+        for mf in [
+            "package.json",
+            "tsconfig.json",
+            "jsconfig.json",
+            "pyproject.toml",
+        ] {
+            if ws_root.join(mf).is_file() {
+                out.insert(mf.to_string());
+            }
+        }
+        out.into_iter().collect()
     }
 
     fn collect_package_cone_files(&self, ws_root: &Path, pkg_rel_dir: &str) -> Vec<String> {
@@ -1151,11 +1531,7 @@ impl CausalWorkspaceGraph {
             }
         }
         for av in affected.iter().take(3) {
-            let cmd = if av.args.is_empty() {
-                av.program.clone()
-            } else {
-                format!("{} {}", av.program, av.args.join(" "))
-            };
+            let cmd = format_verifier_command_display(av);
             if !verifiers.iter().any(|v| v.command == cmd) {
                 verifiers.push(VerifierHint {
                     id: av.id.clone(),
@@ -1666,7 +2042,12 @@ fn collect_all_files_under(ws_root: &Path, cur: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn walk_workspace_sources(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u64, u64)>) {
+fn walk_workspace_sources(
+    base: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, PathBuf, u64, u64)>,
+    manifests: &mut Vec<(String, u64, u64)>,
+) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
@@ -1681,17 +2062,30 @@ fn walk_workspace_sources(base: &Path, cur: &Path, out: &mut Vec<(String, PathBu
             continue;
         };
         if ft.is_dir() {
-            walk_workspace_sources(base, &p, out);
-        } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
-            if let Ok(meta) = entry.metadata() {
-                let (mtime, size) = file_mtime_and_size(&meta);
-                if size <= 350 * 1024 {
+            walk_workspace_sources(base, &p, out, manifests);
+        } else if ft.is_file() {
+            if is_watched_manifest_name(&ns) {
+                if let Ok(meta) = entry.metadata() {
+                    let (mtime, size) = file_mtime_and_size(&meta);
                     let rel = p
                         .strip_prefix(base)
                         .unwrap_or(&p)
                         .to_string_lossy()
                         .replace('\\', "/");
-                    out.push((rel, p, mtime, size));
+                    manifests.push((rel, mtime, size));
+                }
+            }
+            if BuiltinLang::from_path(&p).is_some() {
+                if let Ok(meta) = entry.metadata() {
+                    let (mtime, size) = file_mtime_and_size(&meta);
+                    if size <= 350 * 1024 {
+                        let rel = p
+                            .strip_prefix(base)
+                            .unwrap_or(&p)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        out.push((rel, p, mtime, size));
+                    }
                 }
             }
         }
@@ -1712,6 +2106,7 @@ fn parse_causal_file(
 ) -> CausalFileNode {
     let blake3_hex = blake3::hash(raw_source.as_bytes()).to_hex().to_string();
     let is_test_file = is_test_rel_path(rel_path);
+    let standalone_test = detect_standalone_test_kind(rel_path, raw_source);
     let Some(lang) = BuiltinLang::from_path(full_path) else {
         return CausalFileNode {
             rel_path: rel_path.to_string(),
@@ -1719,6 +2114,7 @@ fn parse_causal_file(
             size,
             blake3_hex,
             is_test_file,
+            standalone_test,
             symbols: Vec::new(),
             imports: Vec::new(),
             embedded_assets: Vec::new(),
@@ -1768,6 +2164,7 @@ fn parse_causal_file(
         size,
         blake3_hex,
         is_test_file,
+        standalone_test,
         symbols,
         imports,
         embedded_assets,
@@ -1804,8 +2201,11 @@ fn collect_symbols_and_calls(
             "function_declaration" | "method_declaration" | "type_declaration"
         );
     let exported = parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top;
+    // Propagate `export const foo = () => ...` through `lexical_declaration` / `variable_declaration`!
+    let propagate_export_to_children = is_ts_export
+        || (parent_exported && matches!(kind, "lexical_declaration" | "variable_declaration"));
 
-    let sym_kind_opt = classify_symbol_node(kind, lang);
+    let sym_kind_opt = classify_symbol_node_with_context(node, kind, lang, exported);
     let mut next_enclosing = enclosing_symbol.map(str::to_string);
 
     if let Some(mut sym_kind) = sym_kind_opt {
@@ -1892,7 +2292,7 @@ fn collect_symbols_and_calls(
             child,
             src,
             lang,
-            is_ts_export,
+            propagate_export_to_children,
             pending_test_attr,
             next_enclosing.as_deref(),
             symbols,
@@ -1904,7 +2304,12 @@ fn collect_symbols_and_calls(
     }
 }
 
-fn classify_symbol_node(kind: &str, _lang: BuiltinLang) -> Option<CausalSymbolKind> {
+fn classify_symbol_node_with_context(
+    node: Node<'_>,
+    kind: &str,
+    lang: BuiltinLang,
+    exported: bool,
+) -> Option<CausalSymbolKind> {
     match kind {
         "function_declaration" | "function_definition" | "function_item" => {
             Some(CausalSymbolKind::Function)
@@ -1917,6 +2322,39 @@ fn classify_symbol_node(kind: &str, _lang: BuiltinLang) -> Option<CausalSymbolKi
         "type_item" | "type_alias_declaration" | "type_spec" => Some(CausalSymbolKind::Type),
         "class_declaration" | "class_definition" => Some(CausalSymbolKind::Class),
         "const_item" | "static_item" => Some(CausalSymbolKind::Const),
+        "variable_declarator"
+            if matches!(
+                lang,
+                BuiltinLang::TypeScript
+                    | BuiltinLang::Tsx
+                    | BuiltinLang::JavaScript
+                    | BuiltinLang::WebSfc
+            ) =>
+        {
+            // Only index module-level declarations (`program` -> `lexical_declaration` / `export_statement` -> `lexical_declaration`)
+            let is_top_level = node
+                .parent()
+                .and_then(|decl| decl.parent())
+                .is_some_and(|gp| matches!(gp.kind(), "program" | "export_statement"));
+            if !is_top_level {
+                return None;
+            }
+            let name_is_ident = node
+                .child_by_field_name("name")
+                .is_some_and(|n| n.kind() == "identifier");
+            if !name_is_ident {
+                return None;
+            }
+            if let Some(val) = node.child_by_field_name("value") {
+                if matches!(
+                    val.kind(),
+                    "arrow_function" | "function_expression" | "function" | "generator_function"
+                ) {
+                    return Some(CausalSymbolKind::Function);
+                }
+            }
+            exported.then_some(CausalSymbolKind::Const)
+        }
         _ => None,
     }
 }
@@ -2007,11 +2445,9 @@ fn extract_embedded_assets(
     lang: BuiltinLang,
     code: &str,
 ) -> Vec<String> {
-    if lang != BuiltinLang::Rust {
+    let Ok(canon_ws) = fs::canonicalize(ws_root) else {
         return Vec::new();
-    }
-    static INCLUDE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r#"include_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)"#).unwrap());
+    };
     let caller_dir = ws_root
         .join(caller_rel)
         .parent()
@@ -2019,15 +2455,129 @@ fn extract_embedded_assets(
         .to_path_buf();
     let norm_ws = normalize_lexically(ws_root);
     let mut assets = BTreeSet::new();
-    for cap in INCLUDE_RE.captures_iter(code) {
-        let cand = normalize_lexically(&caller_dir.join(&cap[1]));
-        if cand.is_file() {
-            if let Ok(rel) = cand.strip_prefix(&norm_ws) {
-                assets.insert(rel.to_string_lossy().replace('\\', "/"));
+
+    if lang == BuiltinLang::Rust {
+        static INCLUDE_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"include_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)"#).unwrap()
+        });
+        for cap in INCLUDE_RE.captures_iter(code) {
+            record_confined_asset_candidate(
+                &norm_ws,
+                &canon_ws,
+                &caller_dir.join(&cap[1]),
+                &mut assets,
+            );
+        }
+        return assets.into_iter().collect();
+    }
+
+    if matches!(
+        lang,
+        BuiltinLang::TypeScript
+            | BuiltinLang::Tsx
+            | BuiltinLang::JavaScript
+            | BuiltinLang::WebSfc
+            | BuiltinLang::Python
+    ) {
+        static PATH_LIT_RE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r#"['"]([A-Za-z0-9_./-]{4,160})['"]"#).unwrap());
+        let mut seen_lits = BTreeSet::new();
+        for cap in PATH_LIT_RE.captures_iter(code) {
+            if seen_lits.len() >= 64 {
+                break;
+            }
+            let lit = cap.get(1).map_or("", |m| m.as_str());
+            // Filter non-path words BEFORE inserting into `seen_lits` so ordinary strings never exhaust the cap!
+            if lit.starts_with('/')
+                || lit.starts_with("http")
+                || (!lit.contains('/') && !has_data_or_script_ext(lit))
+                || !seen_lits.insert(lit)
+            {
+                continue;
+            }
+            // Probe both workspace-root-relative (`path.join(ROOT, 'worker/index.js')`) and caller-relative
+            for base in [ws_root, caller_dir.as_path()] {
+                if record_confined_asset_candidate(
+                    &norm_ws,
+                    &canon_ws,
+                    &base.join(lit),
+                    &mut assets,
+                ) {
+                    break;
+                }
             }
         }
     }
+
     assets.into_iter().collect()
+}
+
+fn has_data_or_script_ext(lit: &str) -> bool {
+    matches!(
+        lit.rsplit_once('.').map(|(_, e)| e),
+        Some("json" | "sql" | "toml" | "yaml" | "yml" | "graphql" | "wasm" | "csv")
+    )
+}
+
+fn record_confined_asset_candidate(
+    norm_ws: &Path,
+    canon_ws: &Path,
+    raw_cand: &Path,
+    assets: &mut BTreeSet<String>,
+) -> bool {
+    let cand = normalize_lexically(raw_cand);
+    let Ok(rel_path) = cand.strip_prefix(norm_ws) else {
+        return false;
+    };
+    let rel = rel_path.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() || rel.split('/').any(|seg| IGNORED_DIRS.contains(&seg)) {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(&cand) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    // Enforce full `fs::canonicalize` boundary check so intermediate symlinked directories can NEVER escape `ws_root`!
+    let Ok(canon_cand) = fs::canonicalize(&cand) else {
+        return false;
+    };
+    if !canon_cand.starts_with(canon_ws) {
+        return false;
+    }
+    if meta.is_file() {
+        assets.insert(rel);
+        return true;
+    }
+    // Small nested directories (e.g. `'worker/migrations'` containing SQL files), capped strictly at <=24 entries!
+    if meta.is_dir() && rel.contains('/') {
+        let Ok(rd) = fs::read_dir(&cand) else {
+            return false;
+        };
+        let mut files = Vec::new();
+        for entry in rd.flatten() {
+            if files.len() > 24 {
+                return false;
+            }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_file() && !ft.is_symlink() {
+                    let ep = entry.path();
+                    if fs::canonicalize(&ep).is_ok_and(|c| c.starts_with(canon_ws)) {
+                        if let Ok(sub_rel) = normalize_lexically(&ep).strip_prefix(norm_ws) {
+                            files.push(sub_rel.to_string_lossy().replace('\\', "/"));
+                        }
+                    }
+                }
+            }
+        }
+        if !files.is_empty() {
+            assets.insert(format!("dir:{rel}"));
+            assets.extend(files);
+            return true;
+        }
+    }
+    false
 }
 
 fn resolve_all_file_imports(

@@ -923,3 +923,322 @@ fn impact_replay_generates_offline_csp_html_escapes_xss_redacts_secrets_and_nocl
         "impact --html must never clobber existing files"
     );
 }
+
+#[test]
+fn zero_config_standalone_scripts_arrow_exports_manifest_hot_reload_and_static_commit_honesty() {
+    let has_node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let py_bin = if cfg!(windows) { "python" } else { "python3" };
+    let has_py = Command::new(py_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_node || !has_py {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("polyglot_site");
+    let outside = tmp.path().join("outside_secret");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.json"), "{\"leak\": true}\n").unwrap();
+
+    fs::create_dir_all(repo.join("tools/map")).unwrap();
+    fs::create_dir_all(repo.join("tools/radar")).unwrap();
+    fs::create_dir_all(repo.join("worker/migrations")).unwrap();
+    fs::create_dir_all(repo.join("public/js")).unwrap();
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("sub/escape_link")).unwrap();
+    init_git_repo(&repo);
+
+    // `package.json` intentionally has NO `test` script, and there is NO `pyproject.toml`!
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"polyglot-site\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"deploy\": \"echo deploy\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("public/quests.json"), "{\"count\": 3}\n").unwrap();
+    fs::write(
+        repo.join("worker/migrations/0001_init.sql"),
+        "CREATE TABLE notes(id INT);\n",
+    )
+    .unwrap();
+    // Traps that MUST NOT be treated as standalone CLI Node tests:
+    fs::write(
+        repo.join("public/js/ab-test.js"),
+        "throw new Error('browser script must never be run by node');\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tools/jest-only.test.mjs"),
+        "import { expect } from '@jest/globals';\ndescribe('suite', () => { it('x', () => expect(1).toBe(1)); });\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tools/typing-test.mjs"),
+        "export const wpm = 120;\n",
+    )
+    .unwrap();
+
+    fs::write(
+        repo.join("tools/names.mjs"),
+        "const rawPrefix = (ed) => `/${ed}`;\nexport const bossName = (slug, ed) => `${rawPrefix(ed)}:${slug}`;\nexport const editionPrefix = rawPrefix;\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tools/worker-test.mjs"),
+        "import fs from 'node:fs';\nimport assert from 'node:assert/strict';\nimport { bossName } from './names.mjs';\nassert.equal(bossName('kui', 'zh'), '/zh:kui');\nfor (const f of fs.readdirSync('worker/migrations')) {\n  assert.ok(!fs.readFileSync(`worker/migrations/${f}`, 'utf8').includes('BROKEN_SQL'));\n}\n",
+    )
+    .unwrap();
+    // Place 60 ordinary non-path string literals BEFORE `'public/quests.json'`, plus intermediate symlink `'sub/escape_link/secret.json'`
+    let filler_words: String = (0..60)
+        .map(|i| format!("'ordinary_word_{i:02}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        repo.join("tools/map/test-quest.mjs"),
+        format!(
+            "import fs from 'node:fs';\nimport assert from 'node:assert/strict';\nconst _words = [{filler_words}];\nconst _escaped = 'sub/escape_link/secret.json';\nconst q = JSON.parse(fs.readFileSync('public/quests.json', 'utf8'));\nassert.equal(q.count, 3);\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        repo.join("tools/radar/radar.py"),
+        "SEEN_CAP = 5\ndef remember(ids):\n    return ids[:SEEN_CAP]\ndef test_imported_helper_requires_arg(required_x):\n    return required_x\n",
+    )
+    .unwrap();
+    // Plain `def test_*():` + `async def test_*():` + imported `test_imported_helper_requires_arg` without `unittest.TestCase`
+    fs::write(
+        repo.join("tools/radar/test_radar.py"),
+        "import radar\nfrom radar import test_imported_helper_requires_arg\ndef test_cap():\n    assert test_imported_helper_requires_arg(1) == 1\nasync def test_async_cap():\n    assert len(radar.remember([1,2,3,4,5,6])) == 5\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "feat: initial polyglot site"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // 1. Arrow-function export (`bossName`) and re-exported binding (`editionPrefix`) must resolve in `muninn slice`
+    // while warming the live ephemeral micro-kernel!
+    let sl_arrow = Command::new(muninn_bin())
+        .args(["slice", "bossName"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL_IDLE_MS", "2000")
+        .output()
+        .unwrap();
+    assert!(sl_arrow.status.success());
+    let sl_arrow_txt = String::from_utf8_lossy(&sl_arrow.stdout);
+    assert!(
+        sl_arrow_txt.contains("fn `bossName`") && sl_arrow_txt.contains("tools/worker-test.mjs"),
+        "arrow function export must show implementation and caller: {sl_arrow_txt}"
+    );
+
+    let sl_const = Command::new(muninn_bin())
+        .args(["slice", "editionPrefix"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL_IDLE_MS", "2000")
+        .output()
+        .unwrap();
+    assert!(sl_const.status.success());
+    let sl_const_txt = String::from_utf8_lossy(&sl_const.stdout);
+    assert!(
+        sl_const_txt.contains("const `editionPrefix`"),
+        "exported const alias must be indexed: {sl_const_txt}"
+    );
+
+    // 2. Selective zero-config standalone script wakeup:
+    // Breaking `public/quests.json` (after 60 plain strings in `tools/map/test-quest.mjs`) must wake ONLY `test-quest.mjs` (1 of 3)!
+    fs::write(repo.join("public/quests.json"), "{\"count\": 99}\n").unwrap();
+    let v_quest = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!v_quest.status.success());
+    let j_quest: Value = serde_json::from_slice(&v_quest.stdout).unwrap();
+    assert_eq!(
+        j_quest["total_workspace_verifiers_est"], 3,
+        "public/js/ab-test.js, @jest/globals, and typing-test.mjs must NOT be counted as standalone tests: {j_quest}"
+    );
+    assert_eq!(
+        j_quest["selected_verifiers"], 1,
+        "only test-quest.mjs should run when public/quests.json changes: {j_quest}"
+    );
+    assert_eq!(
+        j_quest["outcomes"][0]["id"],
+        "node.script:tools/map/test-quest.mjs"
+    );
+    fs::write(repo.join("public/quests.json"), "{\"count\": 3}\n").unwrap();
+
+    // Directory-level embedded asset (`'worker/migrations'`): warm Merkle proof cache first, then add a NEW `.sql` file!
+    let v_w1 = Command::new(muninn_bin())
+        .args(["verify", "tools/worker-test.mjs", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(v_w1.status.success());
+    fs::write(repo.join("worker/migrations/0002_bad.sql"), "BROKEN_SQL;\n").unwrap();
+    let v_w2 = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        !v_w2.status.success(),
+        "adding a new file inside watched directory `worker/migrations` must wake worker-test.mjs and invalidate Merkle cache: {}",
+        String::from_utf8_lossy(&v_w2.stdout)
+    );
+    fs::remove_file(repo.join("worker/migrations/0002_bad.sql")).unwrap();
+
+    // Intermediate symlinked directory (`sub/escape_link/secret.json`) must NOT wake `test-quest.mjs`!
+    #[cfg(unix)]
+    {
+        let v_sym = Command::new(muninn_bin())
+            .args(["verify", "sub/escape_link/secret.json", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .output()
+            .unwrap();
+        let j_sym: Value = serde_json::from_slice(&v_sym.stdout).unwrap();
+        assert_eq!(
+            j_sym["selected_verifiers"], 0,
+            "intermediate symlinked directory escaping workspace must never be recorded as embedded asset: {j_sym}"
+        );
+    }
+
+    // Breaking sibling `tools/radar/radar.py` must wake ONLY `tools/radar/test_radar.py` (awaiting `async def test_async_cap():`) and fail!
+    fs::write(
+        repo.join("tools/radar/radar.py"),
+        "SEEN_CAP = 2\ndef remember(ids):\n    return ids[:SEEN_CAP]\ndef test_imported_helper_requires_arg(required_x):\n    return required_x\n",
+    )
+    .unwrap();
+    let v_py = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        !v_py.status.success(),
+        "async def test_async_cap() failure must be awaited and caught even without pytest/TestCase: {}",
+        String::from_utf8_lossy(&v_py.stdout)
+    );
+    let j_py: Value = serde_json::from_slice(&v_py.stdout).unwrap();
+    assert_eq!(j_py["selected_verifiers"], 1);
+    assert_eq!(
+        j_py["outcomes"][0]["id"],
+        "python.script:tools/radar/test_radar.py"
+    );
+    assert!(Command::new("git")
+        .args(["checkout", "--", "tools/radar/radar.py"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // 3. Commit two pure static/content commits (co-changing `site.json` + `live.json` twice)
+    // and assert `muninn impact` does NOT inflate `overall_token_ratio` and does NOT duplicate twin tags!
+    for rev in 1..=2 {
+        let big_static = format!("{{\"rev\": {rev}, \"blob\": \"{}\"}}\n", "x".repeat(40_000));
+        fs::write(repo.join("public/search.json"), big_static).unwrap();
+        fs::write(
+            repo.join("public/live.json"),
+            format!("{{\"rev\": {rev}}}\n"),
+        )
+        .unwrap();
+        assert!(Command::new("git")
+            .args(["add", "public/search.json", "public/live.json"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args([
+                "commit",
+                "-q",
+                "-m",
+                &format!("release: static snapshot {rev}")
+            ])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    let imp_out = Command::new(muninn_bin())
+        .args(["impact", "--commits", "10", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(imp_out.status.success());
+    let imp: Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    assert_eq!(imp["code_commits_count"], 1);
+    let latest = &imp["commits"][0];
+    assert_eq!(latest["is_code_commit"], false);
+    assert_eq!(
+        latest["naive_tokens"], 0,
+        "pure static commit must never inflate naive_tokens: {latest}"
+    );
+    let sample_set: std::collections::HashSet<&str> = latest["files_sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for tw in latest["twins_guarded"].as_array().unwrap() {
+        assert!(
+            !sample_set.contains(tw.as_str().unwrap()),
+            "twins_guarded must not duplicate files already in files_sample: {latest}"
+        );
+    }
+
+    // 4. Manifest hot-reload while warm `causal.bin` + micro-kernel exist:
+    // Add `"test": "node tools/worker-test.mjs"` to `package.json` -> `muninn verify` must immediately reload manifest and run `zone.node/ts.check:.` (`npm test`)!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"polyglot-site\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node tools/worker-test.mjs\"\n  }\n}\n",
+    )
+    .unwrap();
+    let v_hot = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        v_hot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&v_hot.stdout)
+    );
+    let j_hot: Value = serde_json::from_slice(&v_hot.stdout).unwrap();
+    assert_eq!(
+        j_hot["executed_runs"], 1,
+        "editing package.json while warm must hot-reload manifest and execute npm test: {j_hot}"
+    );
+
+    let _ = Command::new(muninn_bin())
+        .args(["kernel", "stop"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .status();
+}

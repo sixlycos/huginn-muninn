@@ -19,6 +19,13 @@ const IGNORED_DIRS: &[&str] = &[
     ".nuxt",
     ".svelte-kit",
     ".turbo",
+    ".wrangler",
+    ".cloudflare",
+    ".vercel",
+    ".netlify",
+    ".output",
+    ".cache",
+    ".pytest_cache",
     ".venv",
     "venv",
     "vendor",
@@ -33,12 +40,14 @@ pub fn scan_workspace_topology(ws_root: &Path) -> PolyglotScanReport {
     let mut zones = Vec::new();
     let mut builtin_set = BTreeSet::new();
     let mut extended_set = BTreeSet::new();
-    let mut file_budget = 2500usize;
+    let mut dir_budget = 2500usize;
+    let mut file_budget = 8000usize;
 
     walk_topology(
         ws_root,
         ws_root,
         0,
+        &mut dir_budget,
         &mut file_budget,
         &mut zones,
         &mut builtin_set,
@@ -69,18 +78,21 @@ pub fn find_zone_for_rel_path<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_topology(
     base: &Path,
     cur: &Path,
     depth: usize,
-    budget: &mut usize,
+    dir_budget: &mut usize,
+    file_budget: &mut usize,
     zones: &mut Vec<SubProjectZone>,
     builtin: &mut BTreeSet<String>,
     extended: &mut BTreeSet<String>,
 ) {
-    if *budget == 0 || depth > 5 || !cur.exists() {
+    if *dir_budget == 0 || depth > 5 || !cur.exists() {
         return;
     }
+    *dir_budget = dir_budget.saturating_sub(1);
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
@@ -94,9 +106,6 @@ fn walk_topology(
     detect_manifests_in_dir(cur, &rel_root, zones);
 
     for entry in rd.flatten() {
-        if *budget == 0 {
-            break;
-        }
         let name = entry.file_name();
         let ns = name.to_string_lossy();
         if IGNORED_DIRS.contains(&ns.as_ref()) {
@@ -107,9 +116,20 @@ fn walk_topology(
             continue;
         };
         if ft.is_dir() {
-            walk_topology(base, &p, depth + 1, budget, zones, builtin, extended);
-        } else if ft.is_file() {
-            *budget = budget.saturating_sub(1);
+            if *dir_budget > 0 {
+                walk_topology(
+                    base,
+                    &p,
+                    depth + 1,
+                    dir_budget,
+                    file_budget,
+                    zones,
+                    builtin,
+                    extended,
+                );
+            }
+        } else if ft.is_file() && *file_budget > 0 {
+            *file_budget = file_budget.saturating_sub(1);
             if let Some(bl) = BuiltinLang::from_path(&p) {
                 builtin.insert(bl.as_str().to_string());
             } else if let Some(ext_lang) = detect_extended_language(&p) {
@@ -128,7 +148,12 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
         let val: Value = serde_json::from_str(&raw).unwrap_or_default();
         let scripts = val.get("scripts").and_then(Value::as_object);
 
-        let has_script = |k: &str| scripts.map(|s| s.contains_key(k)).unwrap_or(false);
+        let has_script = |k: &str| {
+            scripts
+                .and_then(|s| s.get(k))
+                .and_then(Value::as_str)
+                .is_some_and(|cmd| !cmd.trim().is_empty() && !cmd.contains("no test specified"))
+        };
         let tsconfig = dir
             .join("tsconfig.json")
             .is_file()

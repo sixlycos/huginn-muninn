@@ -22,6 +22,7 @@ const MAX_FILES_IN_REPLAY_COMMIT: usize = 25;
 pub struct CommitImpactRow {
     pub oid: String,
     pub subject: String,
+    pub is_code_commit: bool,
     pub files_count: usize,
     pub files_sample: Vec<String>,
     pub primary_target: String,
@@ -43,6 +44,7 @@ pub struct RepoImpactReport {
     pub indexed_symbols: usize,
     pub causal_edges: usize,
     pub twin_contracts: usize,
+    pub code_commits_count: usize,
     pub total_naive_tokens: usize,
     pub total_slice_tokens: usize,
     pub overall_token_ratio: f64,
@@ -130,15 +132,11 @@ pub fn build_repo_impact_report(
         .unwrap_or(0);
     let twin_contracts = shared.twins.len() + cochange_twins;
 
-    let total_verifiers = graph
-        .rust_packages
-        .iter()
-        .map(|p| 1 + p.integration_tests.len())
-        .sum::<usize>()
-        .max(graph.report.zones.len().max(1));
+    let total_verifiers = graph.total_verifier_targets_count();
 
     let raw_commits = read_recent_commits(ws_root, commit_limit)?;
     let mut rows = Vec::new();
+    let mut code_commits_count = 0usize;
     let mut sum_naive_tokens = 0usize;
     let mut sum_slice_tokens = 0usize;
     let mut sum_full_runs = 0usize;
@@ -146,6 +144,7 @@ pub fn build_repo_impact_report(
 
     for (oid, subject, files) in raw_commits {
         let code_file = files.iter().find(|f| graph.files.contains_key(*f));
+        let is_code_commit = code_file.is_some();
         let primary_target = if let Some(cf) = code_file {
             graph
                 .files
@@ -162,35 +161,35 @@ pub fn build_repo_impact_report(
             files.first().cloned().unwrap_or_else(|| "workspace".into())
         };
 
-        let (naive_files, naive_tokens, slice_tokens, token_ratio) = if code_file.is_some() {
+        let (naive_files, naive_tokens, slice_tokens, token_ratio) = if is_code_commit {
             let sl = graph.build_slice(ws_root, Some(&primary_target), &files, 650, &[], &[]);
             let s_tok = sl.slice_tokens_est.max(60);
             let n_tok = sl.naive_full_read_tokens_est.max(s_tok);
             let ratio = ((n_tok as f64 / s_tok as f64) * 10.0).round() / 10.0;
+            code_commits_count += 1;
+            sum_naive_tokens += n_tok;
+            sum_slice_tokens += s_tok;
             (sl.naive_files_involved.max(1), n_tok, s_tok, ratio)
         } else {
-            // Honest non-code commit accounting (docs/configs): compare full doc size against focused header preview
-            let mut doc_bytes = 0usize;
-            for f in &files {
-                if let Ok(meta) = fs::metadata(ws_root.join(f)) {
-                    doc_bytes += meta.len() as usize;
-                }
-            }
-            let n_tok = (doc_bytes.div_ceil(4)).max(80);
-            let s_tok = n_tok.min(220);
-            let ratio = ((n_tok as f64 / s_tok as f64) * 10.0).round() / 10.0;
-            (files.len().max(1), n_tok, s_tok, ratio)
+            // Pure static/config/content commits do not touch AST source nodes:
+            // exclude from code-slice compression totals so static data files NEVER inflate ratios!
+            (files.len().max(1), 0, 0, 1.0)
         };
 
         let affected = graph.affected_verifiers(ws_root, &files);
         let aff_count = affected.len().min(total_verifiers);
         let verifier_ids: Vec<String> = affected.iter().take(4).map(|v| v.id.clone()).collect();
 
+        let touched_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
         let mut twins_guarded = BTreeSet::new();
         if let Some(cc) = &cochange {
             for f in &files {
                 if let Some(partners) = cc.partners.get(f) {
-                    for p in partners.iter().take(2) {
+                    for p in partners
+                        .iter()
+                        .filter(|p| !touched_set.contains(p.as_str()))
+                        .take(2)
+                    {
                         twins_guarded.insert(p.clone());
                     }
                 }
@@ -199,19 +198,20 @@ pub fn build_repo_impact_report(
         for tw in &shared.twins {
             if files.iter().any(|f| f == &tw.anchor) {
                 for p in &tw.sync {
-                    twins_guarded.insert(p.clone());
+                    if !touched_set.contains(p.as_str()) {
+                        twins_guarded.insert(p.clone());
+                    }
                 }
             }
         }
 
-        sum_naive_tokens += naive_tokens;
-        sum_slice_tokens += slice_tokens;
         sum_full_runs += total_verifiers;
         sum_affected_runs += aff_count;
 
         rows.push(CommitImpactRow {
             oid,
             subject,
+            is_code_commit,
             files_count: files.len(),
             files_sample: files.into_iter().take(5).collect(),
             primary_target,
@@ -234,6 +234,7 @@ pub fn build_repo_impact_report(
         let n_tok = sl.naive_full_read_tokens_est.max(s_tok);
         let aff = graph.affected_verifiers(ws_root, std::slice::from_ref(&first_file));
         let aff_count = aff.len().min(total_verifiers);
+        code_commits_count = 1;
         sum_naive_tokens = estimate_tokens(&first_file).max(n_tok);
         sum_slice_tokens = s_tok;
         sum_full_runs = total_verifiers;
@@ -241,6 +242,7 @@ pub fn build_repo_impact_report(
         rows.push(CommitImpactRow {
             oid: "working".to_string(),
             subject: "Live working tree causal baseline".to_string(),
+            is_code_commit: true,
             files_count: 1,
             files_sample: vec![first_file.clone()],
             primary_target: first_file,
@@ -276,6 +278,7 @@ pub fn build_repo_impact_report(
         indexed_symbols: graph.symbol_count(),
         causal_edges,
         twin_contracts,
+        code_commits_count,
         total_naive_tokens: sum_naive_tokens,
         total_slice_tokens: sum_slice_tokens,
         overall_token_ratio,
@@ -434,11 +437,11 @@ pub fn format_impact_terminal(rep: &RepoImpactReport) -> String {
         rep.repo_name, rep.indexed_files, rep.indexed_symbols, rep.causal_edges, rep.twin_contracts
     ));
     out.push(format!(
-        "  • Context Tokens : {} full-read -> {} causal-slice ({:.1}x leaner across {} commit(s))",
+        "  • Context Tokens : {} full-read -> {} causal-slice ({:.1}x leaner across {} code commit(s); static commits excluded)",
         rep.total_naive_tokens,
         rep.total_slice_tokens,
         rep.overall_token_ratio,
-        rep.commits.len()
+        rep.code_commits_count
     ));
     out.push(format!(
         "  • Test Targets   : {} affected runs vs {} full-suite runs ({:.1}% redundant runs skipped)",
@@ -447,15 +450,17 @@ pub fn format_impact_terminal(rep: &RepoImpactReport) -> String {
     if !rep.commits.is_empty() {
         out.push("\n  Recent Commits:".to_string());
         for c in rep.commits.iter().take(8) {
+            let tok_col = if c.is_code_commit {
+                format!(
+                    "{:>5.1}x tok ({:>5} -> {:>4})",
+                    c.token_ratio, c.naive_tokens, c.slice_tokens
+                )
+            } else {
+                "     static (non-code)   ".to_string()
+            };
             out.push(format!(
-                "    {}  {:>5.1}x tok ({:>5} -> {:>4}) | {:>2}/{:<2} verifiers | {}",
-                c.oid,
-                c.token_ratio,
-                c.naive_tokens,
-                c.slice_tokens,
-                c.affected_verifiers,
-                c.total_verifiers,
-                c.subject
+                "    {}  {} | {:>2}/{:<2} verifiers | {}",
+                c.oid, tok_col, c.affected_verifiers, c.total_verifiers, c.subject
             ));
         }
         out.push(

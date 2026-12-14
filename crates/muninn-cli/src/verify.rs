@@ -253,8 +253,10 @@ pub fn extract_differential_anomalies(
 
 pub fn locate_first_workspace_frame(ws_root: &Path, lines: &[String]) -> Option<SourceFrame> {
     static LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|js|jsx|vue|svelte|astro|py|go)):(\d+)")
-            .unwrap()
+        Regex::new(
+            r"([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)):(\d+)",
+        )
+        .unwrap()
     });
     for line in lines {
         for cap in LOC_RE.captures_iter(line) {
@@ -308,8 +310,44 @@ fn compute_cone_merkle(
         hasher.update(b"\0contracts:");
         hasher.update(blake3::hash(&bytes).as_bytes());
     }
+    let canon_ws = fs::canonicalize(ws_root).ok();
     let files = override_cone.unwrap_or(&verifier.cone_files);
     for rel in files {
+        if let Some(dir_rel) = rel.strip_prefix("dir:") {
+            hasher.update(b"\0dir:");
+            hasher.update(dir_rel.as_bytes());
+            let dir_full = ws_root.join(dir_rel);
+            if let Ok(rd) = fs::read_dir(&dir_full) {
+                let mut entries: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let ft = e.file_type().ok()?;
+                        if !ft.is_file() || ft.is_symlink() {
+                            return None;
+                        }
+                        let ep = e.path();
+                        if let Some(cw) = &canon_ws {
+                            let ce = fs::canonicalize(&ep).ok()?;
+                            if !ce.starts_with(cw) {
+                                return None;
+                            }
+                        }
+                        Some((e.file_name().to_string_lossy().into_owned(), ep))
+                    })
+                    .collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                for (fname, fpath) in entries.into_iter().take(64) {
+                    hasher.update(b"\0dentry:");
+                    hasher.update(fname.as_bytes());
+                    if let Ok(bytes) = fs::read(&fpath) {
+                        hasher.update(blake3::hash(&bytes).as_bytes());
+                    }
+                }
+            } else {
+                hasher.update(b"<missing-dir>");
+            }
+            continue;
+        }
         hasher.update(b"\0file:");
         hasher.update(rel.as_bytes());
         match fs::read(ws_root.join(rel)) {
@@ -630,12 +668,7 @@ pub fn execute_verify(
     }
 
     // Estimate total workspace verifier targets (so report shows honest causal cone reduction!)
-    let total_ws_verifiers = graph
-        .rust_packages
-        .iter()
-        .map(|p| 1 + p.integration_tests.len())
-        .sum::<usize>()
-        .max(graph.report.zones.len().max(1));
+    let total_ws_verifiers = graph.total_verifier_targets_count();
 
     if fast_in_memory_only || inspected.is_empty() {
         let ok = !has_blocking_contract && caller_breaks.is_empty();
@@ -673,11 +706,7 @@ pub fn execute_verify(
     let mut immunity_dirty = false;
 
     for v in &verifiers {
-        let cmd_display = if v.args.is_empty() {
-            v.program.clone()
-        } else {
-            format!("{} {}", v.program, v.args.join(" "))
-        };
+        let cmd_display = muninn_polyglot::causal::format_verifier_command_display(v);
         let refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
         let merkle = compute_cone_merkle(ws_root, v, refined.as_deref());
 

@@ -292,7 +292,8 @@ pub fn resolve_import_target(
                 return None;
             }
             let rel_mod = spec.replace('.', "/");
-            for root_cand in [&zone_root, &zone_root.join("src"), ws_root] {
+            let caller_dir_buf = caller_dir.to_path_buf();
+            for root_cand in [&caller_dir_buf, &zone_root, &zone_root.join("src"), ws_root] {
                 for cand in [
                     root_cand.join(format!("{rel_mod}.py")),
                     root_cand.join(&rel_mod).join("__init__.py"),

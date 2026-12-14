@@ -411,7 +411,9 @@
       title: `${data.repo_name} — Real Commit Savings`,
       sub: `Replayed ${data.commits.length} recent Git commits against ${data.indexed_files} source files and ${data.indexed_symbols} AST symbols.`,
       k1Label: 'Orientation Context Reduction',
-      k1Foot: `${data.total_naive_tokens.toLocaleString()} full-read tok -> ${data.total_slice_tokens.toLocaleString()} slice tok`,
+      k1Foot: data.code_commits_count > 0
+        ? `Across ${data.code_commits_count} code commit(s): ${data.total_naive_tokens.toLocaleString()} full-read -> ${data.total_slice_tokens.toLocaleString()} slice tok (static commits excluded)`
+        : 'All commits in window touched static/config assets only (0 code commits)',
       k2Label: 'Redundant Test Targets Skipped',
       k2Foot: `${data.total_affected_runs} affected runs vs ${data.total_full_suite_runs} full-suite runs`,
       k3Label: 'Live Causal Graph',
@@ -432,6 +434,8 @@
       skippedWord: 'skipped',
       filesUnit: 'file(s)',
       causalFilesUnit: 'causal files',
+      staticBadge: 'Static',
+      staticNote: 'Static assets or configuration only — no AST source files modified, so excluded from code-slice compression totals.',
       leanerFmt: (r) => `${r}× leaner`
     },
     zh: {
@@ -439,7 +443,9 @@
       title: `${data.repo_name} — 真实提交省流与提速账单`,
       sub: `基于本仓最近 ${data.commits.length} 次真实提交、${data.indexed_files} 份源码与 ${data.indexed_symbols} 个语法节点实测推演。`,
       k1Label: '摸底上下文额度压缩倍数',
-      k1Foot: `通读关联全文件 ${data.total_naive_tokens.toLocaleString()} 词 -> 五层因果切片 ${data.total_slice_tokens.toLocaleString()} 词`,
+      k1Foot: data.code_commits_count > 0
+        ? `基于 ${data.code_commits_count} 次源码提交：通读关联全文件 ${data.total_naive_tokens.toLocaleString()} 词 -> 五层切片 ${data.total_slice_tokens.toLocaleString()} 词（纯静态提交已剔除不凑数）`
+        : '当前窗口内均为纯静态或配置提交（未涉及语法图谱源码）',
       k2Label: '免跑无关测试套件比例',
       k2Foot: `仅唤醒 ${data.total_affected_runs} 个受牵连目标（全量盲跑需 ${data.total_full_suite_runs} 个）`,
       k3Label: '活体因果图谱规模',
@@ -460,6 +466,8 @@
       skippedWord: '免跑',
       filesUnit: '份文件',
       causalFilesUnit: '份关联文件',
+      staticBadge: '静态资源',
+      staticNote: '本次提交仅修改静态资源或配置数据（未改动语法图谱源码，已诚实剔除、不计入代码切片压缩倍数）。',
       leanerFmt: (r) => `精简 ${r}×`
     }
   };
@@ -475,7 +483,9 @@
     document.getElementById('headline').textContent = t.title;
     document.getElementById('subhead').textContent = t.sub;
     document.getElementById('k1Label').textContent = t.k1Label;
-    document.getElementById('k1Val').innerHTML = `<span>${data.overall_token_ratio.toFixed(1)}×</span>`;
+    document.getElementById('k1Val').innerHTML = data.code_commits_count > 0
+      ? `<span>${data.overall_token_ratio.toFixed(1)}×</span>`
+      : `<span>—</span>`;
     document.getElementById('k1Foot').textContent = t.k1Foot;
     document.getElementById('k2Label').textContent = t.k2Label;
     document.getElementById('k2Val').innerHTML = `<span>${data.skipped_suite_pct.toFixed(1)}%</span>`;
@@ -504,13 +514,16 @@
       btn.setAttribute('role', 'option');
       btn.setAttribute('aria-selected', idx === activeIdx ? 'true' : 'false');
       const skipped = Math.max(0, c.total_verifiers - c.affected_verifiers);
+      const ratioBadgeHtml = c.is_code_commit
+        ? `<div class="c-ratio">${c.token_ratio.toFixed(1)}×</div>`
+        : `<div class="c-ratio" style="color:var(--muted);font-size:12px">${esc(t.staticBadge)}</div>`;
       btn.innerHTML = `
         <div style="min-width:0">
           <div class="c-title">${esc(c.subject)}</div>
           <div class="c-meta">${esc(c.oid)} · ${c.files_count} ${esc(t.filesUnit)} · ${esc(c.primary_target)}</div>
         </div>
         <div class="c-metrics">
-          <div class="c-ratio">${c.token_ratio.toFixed(1)}×</div>
+          ${ratioBadgeHtml}
           <div class="c-skip">${skipped}/${c.total_verifiers} ${esc(t.skippedWord)}</div>
         </div>
       `;
@@ -537,11 +550,8 @@
     const safeTarget = String(c.primary_target || '').replace(/[`$\\;\r\n|&<>'"]/g, '').trim() || 'workspace';
     const cmdText = `muninn slice '${safeTarget}'`;
 
-    document.getElementById('detailBody').innerHTML = `
-      <div class="d-oid">commit ${esc(c.oid)}</div>
-      <div class="d-subject">${esc(c.subject)}</div>
-
-      <div class="bar-group">
+    const orientBlockHtml = c.is_code_commit
+      ? `
         <div class="bar-title">
           <span>${esc(t.orientLabel)}</span>
           <span style="color:var(--accent);font-family:var(--mono)">${esc(t.leanerFmt(c.token_ratio.toFixed(1)))}</span>
@@ -553,7 +563,19 @@
         <div class="bar-row">
           <div class="bar-caption"><span>${esc(t.newOrient)}</span><span>${c.slice_tokens.toLocaleString()} tok</span></div>
           <div class="track"><div class="fill-new" style="width:${slicePct}%"></div></div>
+        </div>`
+      : `
+        <div class="bar-title">
+          <span>${esc(t.orientLabel)}</span>
+          <span style="color:var(--muted);font-family:var(--mono)">${esc(t.staticBadge)}</span>
         </div>
+        <div style="font-size:12.5px;color:var(--muted);line-height:1.5">${esc(t.staticNote)}</div>`;
+
+    document.getElementById('detailBody').innerHTML = `
+      <div class="d-oid">commit ${esc(c.oid)}</div>
+      <div class="d-subject">${esc(c.subject)}</div>
+
+      <div class="bar-group">${orientBlockHtml}
       </div>
 
       <div class="bar-group">

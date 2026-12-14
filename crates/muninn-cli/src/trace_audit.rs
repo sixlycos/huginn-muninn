@@ -133,6 +133,8 @@ if (rawRoot && outDir) {
         if (
           !rel.startsWith('.git/') &&
           !rel.startsWith('node_modules/') &&
+          !rel.startsWith('.wrangler/') &&
+          !rel.startsWith('.cloudflare/') &&
           !rel.startsWith('.muninn/') &&
           !rel.startsWith('.cm/') &&
           !rel.startsWith('.raven/')
@@ -272,11 +274,19 @@ impl DynamicFootprintStore {
         if traced_files.is_empty() {
             return false;
         }
-        let mut trigger_seeds: Vec<String> = traced_files
-            .iter()
-            .filter(|f| graph.files.get(*f).is_some_and(|n| n.is_test_file))
-            .cloned()
-            .collect();
+        let mut trigger_seeds: Vec<String> = if verifier.kind == VerifierKind::StandaloneScript {
+            verifier
+                .id
+                .split_once(':')
+                .map(|(_, rel)| vec![rel.to_string()])
+                .unwrap_or_default()
+        } else {
+            traced_files
+                .iter()
+                .filter(|f| graph.files.get(*f).is_some_and(|n| n.is_test_file))
+                .cloned()
+                .collect()
+        };
         if trigger_seeds.is_empty() {
             if let Some(any_ast) = traced_files
                 .iter()
@@ -319,7 +329,7 @@ impl DynamicFootprintStore {
     ) -> Option<Vec<String>> {
         if !matches!(
             verifier.kind,
-            VerifierKind::PytestFiles | VerifierKind::ZoneCommand
+            VerifierKind::PytestFiles | VerifierKind::ZoneCommand | VerifierKind::StandaloneScript
         ) {
             return None;
         }
@@ -351,10 +361,18 @@ impl DynamicFootprintStore {
         } else {
             format!("{}/", verifier.cwd_rel)
         };
-        for (rel, fnode) in &graph.files {
-            let in_zone = zone_prefix.is_empty() || rel.starts_with(&zone_prefix);
-            if in_zone && fnode.is_test_file && refined.insert(rel.clone()) {
-                ast_queue.push_back(rel.clone());
+        if verifier.kind == VerifierKind::StandaloneScript {
+            for cf in &verifier.cone_files {
+                if refined.insert(cf.clone()) && graph.files.contains_key(cf) {
+                    ast_queue.push_back(cf.clone());
+                }
+            }
+        } else {
+            for (rel, fnode) in &graph.files {
+                let in_zone = zone_prefix.is_empty() || rel.starts_with(&zone_prefix);
+                if in_zone && fnode.is_test_file && refined.insert(rel.clone()) {
+                    ast_queue.push_back(rel.clone());
+                }
             }
         }
 
@@ -363,6 +381,11 @@ impl DynamicFootprintStore {
                 for imp in &node.imports {
                     if refined.insert(imp.target_file.clone()) {
                         ast_queue.push_back(imp.target_file.clone());
+                    }
+                }
+                for asset in &node.embedded_assets {
+                    if refined.insert(asset.clone()) && graph.files.contains_key(asset) {
+                        ast_queue.push_back(asset.clone());
                     }
                 }
             }
@@ -411,7 +434,7 @@ pub fn attach_runtime_file_auditors(
 ) -> Option<AuditHarnessPaths> {
     let is_py_or_node = matches!(
         verifier.kind,
-        VerifierKind::PytestFiles | VerifierKind::ZoneCommand
+        VerifierKind::PytestFiles | VerifierKind::ZoneCommand | VerifierKind::StandaloneScript
     );
     if !is_py_or_node {
         return None;
@@ -476,6 +499,8 @@ fn is_ignored_rel_prefix(rel: &str) -> bool {
     rel.starts_with(".git/")
         || rel.starts_with("node_modules/")
         || rel.starts_with("target/")
+        || rel.starts_with(".wrangler/")
+        || rel.starts_with(".cloudflare/")
         || rel.starts_with(".muninn/")
         || rel.starts_with(".cm/")
         || rel.starts_with(".raven/")

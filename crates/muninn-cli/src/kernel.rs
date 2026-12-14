@@ -368,7 +368,11 @@ pub fn compute_slice_in_memory(
     dirty_files: &[String],
     budget: usize,
 ) -> CausalSliceReport {
-    graph.refresh_incremental(ws_root);
+    if graph.refresh_incremental(ws_root) > 0 {
+        if let Some(r) = repo {
+            graph.save_cache(&r.git_dir);
+        }
+    }
     let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
     let mut private = repo
         .map(|r| PrivateImmunityStore::load(&r.git_dir))
@@ -496,7 +500,9 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
         let mut should_stop = false;
         let response = match req.op {
             KernelOp::Ping => {
-                graph.refresh_incremental(ws_root);
+                if graph.refresh_incremental(ws_root) > 0 {
+                    graph.save_cache(git_dir);
+                }
                 let uptime_ms = Utc::now().timestamp_millis().saturating_sub(started_ms) as u64;
                 KernelResponse::Pong(KernelStatusInfo {
                     active: true,
@@ -532,7 +538,9 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
                 KernelResponse::Slice(Box::new(rep))
             }
             KernelOp::ContractCheck { dirty_files } => {
-                graph.refresh_incremental(ws_root);
+                if graph.refresh_incremental(ws_root) > 0 {
+                    graph.save_cache(git_dir);
+                }
                 let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
                 let private = repo
                     .as_ref()
