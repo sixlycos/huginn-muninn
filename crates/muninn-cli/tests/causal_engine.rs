@@ -1242,3 +1242,278 @@ fn zero_config_standalone_scripts_arrow_exports_manifest_hot_reload_and_static_c
         .env("MUNINN_HOME", &home)
         .status();
 }
+
+#[test]
+fn monolith_per_file_node_test_runner_destructured_jsx_config_usages_and_structured_timeout() {
+    if !Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("saas monolith space");
+    fs::create_dir_all(repo.join("src/i18n")).unwrap();
+    fs::create_dir_all(repo.join("src/config")).unwrap();
+    fs::create_dir_all(repo.join("src/rbac")).unwrap();
+    fs::create_dir_all(repo.join("src/pages")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    init_git_repo(&repo);
+
+    // Monolithic `package.json` where full `npm test` runs ALL suites including `slow.test.mjs`!
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"saas-monolith\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --test src/rbac/actions.test.mjs src/rbac/slow.test.mjs\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(repo.join("docs/promo.md"), "# Promo Plan\n").unwrap();
+
+    // 1. Destructured exports + pre-declared `function Link` with trailing `export { Link }` + JSX + config property read + `export * from`
+    fs::write(
+        repo.join("src/i18n/navigation.tsx"),
+        "const nav = { redirect: (p: string) => p, useRouter: () => ({ push: () => {} }) };\nexport const { redirect, useRouter } = nav;\nfunction Link(props: { href: string }) { return props.href; }\nexport { Link };\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/config/env.ts"),
+        "export const envConfigs = { app_url: 'https://example.test', price_cents: 990 };\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/config/index.ts"), "export * from './env';\n").unwrap();
+    fs::write(
+        repo.join("src/pages/checkout.tsx"),
+        "import { Link, useRouter } from '../i18n/navigation';\nimport { envConfigs } from '../config/env';\nexport function CheckoutView() {\n  const r = useRouter();\n  const endpoint = envConfigs.app_url;\n  return <Link href={endpoint} />;\n}\n",
+    )
+    .unwrap();
+
+    // 2. RBAC unit module + fast unit test + slow hanging test
+    fs::write(
+        repo.join("src/rbac/actions.mjs"),
+        "export const canEdit = (role) => role === 'admin';\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/rbac/actions.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { canEdit } from './actions.mjs';\ntest('admin can edit', () => { assert.equal(canEdit('admin'), true); });\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/rbac/slow.test.mjs"),
+        "import test from 'node:test';\ntest('hangs forever', async () => { await new Promise((r) => setTimeout(r, 10000)); });\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init monolith"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // A) Slice on `src/i18n/navigation.tsx` MUST surface `src/pages/checkout.tsx` (`useRouter` + `<Link />`)!
+    let sl_nav = Command::new(muninn_bin())
+        .args(["slice", "src/i18n/navigation.tsx", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(sl_nav.status.success());
+    let j_nav: Value = serde_json::from_slice(&sl_nav.stdout).unwrap();
+    assert!(
+        j_nav["naive_files_involved"].as_u64().unwrap() >= 2,
+        "destructured exports + JSX component usage must find downstream checkout.tsx: {j_nav}"
+    );
+
+    // B) Slice on `src/config/env.ts` MUST surface `src/pages/checkout.tsx` (`envConfigs.app_url` property read) and `src/config/index.ts` (`export * from`)!
+    let sl_cfg = Command::new(muninn_bin())
+        .args(["slice", "src/config/env.ts", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(sl_cfg.status.success());
+    let j_cfg: Value = serde_json::from_slice(&sl_cfg.stdout).unwrap();
+    assert!(
+        j_cfg["naive_files_involved"].as_u64().unwrap() >= 3,
+        "config object property read + export * re-export must connect downstream importers: {j_cfg}"
+    );
+
+    // C) Pure Markdown edit (`docs/promo.md`) must wake 0 Node/TS verifiers!
+    fs::write(repo.join("docs/promo.md"), "# Updated Promo\n").unwrap();
+    let v_doc = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(v_doc.status.success());
+    let j_doc: Value = serde_json::from_slice(&v_doc.stdout).unwrap();
+    assert_eq!(
+        j_doc["selected_verifiers"], 0,
+        "editing Markdown doc must never wake Node/TS verifiers: {j_doc}"
+    );
+    assert!(Command::new("git")
+        .args(["checkout", "--", "docs/promo.md"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // C2) Syntax error in an uncovered `.tsx` file MUST fail `muninn verify` (`ok == false`) with `syntax_error` finding!
+    fs::write(
+        repo.join("src/pages/broken.tsx"),
+        "export function BrokenView( { return <div ;\n",
+    )
+    .unwrap();
+    let v_syn = Command::new(muninn_bin())
+        .args(["verify", "src/pages/broken.tsx", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        !v_syn.status.success(),
+        "syntax error in uncovered TSX file must NEVER produce a false green: {}",
+        String::from_utf8_lossy(&v_syn.stdout)
+    );
+    let j_syn: Value = serde_json::from_slice(&v_syn.stdout).unwrap();
+    assert_eq!(j_syn["ok"], false);
+    assert!(j_syn["contract_findings"]
+        .to_string()
+        .contains("syntax_error"));
+    fs::remove_file(repo.join("src/pages/broken.tsx")).unwrap();
+
+    // D) Editing `src/rbac/actions.mjs` must run ONLY `src/rbac/actions.test.mjs` (1 of 2 unit tests, skipping 10s `slow.test.mjs`!)
+    fs::write(
+        repo.join("src/rbac/actions.mjs"),
+        "export const canEdit = (role) => role === 'superadmin';\n",
+    )
+    .unwrap();
+    let v_rbac = Command::new(muninn_bin())
+        .args(["verify", "--timeout-ms", "3000", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(!v_rbac.status.success());
+    let j_rbac: Value = serde_json::from_slice(&v_rbac.stdout).unwrap();
+    assert_eq!(j_rbac["total_workspace_verifiers_est"], 2);
+    assert_eq!(
+        j_rbac["selected_verifiers"], 1,
+        "monolith per-file runner must execute ONLY affected actions.test.mjs, skipping slow.test.mjs: {j_rbac}"
+    );
+    assert_eq!(
+        j_rbac["outcomes"][0]["id"],
+        "node.node_test:.:src/rbac/actions.test.mjs"
+    );
+    assert!(Command::new("git")
+        .args(["checkout", "--", "src/rbac/actions.mjs"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // E) Structured JSON timeout: running hanging `src/rbac/slow.test.mjs` with `--timeout-ms 150 --json`
+    // MUST kill the subprocess quickly and emit valid JSON with `exit_code == 124`!
+    let t0 = std::time::Instant::now();
+    let v_to = Command::new(muninn_bin())
+        .args([
+            "verify",
+            "src/rbac/slow.test.mjs",
+            "--timeout-ms",
+            "150",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        !v_to.status.success(),
+        "timed out verifier must fail verification"
+    );
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(4),
+        "process group kill must terminate hanging test promptly without waiting 10s"
+    );
+    let j_to: Value = serde_json::from_slice(&v_to.stdout)
+        .expect("timed out `muninn verify --json` MUST emit valid parseable JSON on stdout!");
+    assert_eq!(j_to["ok"], false);
+    assert_eq!(j_to["outcomes"][0]["exit_code"], 124);
+    let anomalies = j_to["outcomes"][0]["anomaly_lines"].to_string();
+    assert!(
+        anomalies.contains("[timeout]"),
+        "anomaly_lines must contain [timeout] diagnostic: {j_to}"
+    );
+
+    // F) Node 22+ async `Module.register(...)` TypeScript loader (`tsx` pattern) compatibility:
+    // `NODE_PRELOAD_MJS` (`NODE_OPTIONS=--import ...`) MUST NOT register synchronous
+    // `Module.registerHooks({ load })` that forces `#loadSync` and breaks async `.ts` loaders!
+    let ts_repo = tmp.path().join("async-ts-loader-repo");
+    fs::create_dir_all(ts_repo.join("src")).unwrap();
+    init_git_repo(&ts_repo);
+    fs::write(
+        ts_repo.join("ts-hooks.mjs"),
+        "import fs from 'node:fs/promises';\nimport { fileURLToPath } from 'node:url';\nexport async function load(url, context, nextLoad) {\n  if (url.endsWith('.ts')) {\n    const raw = await fs.readFile(fileURLToPath(url), 'utf8');\n    const js = raw.replace(/:\\s*number/g, '');\n    return { format: 'module', shortCircuit: true, source: js };\n  }\n  return nextLoad(url, context);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("ts-register.mjs"),
+        "import { register } from 'node:module';\nif (typeof register === 'function') {\n  register('./ts-hooks.mjs', import.meta.url);\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("package.json"),
+        "{\n  \"name\": \"async-ts-demo\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --import ./ts-register.mjs --test src/fee.test.ts\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("src/fee.ts"),
+        "export function doubleCents(x: number): number { return x * 2; }\n",
+    )
+    .unwrap();
+    fs::write(
+        ts_repo.join("src/fee.test.ts"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { doubleCents } from './fee.ts';\ntest('async ts loader works with preload auditor', () => {\n  assert.equal(doubleCents(21), 42);\n});\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&ts_repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init async ts loader"])
+        .current_dir(&ts_repo)
+        .status()
+        .unwrap()
+        .success());
+    let v_ts = Command::new(muninn_bin())
+        .args(["verify", "src/fee.test.ts", "--json"])
+        .current_dir(&ts_repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        v_ts.status.success(),
+        "async Module.register TypeScript loader must pass under NODE_OPTIONS preload: {}",
+        String::from_utf8_lossy(&v_ts.stdout)
+    );
+}

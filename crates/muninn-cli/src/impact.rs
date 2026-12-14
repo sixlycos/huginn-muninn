@@ -132,7 +132,7 @@ pub fn build_repo_impact_report(
         .unwrap_or(0);
     let twin_contracts = shared.twins.len() + cochange_twins;
 
-    let total_verifiers = graph.total_verifier_targets_count();
+    let total_verifiers = graph.total_verifier_targets_count(ws_root);
 
     let raw_commits = read_recent_commits(ws_root, commit_limit)?;
     let mut rows = Vec::new();
@@ -177,8 +177,19 @@ pub fn build_repo_impact_report(
         };
 
         let affected = graph.affected_verifiers(ws_root, &files);
-        let aff_count = affected.len().min(total_verifiers);
-        let verifier_ids: Vec<String> = affected.iter().take(4).map(|v| v.id.clone()).collect();
+        let aff_count = affected
+            .iter()
+            .map(|v| v.target_unit_count())
+            .sum::<usize>()
+            .min(total_verifiers);
+        let all_labels: Vec<String> = affected
+            .iter()
+            .flat_map(|v| v.display_target_labels())
+            .collect();
+        let mut verifier_ids: Vec<String> = all_labels.iter().take(4).cloned().collect();
+        if all_labels.len() > 4 {
+            verifier_ids.push(format!("+{} more", all_labels.len() - 4));
+        }
 
         let touched_set: BTreeSet<&str> = files.iter().map(String::as_str).collect();
         let mut twins_guarded = BTreeSet::new();

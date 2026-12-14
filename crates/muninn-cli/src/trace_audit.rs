@@ -176,18 +176,10 @@ if (rawRoot && outDir) {
     };
   }
 
-  if (typeof Module.registerHooks === 'function') {
-    try {
-      Module.registerHooks({
-        load(url, context, nextLoad) {
-          if (typeof url === 'string' && url.startsWith('file://')) {
-            recordPath(url);
-          }
-          return nextLoad(url, context);
-        }
-      });
-    } catch {}
-  }
+  // Intentionally avoid synchronous `Module.registerHooks({ load / resolve })`:
+  // in Node 22.15+, registering any sync ESM hook forces `#loadSync`, bypassing async
+  // `Module.register(...)` TypeScript loaders (`tsx`, `ts-node/esm`) and throwing
+  // `ERR_INVALID_RETURN_PROPERTY_VALUE` on `.ts` / `.tsx` test files.
 
   process.on('exit', () => {
     try {
@@ -280,6 +272,18 @@ impl DynamicFootprintStore {
                 .split_once(':')
                 .map(|(_, rel)| vec![rel.to_string()])
                 .unwrap_or_default()
+        } else if verifier.kind == VerifierKind::NodeTestFiles {
+            verifier
+                .id
+                .splitn(3, ':')
+                .nth(2)
+                .map(|csv| {
+                    csv.split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
         } else {
             traced_files
                 .iter()
@@ -329,7 +333,10 @@ impl DynamicFootprintStore {
     ) -> Option<Vec<String>> {
         if !matches!(
             verifier.kind,
-            VerifierKind::PytestFiles | VerifierKind::ZoneCommand | VerifierKind::StandaloneScript
+            VerifierKind::PytestFiles
+                | VerifierKind::NodeTestFiles
+                | VerifierKind::ZoneCommand
+                | VerifierKind::StandaloneScript
         ) {
             return None;
         }
@@ -361,7 +368,10 @@ impl DynamicFootprintStore {
         } else {
             format!("{}/", verifier.cwd_rel)
         };
-        if verifier.kind == VerifierKind::StandaloneScript {
+        if matches!(
+            verifier.kind,
+            VerifierKind::StandaloneScript | VerifierKind::NodeTestFiles
+        ) {
             for cf in &verifier.cone_files {
                 if refined.insert(cf.clone()) && graph.files.contains_key(cf) {
                     ast_queue.push_back(cf.clone());
@@ -434,7 +444,10 @@ pub fn attach_runtime_file_auditors(
 ) -> Option<AuditHarnessPaths> {
     let is_py_or_node = matches!(
         verifier.kind,
-        VerifierKind::PytestFiles | VerifierKind::ZoneCommand | VerifierKind::StandaloneScript
+        VerifierKind::PytestFiles
+            | VerifierKind::NodeTestFiles
+            | VerifierKind::ZoneCommand
+            | VerifierKind::StandaloneScript
     );
     if !is_py_or_node {
         return None;

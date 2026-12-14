@@ -9,7 +9,7 @@ use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use muninn_polyglot::causal::{
     resolve_confined_workspace_file, AffectedVerifier, CausalWorkspaceGraph,
@@ -362,22 +362,6 @@ fn compute_cone_merkle(
     hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
-fn all_files_syntax_valid(ws_root: &Path, files: &[String]) -> bool {
-    for rel in files {
-        let full = ws_root.join(rel);
-        if BuiltinLang::from_path(&full).is_none() {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(&full) else {
-            continue;
-        };
-        if !parse_and_mask(&full, &raw).syntax_ok {
-            return false;
-        }
-    }
-    true
-}
-
 fn utf8_safe_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -499,8 +483,76 @@ fn run_isolated_verifier_process(
         .env("NEXT_TELEMETRY_DISABLED", "1")
         .env("MUNINN_AUTO", "off");
 
+    // GUI IDE / agent hosts (LaunchServices on macOS, systemd user sessions on Linux) often inherit
+    // a minimal PATH missing standard user package-manager bin dirs (`~/Library/pnpm`, `~/.local/share/pnpm`, etc.).
+    // Append existing standard bin directories as low-priority fallbacks so user PATH entries always take precedence.
+    if !cfg!(windows) {
+        let cur_path = std::env::var("PATH").unwrap_or_default();
+        let existing_entries: Vec<&str> = cur_path.split(':').collect();
+        let mut fallback_dirs: Vec<String> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            let h = Path::new(&home);
+            for sub in [
+                "Library/pnpm",
+                ".local/share/pnpm",
+                ".volta/bin",
+                ".bun/bin",
+                ".cargo/bin",
+            ] {
+                let candidate = h.join(sub);
+                if candidate.is_dir() {
+                    let s = candidate.to_string_lossy().into_owned();
+                    if !existing_entries.contains(&s.as_str()) && !fallback_dirs.contains(&s) {
+                        fallback_dirs.push(s);
+                    }
+                }
+            }
+        }
+        for sys_dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            if Path::new(sys_dir).is_dir()
+                && !existing_entries.contains(&sys_dir)
+                && !fallback_dirs.iter().any(|d| d == sys_dir)
+            {
+                fallback_dirs.push(sys_dir.to_string());
+            }
+        }
+        if !fallback_dirs.is_empty() {
+            let merged_path = if cur_path.is_empty() {
+                fallback_dirs.join(":")
+            } else {
+                format!("{cur_path}:{}", fallback_dirs.join(":"))
+            };
+            cmd.env("PATH", merged_path);
+        }
+    }
+
     let audit_harness =
         attach_runtime_file_auditors(&mut cmd, ws_root, scratch_tmp.path(), verifier);
+
+    // Ensure large TypeScript monolith `tsc --noEmit` / `npm run typecheck` runs have 6 GiB V8 heap,
+    // merging with any `NODE_OPTIONS` already set on `cmd` by `attach_runtime_file_auditors`!
+    let runs_tsc = verifier.program.ends_with("tsc")
+        || verifier.program.ends_with("tsc.cmd")
+        || verifier.args.iter().any(|a| {
+            a == "tsc" || a.ends_with("/tsc") || a.contains("typecheck") || a.contains("type-check")
+        });
+    if runs_tsc {
+        let prev_opts = cmd
+            .get_envs()
+            .find(|(k, _)| *k == "NODE_OPTIONS")
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var("NODE_OPTIONS").ok())
+            .unwrap_or_default();
+        if !prev_opts.contains("--max-old-space-size") {
+            let next_opts = if prev_opts.trim().is_empty() {
+                "--max-old-space-size=6144".to_string()
+            } else {
+                format!("{prev_opts} --max-old-space-size=6144")
+            };
+            cmd.env("NODE_OPTIONS", next_opts);
+        }
+    }
 
     #[cfg(unix)]
     {
@@ -508,9 +560,20 @@ fn run_isolated_verifier_process(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed launching verifier `{}`", verifier.program))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return Ok((
+                127,
+                start.elapsed().as_millis() as u64,
+                format!(
+                    "[spawn-error] failed launching verifier `{}`: {err}",
+                    verifier.program
+                ),
+                Vec::new(),
+            ));
+        }
+    };
 
     let mut stdout_pipe = child.stdout.take().context("missing stdout pipe")?;
     let mut stderr_pipe = child.stderr.take().context("missing stderr pipe")?;
@@ -537,18 +600,26 @@ fn run_isolated_verifier_process(
     });
 
     let deadline = Duration::from_millis(timeout_ms);
+    let mut timed_out = false;
     let exit_code = loop {
         if let Some(status) = child.try_wait()? {
             break status.code().unwrap_or(1);
         }
         if start.elapsed() >= deadline {
+            timed_out = true;
+            #[cfg(unix)]
+            {
+                let neg_pgid = format!("-{}", child.id());
+                let _ = Command::new("kill")
+                    .args(["-9", "--", &neg_pgid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
             let _ = child.wait();
-            bail!(
-                "Verifier `{}` timed out after {} ms",
-                verifier.id,
-                timeout_ms
-            );
+            break 124;
         }
         thread::sleep(Duration::from_millis(15));
     };
@@ -562,7 +633,15 @@ fn run_isolated_verifier_process(
         .recv_timeout(Duration::from_millis(150))
         .unwrap_or_default();
 
-    let mut combined = String::from_utf8_lossy(&out_bytes).into_owned();
+    let mut combined = if timed_out {
+        format!(
+            "[timeout] Verifier `{}` exceeded {} ms limit and was terminated.\n",
+            verifier.id, timeout_ms
+        )
+    } else {
+        String::new()
+    };
+    combined.push_str(&String::from_utf8_lossy(&out_bytes));
     if !err_bytes.is_empty() {
         if !combined.ends_with('\n') && !combined.is_empty() {
             combined.push('\n');
@@ -645,9 +724,28 @@ pub fn execute_verify(
         }
     }
 
-    // 1. Millisecond In-Memory Pre-Flight: Contract Checks + AST Caller Signature Breaks
-    let contract_findings =
+    // 1. Millisecond In-Memory Pre-Flight: Tree-sitter Syntax + Contract Checks + AST Caller Signature Breaks
+    let mut contract_findings =
         evaluate_contracts(ws_root, &shared_contracts, &private_immunity, &inspected);
+    for rel in &inspected {
+        let full = ws_root.join(rel);
+        if BuiltinLang::from_path(&full).is_some() {
+            if let Ok(raw) = fs::read_to_string(&full) {
+                if !parse_and_mask(&full, &raw).syntax_ok {
+                    contract_findings.push(ContractFinding {
+                        kind: "syntax_error".to_string(),
+                        severity: "error".to_string(),
+                        id: "syntax.parse".to_string(),
+                        file: rel.clone(),
+                        message: format!(
+                            "Tree-sitter syntax parse error detected in `{rel}` (unclosed delimiter or invalid grammar)"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    let syntax_valid = !contract_findings.iter().any(|f| f.kind == "syntax_error");
     let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
 
     let mut caller_breaks = Vec::new();
@@ -668,7 +766,7 @@ pub fn execute_verify(
     }
 
     // Estimate total workspace verifier targets (so report shows honest causal cone reduction!)
-    let total_ws_verifiers = graph.total_verifier_targets_count();
+    let total_ws_verifiers = graph.total_verifier_targets_count(ws_root);
 
     if fast_in_memory_only || inspected.is_empty() {
         let ok = !has_blocking_contract && caller_breaks.is_empty();
@@ -695,7 +793,6 @@ pub fn execute_verify(
         .map(|r| GreenBaselineStore::load(&r.git_dir))
         .unwrap_or_default();
 
-    let syntax_valid = all_files_syntax_valid(ws_root, &inspected);
     let eff_timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
     let mut outcomes = Vec::new();

@@ -164,6 +164,21 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
                     .then(|| join_rel(rel_root, "jsconfig.json"))
             });
 
+        let local_tsc = if cfg!(windows) {
+            dir.join("node_modules/.bin/tsc.cmd")
+        } else {
+            dir.join("node_modules/.bin/tsc")
+        };
+        let default_tsc_cmd = if local_tsc.is_file() {
+            if cfg!(windows) {
+                ".\\node_modules\\.bin\\tsc.cmd --noEmit".to_string()
+            } else {
+                "./node_modules/.bin/tsc --noEmit".to_string()
+            }
+        } else {
+            "npx tsc --noEmit".to_string()
+        };
+
         let check_cmd = if has_script("typecheck") {
             Some(format!("{pm} run typecheck"))
         } else if has_script("type-check") {
@@ -171,7 +186,7 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
         } else if has_script("check") {
             Some(format!("{pm} run check"))
         } else if tsconfig.is_some() {
-            Some("npx tsc --noEmit".to_string())
+            Some(default_tsc_cmd)
         } else if has_script("test") {
             Some(format!("{pm} test"))
         } else {
@@ -198,11 +213,25 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
             go_module: None,
         });
     } else if dir.join("tsconfig.json").is_file() {
+        let local_tsc = if cfg!(windows) {
+            dir.join("node_modules/.bin/tsc.cmd")
+        } else {
+            dir.join("node_modules/.bin/tsc")
+        };
+        let tsc_cmd = if local_tsc.is_file() {
+            if cfg!(windows) {
+                ".\\node_modules\\.bin\\tsc.cmd --noEmit".to_string()
+            } else {
+                "./node_modules/.bin/tsc --noEmit".to_string()
+            }
+        } else {
+            "npx tsc --noEmit".to_string()
+        };
         zones.push(SubProjectZone {
             rel_root: rel_root.to_string(),
             ecosystem: "typescript".to_string(),
             manifest: join_rel(rel_root, "tsconfig.json"),
-            check_cmd: Some("npx tsc --noEmit".to_string()),
+            check_cmd: Some(tsc_cmd),
             test_cmd: None,
             dev_cmd: None,
             tsconfig_path: Some(join_rel(rel_root, "tsconfig.json")),
