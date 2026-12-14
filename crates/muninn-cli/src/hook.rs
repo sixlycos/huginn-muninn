@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod eligibility;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,9 +70,10 @@ pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
 
 fn push_unique_path(
     paths: &mut Vec<PathBuf>,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut std::collections::HashSet<PathBuf>,
     raw: &str,
     cwd: &Path,
+    harness: HarnessKind,
 ) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -78,7 +81,12 @@ fn push_unique_path(
     }
     let p = PathBuf::from(trimmed);
     let resolved = if p.is_absolute() { p } else { cwd.join(p) };
-    let key = canon_path(&resolved);
+    // Do not resolve links or probe network paths before checking Codex targets.
+    let key = if harness == HarnessKind::Codex {
+        resolved.clone()
+    } else {
+        PathBuf::from(canon_path(&resolved))
+    };
     if seen.insert(key) {
         paths.push(resolved);
     }
@@ -92,7 +100,7 @@ pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec
     let mut seen = std::collections::HashSet::new();
 
     if let Some(raw) = extract_primary_file_path(&ev.tool_args) {
-        push_unique_path(&mut paths, &mut seen, &raw, cwd);
+        push_unique_path(&mut paths, &mut seen, &raw, cwd, ev.harness);
     }
 
     let patch_text = ["command", "patch", "input"]
@@ -116,7 +124,7 @@ pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec
                     "*** Delete File:",
                 ] {
                     if let Some(rest) = l.strip_prefix(prefix) {
-                        push_unique_path(&mut paths, &mut seen, rest, cwd);
+                        push_unique_path(&mut paths, &mut seen, rest, cwd, ev.harness);
                         break;
                     }
                 }
@@ -124,6 +132,11 @@ pub(crate) fn extract_edited_file_paths(ev: &NormalizedEvent, cwd: &Path) -> Vec
         }
     }
 
+    if ev.harness == HarnessKind::Codex {
+        return discover_git_repo(cwd)
+            .map(|repo| eligibility::eligible(&repo, paths))
+            .unwrap_or_default();
+    }
     paths
 }
 
@@ -277,6 +290,13 @@ pub fn handle_hook_command_full(
     let payload = parse_hook_stdin_bytes(raw_stdin);
     let ev = normalize(harness_hint, explicit_event, &payload);
     let caps = ev.harness.capabilities();
+
+    if ev.harness == HarnessKind::Codex
+        && is_file_mutation_tool(&ev.tool_name)
+        && !eligibility::local_edit(&payload, &ev)
+    {
+        return HookResponse::ok(json!({}));
+    }
 
     let cwd = ev
         .cwd
