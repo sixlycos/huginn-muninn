@@ -2,6 +2,17 @@
 
 See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SETUP.md), [中文调用协议](../playbooks/code-mode.md) and [local storage model](../SECURITY.md). Commands below describe this checkout. Check `muninn --help` on older binaries.
 
+## Causal slice, verify, contracts and impact replay
+
+| Command | Result |
+| --- | --- |
+| `muninn slice [TARGET] [--budget TOKENS] [--json]` | Return a 5-layer causal slice (focal implementation, cross-file boundary types, proven call sites, coupled twins, and minimal verifiers) within the token budget (default 650) |
+| `muninn verify [FILES...] [--fast] [--no-cache] [--json]` | Run in-memory contract/caller checks and execute only affected test targets (tracing Rust crates and Python/Node dynamic file reads), reusing BLAKE3 Merkle proofs and diffing failures against green baselines |
+| `muninn verify --log HANDLE [--lines START:END]` | Read lines from a saved local failure log without rerunning the test command |
+| `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local counterfactual antibodies |
+| `muninn impact [--commits N] [--html NEW_FILE.html] [--json]` | Replay recent non-merge Git commits against the local causal graph and export an offline interactive HTML savings report |
+| `muninn kernel [status\|stop] [--json]` | Inspect or stop the per-repo on-demand micro-kernel (spawns automatically, exits to 0 MB after 10 minutes idle) |
+
 ## Run commands
 
 Send one explicit batch to Huginn in a single tool call. The runner works without hooks. It returns results in input order. It cannot combine calls the agent has already made.

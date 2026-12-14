@@ -461,3 +461,465 @@ fn redteam_confinement_deleted_file_detection_utf8_cap_and_revert_guard() {
         String::from_utf8_lossy(&after_delete.stdout)
     );
 }
+
+#[test]
+fn python_and_node_dynamic_file_read_tracing_skips_unread_fixtures_and_catches_read_fixture_edits()
+{
+    // 1. Live Python `sys.audit` + `.pyc` `sys.modules` + deleted test file resilience test
+    let py_bin = if cfg!(windows) { "python" } else { "python3" };
+    if Command::new(py_bin)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let repo = tmp.path().join("py_repo");
+        fs::create_dir_all(repo.join("fixtures")).unwrap();
+        init_git_repo(&repo);
+
+        fs::write(
+            repo.join("pyproject.toml"),
+            "[project]\nname = \"py_demo\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join("fixtures/rates.json"), "{\"tax\": 10}\n").unwrap();
+        fs::write(
+            repo.join("fixtures/unread_banner.json"),
+            "{\"hero\": \"hi\"}\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("lazy_enterprise.py"),
+            "def surcharge():\n    return 0\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("pricing.py"),
+            "import json, pathlib\ndef load_tax(is_ent=False):\n    if is_ent:\n        import lazy_enterprise\n        return lazy_enterprise.surcharge()\n    data = json.loads(pathlib.Path('fixtures/rates.json').read_text(encoding='utf-8'))\n    return data['tax']\n",
+        )
+        .unwrap();
+        // Plain `import pricing` exercises both static `import mod` extraction and `.pyc` -> `.py` runtime mapping
+        fs::write(
+            repo.join("test_pricing.py"),
+            "import unittest\nimport pricing\nclass TestPricing(unittest.TestCase):\n    def test_tax(self):\n        self.assertEqual(pricing.load_tax(), 10)\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("test_extra.py"),
+            "import unittest\nclass TestExtra(unittest.TestCase):\n    def test_ok(self):\n        self.assertTrue(True)\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-q", "-m", "init py"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Pre-compile `pricing.py` into `__pycache__/pricing.*.pyc` BEFORE first `muninn verify`
+        // so Python loads bytecode cache without opening `pricing.py` directly.
+        assert!(Command::new(py_bin)
+            .args(["-m", "py_compile", "pricing.py"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let r1 = Command::new(muninn_bin())
+            .args(["verify", "pyproject.toml", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            r1.status.success(),
+            "{}",
+            String::from_utf8_lossy(&r1.stdout)
+        );
+        let j1: Value = serde_json::from_slice(&r1.stdout).unwrap();
+        assert_eq!(j1["executed_runs"], 1);
+
+        // Static multi-line `import lazy_enterprise` inside an unexecuted `if is_ent:` branch
+        // MUST appear in `muninn slice lazy_enterprise.py` AND bust Merkle cache when edited!
+        let slice_lazy = Command::new(muninn_bin())
+            .args(["slice", "lazy_enterprise.py"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(slice_lazy.status.success());
+        let slice_text = String::from_utf8_lossy(&slice_lazy.stdout);
+        assert!(
+            slice_text.contains("pricing.py"),
+            "static plain `import lazy_enterprise` edge must connect pricing.py -> lazy_enterprise.py: {slice_text}"
+        );
+
+        fs::write(
+            repo.join("lazy_enterprise.py"),
+            "def surcharge():\n    return 42\n",
+        )
+        .unwrap();
+        let r_lazy = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(r_lazy.status.success());
+        let j_lazy: Value = serde_json::from_slice(&r_lazy.stdout).unwrap();
+        assert_eq!(
+            j_lazy["executed_runs"], 1,
+            "editing statically imported lazy branch module must invalidate Merkle cache: {j_lazy}"
+        );
+        assert!(Command::new("git")
+            .args(["checkout", "--", "lazy_enterprise.py"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Edit UNREAD `fixtures/unread_banner.json` -> dynamic footprint proves test never opened it -> 100% cache hit!
+        fs::write(
+            repo.join("fixtures/unread_banner.json"),
+            "{\"hero\": \"updated\"}\n",
+        )
+        .unwrap();
+        let r2 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            r2.status.success(),
+            "{}",
+            String::from_utf8_lossy(&r2.stdout)
+        );
+        let j2: Value = serde_json::from_slice(&r2.stdout).unwrap();
+        assert_eq!(
+            j2["cached_hits"], 1,
+            "unread fixture edit must hit dynamic footprint Merkle cache: {j2}"
+        );
+        assert_eq!(j2["executed_runs"], 0);
+
+        // Revert unread banner and edit READ `fixtures/rates.json` -> MUST wake up test, invalidate cache, and catch failure!
+        assert!(Command::new("git")
+            .args(["checkout", "--", "fixtures/unread_banner.json"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(repo.join("fixtures/rates.json"), "{\"tax\": 99}\n").unwrap();
+        let r3 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            !r3.status.success(),
+            "modifying dynamically read JSON fixture must fail test: {}",
+            String::from_utf8_lossy(&r3.stdout)
+        );
+
+        // Restore fixture, edit pre-compiled `pricing.py` -> `.pyc` -> `.py` mapping + `import pricing` edge MUST catch it!
+        assert!(Command::new("git")
+            .args(["checkout", "--", "fixtures/rates.json"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            repo.join("pricing.py"),
+            "import json, pathlib\ndef load_tax():\n    data = json.loads(pathlib.Path('fixtures/rates.json').read_text(encoding='utf-8'))\n    return data['tax'] + 5\n",
+        )
+        .unwrap();
+        let r4 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            !r4.status.success(),
+            "editing pre-compiled pricing.py must invalidate cache and fail: {}",
+            String::from_utf8_lossy(&r4.stdout)
+        );
+
+        // Restore `pricing.py` and delete `test_extra.py` -> `muninn verify` must cleanly filter deleted test file
+        assert!(Command::new("git")
+            .args(["checkout", "--", "pricing.py"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::remove_file(repo.join("test_extra.py")).unwrap();
+        let r5 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            r5.status.success(),
+            "deleting a test file must not crash Python verifier args: {}",
+            String::from_utf8_lossy(&r5.stdout)
+        );
+    }
+
+    // 2. Live Node.js (`NODE_OPTIONS --import` ESM preload + named `fs` + `URL` with Unicode/space + CJS `require`)
+    if Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let tmp = TempDir::new().unwrap();
+        let unicode_base = tmp.path().join("中文 空格目录");
+        let custom_tmp = unicode_base.join("tmp 缓存");
+        let home = unicode_base.join("home");
+        let repo = unicode_base.join("node repo");
+        fs::create_dir_all(&custom_tmp).unwrap();
+        fs::create_dir_all(repo.join("fixtures")).unwrap();
+        init_git_repo(&repo);
+
+        fs::write(
+            repo.join("package.json"),
+            r#"{"name":"node-demo","type":"module","scripts":{"test":"node test_fee.mjs"}}"#,
+        )
+        .unwrap();
+        fs::write(repo.join("fixtures/fee.json"), "{\"cents\": 250}\n").unwrap();
+        fs::write(repo.join("fixtures/copy.json"), "{\"title\": \"v1\"}\n").unwrap();
+        fs::write(
+            repo.join("calc.cjs"),
+            "module.exports = function applyFee(cents) { return cents; };\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("test_fee.mjs"),
+            "import { readFileSync } from 'node:fs';\nimport { createRequire } from 'node:module';\nimport assert from 'node:assert/strict';\nconst require = createRequire(import.meta.url);\nconst applyFee = require('./calc.cjs');\nconst d = JSON.parse(readFileSync(new URL('./fixtures/fee.json', import.meta.url), 'utf8'));\nassert.equal(applyFee(d.cents), 250);\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git")
+            .args(["add", "."])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-q", "-m", "init node"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+
+        let n1 = Command::new(muninn_bin())
+            .args(["verify", "test_fee.mjs", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("TMPDIR", &custom_tmp)
+            .env("TEMP", &custom_tmp)
+            .env("TMP", &custom_tmp)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            n1.status.success(),
+            "{}",
+            String::from_utf8_lossy(&n1.stdout)
+        );
+
+        // Edit unread `fixtures/copy.json` -> hits Merkle cache!
+        fs::write(repo.join("fixtures/copy.json"), "{\"title\": \"v2\"}\n").unwrap();
+        let n2 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("TMPDIR", &custom_tmp)
+            .env("TEMP", &custom_tmp)
+            .env("TMP", &custom_tmp)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(n2.status.success());
+        let nj2: Value = serde_json::from_slice(&n2.stdout).unwrap();
+        assert_eq!(
+            nj2["cached_hits"], 1,
+            "unread Node JSON fixture must hit cache: {nj2}"
+        );
+
+        // Edit read `fixtures/fee.json` (read via named `readFileSync(new URL(...))`) -> invalidates cache and fails test!
+        assert!(Command::new("git")
+            .args(["checkout", "--", "fixtures/copy.json"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(repo.join("fixtures/fee.json"), "{\"cents\": 999}\n").unwrap();
+        let n3 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("TMPDIR", &custom_tmp)
+            .env("TEMP", &custom_tmp)
+            .env("TMP", &custom_tmp)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            !n3.status.success(),
+            "read Node JSON fixture edit must invalidate cache and fail"
+        );
+
+        // Restore `fixtures/fee.json` and edit CJS `calc.cjs` -> `require()` trace + static `.cjs` edge MUST invalidate cache and fail!
+        assert!(Command::new("git")
+            .args(["checkout", "--", "fixtures/fee.json"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            repo.join("calc.cjs"),
+            "module.exports = function applyFee(cents) { return cents + 50; };\n",
+        )
+        .unwrap();
+        let n4 = Command::new(muninn_bin())
+            .args(["verify", "--json"])
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("TMPDIR", &custom_tmp)
+            .env("TEMP", &custom_tmp)
+            .env("TMP", &custom_tmp)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            !n4.status.success(),
+            "editing required CJS module calc.cjs must invalidate cache and fail"
+        );
+    }
+}
+
+#[test]
+fn impact_replay_generates_offline_csp_html_escapes_xss_redacts_secrets_and_noclobbers() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("showcase-app");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"showcase\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/engine.rs"),
+        "pub struct Quote { pub cents: i64 }\npub fn calc(q: Quote) -> i64 { q.cents * 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod engine;\npub fn run() -> i64 { engine::calc(engine::Quote { cents: 50 }) }\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let synthetic_auth = format!("{} {}", "Bearer", "fixture_token_0000000000000000");
+    let msg = format!("feat: quote </script><script>alert(1)</script> {synthetic_auth}");
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", &msg])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    let out = Command::new(muninn_bin())
+        .args(["impact", "--commits", "5", "--html", "impact.html"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let html = fs::read_to_string(repo.join("impact.html")).unwrap();
+    assert!(html.contains("Content-Security-Policy"));
+    assert!(!html.contains("http://") && !html.contains("https://"));
+    assert!(
+        !html.contains("fixture_token_00000000"),
+        "auth header in commit log must be redacted"
+    );
+    assert!(
+        !html.contains("</script><script>"),
+        "XSS script breakout must be escaped"
+    );
+    assert!(
+        !html.contains(&tmp.path().to_string_lossy().to_string()),
+        "absolute local directory path must not leak into shareable HTML"
+    );
+    assert!(
+        html.contains("muninn slice '${safeTarget}'"),
+        "copy button must wrap sanitized target in single quotes against Pastejacking"
+    );
+
+    // Combining `--html` and `--json` must emit pure parseable JSON on stdout without banner noise
+    fs::create_dir_all(repo.join("reports")).unwrap();
+    let combo = Command::new(muninn_bin())
+        .args([
+            "impact",
+            "--commits",
+            "5",
+            "--html",
+            "reports/impact_json.html",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        combo.status.success(),
+        "{}",
+        String::from_utf8_lossy(&combo.stderr)
+    );
+    let combo_json: Value = serde_json::from_slice(&combo.stdout)
+        .expect("`muninn impact --html ... --json` stdout must be pure valid JSON");
+    assert_eq!(combo_json["repo_name"], "showcase-app");
+    assert!(repo.join("reports/impact_json.html").is_file());
+
+    // Must refuse overwriting existing `impact.html`
+    let second = Command::new(muninn_bin())
+        .args(["impact", "--html", "impact.html"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        !second.status.success(),
+        "impact --html must never clobber existing files"
+    );
+}

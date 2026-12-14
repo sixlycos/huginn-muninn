@@ -4,11 +4,13 @@ mod causal_cmd;
 mod diagnostic;
 mod handoff;
 mod hook;
+mod impact;
 mod init;
 mod kernel;
 mod memory;
 mod runner;
 mod status;
+mod trace_audit;
 mod verify;
 
 use std::env;
@@ -56,10 +58,11 @@ fn print_help() {
 USAGE:
   muninn <command> [options]
 
-CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + EPHEMERAL MICRO-KERNEL):
+CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + REPO IMPACT REPLAY):
   muninn slice [TARGET] [--budget TOKENS] [--json]   5-layer causal slice (focal + types + callers + twins + verifiers)
   muninn verify [FILES...] [--fast] [--json]         Affected-cone verification, Merkle cache & green-baseline diff
   muninn contract [list|check|twin|invariant|export] Dual-layer declarative repo contracts & counterfactual immunity
+  muninn impact [--commits N] [--html FILE.html]     Replay your repo's real commits to measure token & test savings
   muninn kernel [status|stop] [--json]               On-demand workspace micro-kernel (auto-exits to 0 MB after idle)
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
@@ -362,6 +365,7 @@ fn run() -> Result<i32> {
             let dirty = collect_git_dirty_files_including_deleted(&ws_root);
             causal_cmd::handle_contract(&ws_root, git_repo.as_ref(), &dirty, rest)
         }
+        "impact" => impact::handle_impact(&ws_root, git_repo.as_ref(), rest),
         "kernel" => causal_cmd::handle_kernel(&ws_root, git_repo.as_ref(), rest),
         "receipt" => {
             ensure!(

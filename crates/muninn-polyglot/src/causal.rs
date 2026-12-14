@@ -663,7 +663,9 @@ impl CausalWorkspaceGraph {
             if zone.ecosystem == "python" {
                 let py_tests: Vec<String> = zone_cone
                     .iter()
-                    .filter(|f| f.ends_with(".py") && is_test_rel_path(f))
+                    .filter(|f| {
+                        f.ends_with(".py") && is_test_rel_path(f) && ws_root.join(f).is_file()
+                    })
                     .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string())
                     .collect();
                 let cwd_rel = if zone.rel_root.is_empty() {
@@ -672,13 +674,34 @@ impl CausalWorkspaceGraph {
                     zone.rel_root.clone()
                 };
                 let use_uv = ws_root.join(&cwd_rel).join("uv.lock").is_file();
-                let (program, mut args) = if use_uv {
+                let venv_pytest_unix = ws_root.join(&cwd_rel).join(".venv/bin/pytest");
+                let venv_pytest_win = ws_root.join(&cwd_rel).join(".venv/Scripts/pytest.exe");
+                let (program, mut args, uses_unittest) = if use_uv {
                     (
                         "uv".to_string(),
                         vec!["run".into(), "pytest".into(), "-q".into()],
+                        false,
                     )
+                } else if venv_pytest_unix.is_file() {
+                    (
+                        venv_pytest_unix.to_string_lossy().into_owned(),
+                        vec!["-q".into()],
+                        false,
+                    )
+                } else if venv_pytest_win.is_file() {
+                    (
+                        venv_pytest_win.to_string_lossy().into_owned(),
+                        vec!["-q".into()],
+                        false,
+                    )
+                } else if executable_on_path("pytest") {
+                    ("pytest".to_string(), vec!["-q".into()], false)
                 } else {
-                    ("pytest".to_string(), vec!["-q".into()])
+                    (
+                        if cfg!(windows) { "python" } else { "python3" }.to_string(),
+                        vec!["-m".into(), "unittest".into()],
+                        true,
+                    )
                 };
                 if !py_tests.is_empty() {
                     args.extend(py_tests.clone());
@@ -696,6 +719,15 @@ impl CausalWorkspaceGraph {
                         },
                     );
                 } else {
+                    if uses_unittest {
+                        args.extend([
+                            "discover".into(),
+                            "-s".into(),
+                            ".".into(),
+                            "-p".into(),
+                            "test*.py".into(),
+                        ]);
+                    }
                     let id = format!("python.pytest_all:{cwd_rel}");
                     verifiers.insert(
                         id.clone(),
@@ -718,7 +750,7 @@ impl CausalWorkspaceGraph {
                         let dir = sub.rsplit_once('/').map_or(".", |(d, _)| d);
                         if dir == "." {
                             pkgs.insert(".".to_string());
-                        } else {
+                        } else if zone_dir.join(dir).is_dir() {
                             pkgs.insert(format!("./{dir}"));
                         }
                     }
@@ -747,27 +779,39 @@ impl CausalWorkspaceGraph {
                         cone_files: full_zone_inputs,
                     },
                 );
-            } else if let Some(cmd_str) = zone.check_cmd.as_ref().or(zone.test_cmd.as_ref()) {
-                let parts: Vec<String> = cmd_str.split_whitespace().map(str::to_string).collect();
-                if let Some((prog, rest)) = parts.split_first() {
-                    let cwd_rel = if zone.rel_root.is_empty() {
-                        ".".to_string()
-                    } else {
-                        zone.rel_root.clone()
-                    };
-                    let id = format!("zone.{}:{cwd_rel}", zone.ecosystem);
-                    verifiers.insert(
-                        id.clone(),
-                        AffectedVerifier {
-                            id,
-                            kind: VerifierKind::ZoneCommand,
-                            cwd_rel,
-                            program: prog.clone(),
-                            args: rest.to_vec(),
-                            reason: format!("Affected {} sub-project", zone.ecosystem),
-                            cone_files: full_zone_inputs,
-                        },
-                    );
+            } else {
+                let cwd_rel = if zone.rel_root.is_empty() {
+                    ".".to_string()
+                } else {
+                    zone.rel_root.clone()
+                };
+                let mut zone_cmds: Vec<(&str, &str)> = Vec::new();
+                if let Some(c) = zone.check_cmd.as_deref() {
+                    zone_cmds.push(("check", c));
+                }
+                if let Some(t) = zone.test_cmd.as_deref() {
+                    if zone.check_cmd.as_deref() != Some(t) {
+                        zone_cmds.push(("test", t));
+                    }
+                }
+                for (slot, cmd_str) in zone_cmds {
+                    let parts: Vec<String> =
+                        cmd_str.split_whitespace().map(str::to_string).collect();
+                    if let Some((prog, rest)) = parts.split_first() {
+                        let id = format!("zone.{}.{slot}:{cwd_rel}", zone.ecosystem);
+                        verifiers.insert(
+                            id.clone(),
+                            AffectedVerifier {
+                                id,
+                                kind: VerifierKind::ZoneCommand,
+                                cwd_rel: cwd_rel.clone(),
+                                program: prog.clone(),
+                                args: rest.to_vec(),
+                                reason: format!("Affected {} sub-project ({slot})", zone.ecosystem),
+                                cone_files: full_zone_inputs.clone(),
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -1583,6 +1627,21 @@ pub fn resolve_confined_workspace_file(
     Some((rel, canon_file))
 }
 
+fn executable_on_path(bin_name: &str) -> bool {
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_os) {
+        if dir.join(bin_name).is_file() {
+            return true;
+        }
+        if cfg!(windows) && dir.join(format!("{bin_name}.exe")).is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_all_files_under(ws_root: &Path, cur: &Path, out: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
@@ -2038,18 +2097,31 @@ fn resolve_all_file_imports(
                     });
                 }
             }
+            // Also extract CommonJS `require('...')` and dynamic `import('...')` string literals!
+            static TS_CJS_DYN_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap()
+            });
+            for cap in TS_CJS_DYN_RE.captures_iter(code) {
+                if let Some(target_file) =
+                    resolve_import_target(ws_root, caller_rel, lang, &cap[1], report, ts_aliases)
+                {
+                    edges.insert(ResolvedImportEdge {
+                        local_name: "*".to_string(),
+                        exported_name: "*".to_string(),
+                        target_file,
+                    });
+                }
+            }
         }
         BuiltinLang::Python => {
             static PY_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#]+)").unwrap()
+                Regex::new(r"(?m)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+([^\r\n#]+)")
+                    .unwrap()
             });
             for cap in PY_FROM_RE.captures_iter(code) {
                 let spec = &cap[1];
-                let Some(target_file) =
-                    resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases)
-                else {
-                    continue;
-                };
+                let pkg_target =
+                    resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases);
                 for part in cap[2].trim().trim_matches(['(', ')']).split(',') {
                     let clean = part.trim();
                     if clean.is_empty() {
@@ -2058,17 +2130,59 @@ fn resolve_all_file_imports(
                     let (orig, local) = clean
                         .split_once(" as ")
                         .map_or((clean, clean), |(o, l)| (o.trim(), l.trim()));
-                    edges.insert(ResolvedImportEdge {
-                        local_name: local.to_string(),
-                        exported_name: orig.to_string(),
-                        target_file: target_file.clone(),
-                    });
+                    // Check `from pkg import submodule` -> `pkg/submodule.py` first!
+                    let sub_spec = if spec.ends_with('.') {
+                        format!("{spec}{orig}")
+                    } else {
+                        format!("{spec}.{orig}")
+                    };
+                    if let Some(sub_file) = resolve_import_target(
+                        ws_root, caller_rel, lang, &sub_spec, report, ts_aliases,
+                    ) {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: local.to_string(),
+                            exported_name: "*".to_string(),
+                            target_file: sub_file,
+                        });
+                    }
+                    if let Some(target_file) = &pkg_target {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: local.to_string(),
+                            exported_name: orig.to_string(),
+                            target_file: target_file.clone(),
+                        });
+                    }
+                }
+            }
+            // Also resolve plain `import foo` / `import pkg.sub as s` (including inside lazy branches)!
+            static PY_PLAIN_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)").unwrap()
+            });
+            for cap in PY_PLAIN_IMPORT_RE.captures_iter(code) {
+                for part in cap[1].split(',') {
+                    let clean = part.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let (mod_spec, local) = clean
+                        .split_once(" as ")
+                        .map_or((clean, clean), |(m, l)| (m.trim(), l.trim()));
+                    if let Some(target_file) = resolve_import_target(
+                        ws_root, caller_rel, lang, mod_spec, report, ts_aliases,
+                    ) {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: local.to_string(),
+                            exported_name: "*".to_string(),
+                            target_file,
+                        });
+                    }
                 }
             }
         }
         BuiltinLang::Go => {
             static GO_IMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r#"(?m)^\s*(?:import\s+)?(?:([A-Za-z0-9_]+)\s+)?"([^"]+)""#).unwrap()
+                Regex::new(r#"(?m)^[ \t]*(?:import[ \t]+)?(?:([A-Za-z0-9_]+)[ \t]+)?"([^"]+)""#)
+                    .unwrap()
             });
             for cap in GO_IMP_RE.captures_iter(code) {
                 let spec = &cap[2];

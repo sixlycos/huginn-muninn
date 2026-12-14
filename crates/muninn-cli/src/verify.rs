@@ -25,6 +25,10 @@ use muninn_rules::contract::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::trace_audit::{
+    attach_runtime_file_auditors, harvest_confined_reads, DynamicFootprintStore,
+};
+
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_CACHED_PROOFS: usize = 128;
 const MAX_GREEN_TEMPLATES: usize = 512;
@@ -286,7 +290,11 @@ pub fn locate_first_workspace_frame(ws_root: &Path, lines: &[String]) -> Option<
     None
 }
 
-fn compute_cone_merkle(ws_root: &Path, verifier: &AffectedVerifier) -> String {
+fn compute_cone_merkle(
+    ws_root: &Path,
+    verifier: &AffectedVerifier,
+    override_cone: Option<&[String]>,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(verifier.id.as_bytes());
     hasher.update(b"\0");
@@ -300,7 +308,8 @@ fn compute_cone_merkle(ws_root: &Path, verifier: &AffectedVerifier) -> String {
         hasher.update(b"\0contracts:");
         hasher.update(blake3::hash(&bytes).as_bytes());
     }
-    for rel in &verifier.cone_files {
+    let files = override_cone.unwrap_or(&verifier.cone_files);
+    for rel in files {
         hasher.update(b"\0file:");
         hasher.update(rel.as_bytes());
         match fs::read(ws_root.join(rel)) {
@@ -408,7 +417,7 @@ fn run_isolated_verifier_process(
     ws_root: &Path,
     verifier: &AffectedVerifier,
     timeout_ms: u64,
-) -> Result<(i32, u64, String)> {
+) -> Result<(i32, u64, String, Vec<String>)> {
     let work_dir = if verifier.cwd_rel.is_empty() || verifier.cwd_rel == "." {
         ws_root.to_path_buf()
     } else {
@@ -451,6 +460,9 @@ fn run_isolated_verifier_process(
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("NEXT_TELEMETRY_DISABLED", "1")
         .env("MUNINN_AUTO", "off");
+
+    let audit_harness =
+        attach_runtime_file_auditors(&mut cmd, ws_root, scratch_tmp.path(), verifier);
 
     #[cfg(unix)]
     {
@@ -520,7 +532,13 @@ fn run_isolated_verifier_process(
         combined.push_str(&String::from_utf8_lossy(&err_bytes));
     }
 
-    Ok((exit_code, elapsed_ms, combined))
+    let traced_reads = if exit_code == 0 {
+        harvest_confined_reads(ws_root, audit_harness.as_ref())
+    } else {
+        Vec::new()
+    };
+
+    Ok((exit_code, elapsed_ms, combined, traced_reads))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -563,9 +581,17 @@ pub fn execute_verify(
             graph.save_cache(&r.git_dir);
         }
     }
+    let mut dynamic_footprints = repo
+        .map(|r| DynamicFootprintStore::load(&r.git_dir))
+        .unwrap_or_default();
+    let mut footprints_dirty = false;
+
     let mut combined_seeds: BTreeSet<String> = raw_inspected.iter().cloned().collect();
     for item in pre_refresh_cone {
         combined_seeds.insert(item);
+    }
+    for dyn_seed in dynamic_footprints.seeds_for_dynamic_inputs(&raw_inspected) {
+        combined_seeds.insert(dyn_seed);
     }
     let inspected = raw_inspected;
     let verifier_seeds: Vec<String> = combined_seeds.into_iter().collect();
@@ -652,7 +678,8 @@ pub fn execute_verify(
         } else {
             format!("{} {}", v.program, v.args.join(" "))
         };
-        let merkle = compute_cone_merkle(ws_root, v);
+        let refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
+        let merkle = compute_cone_merkle(ws_root, v, refined.as_deref());
 
         if !no_cache {
             if let Some(hit) = proof_cache.proofs.get(&v.id) {
@@ -681,12 +708,16 @@ pub fn execute_verify(
         }
 
         executed_runs += 1;
-        let (exit_code, run_ms, raw_output) =
+        let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
         let raw_bytes = raw_output.len();
 
         if exit_code == 0 {
-            let post_merkle = compute_cone_merkle(ws_root, v);
+            if dynamic_footprints.record_passing_trace(v, traced_reads, graph) {
+                footprints_dirty = true;
+            }
+            let post_refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
+            let post_merkle = compute_cone_merkle(ws_root, v, post_refined.as_deref());
             baselines.record_green_output(&v.id, &raw_output);
             if proof_cache.proofs.len() >= MAX_CACHED_PROOFS
                 && !proof_cache.proofs.contains_key(&v.id)
@@ -761,6 +792,9 @@ pub fn execute_verify(
     if let Some(r) = repo {
         proof_cache.save(&r.git_dir);
         baselines.save(&r.git_dir);
+        if footprints_dirty {
+            dynamic_footprints.save(&r.git_dir);
+        }
         if immunity_dirty {
             let _ = private_immunity.save(&r.git_dir);
         }

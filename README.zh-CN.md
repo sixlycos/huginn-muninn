@@ -5,6 +5,7 @@
 <p align="center">
   <a href="./README.md">English</a> ·
   <a href="#试一试">试一试</a> ·
+  <a href="#五层因果切片与受影响锥秒验">因果引擎</a> ·
   <a href="./docs/ADE_SETUP.md">安装</a> ·
   <a href="./docs/CLI.md">命令手册</a> ·
   <a href="./docs/BENCHMARKS.md#version-050">实测</a>
@@ -41,7 +42,15 @@ cargo run --quiet --locked --bin muninn -- demo
 
 [装好双鸦](./docs/ADE_SETUP.md#1-install-the-muninn-binary)后，在自己的项目里对编程助手说这句话就能试，不用配置 Hook。
 
-> 先读一遍 `muninn guide` 的输出，再用 `muninn run` 一次查完当前分支、已暂存和未暂存的改动、最近一次提交。只看，不改文件。
+> 先读一遍 `muninn guide` 的输出，再用 `muninn slice` 一轮看清目标符号的跨文件类型与调用点，或用 `muninn run` 一次查完当前分支、已暂存和未暂存的改动、最近一次提交。只看，不改文件。
+
+想在零配置、零改动的条件下直接看看双鸦能在**你自己的项目**里省下多少上下文额度与跑测等待？在 Git 根目录跑一条只读回放：
+
+```bash
+muninn impact --html impact.html
+```
+
+它会读取本仓最近的真实提交，结合本地语法树与跨文件依赖图推演每笔改动的五层切片体积与受影响验证锥，生成一份完全离线的交互对比战报网页。
 
 <details>
 <summary>下载 0.5.0 或从 4.x 切换</summary>
@@ -49,6 +58,30 @@ cargo run --quiet --locked --bin muninn -- demo
 项目在 4.0.0 之后重新编号。本页对应 **0.5.0**。在[发布页](https://github.com/sixlycos/huginn-muninn/releases)选 v0.5.0，装好后用 `muninn --version` 核对。如果只有 4.x，先用上面的源码演示。旧版自动测试授权不沿用。[切换和回滚步骤](./docs/ADE_SETUP.md#upgrading-from-4x)
 
 </details>
+
+## 五层因果切片与受影响锥秒验
+
+改一个陌生模块前，编程助手往往要连发五到十轮搜索和读文件命令，才能凑齐定义、跨文件类型、上下游调用点和测试。`muninn slice` 直接从本地语法树、共同提交历史和仓库契约里一次切出这五层信息。
+
+```bash
+muninn slice discover_git_repo
+```
+
+在 Apple M4 上对本仓库（6 个子包）实测：通读涉及的 10 份完整源码需要 77,790 个 token；五层因果切片仅用 **931 个 token** 就完整返回了目标实现、跨包数据结构、真实调用点与守护测试命令（同一 `o200k_base` 口径精简 **83.6 倍**，由闲置十分钟自动退出的按需微内核驱动，热态中位数 **42.8 ms**，闲置常驻内存 `0 MB`）。5 个跨包核心符号平均从 **44,789 个 token** 压至 **904 个 token**（精简 **49.6 倍**）。
+
+改完代码后，`muninn verify` 无需逐文件手动审批，自动仅唤醒因果依赖锥内的最小测试目标（含 Python `sys.audit` 与 Node.js `--import` 运行期动态打开的 JSON 或夹具文件追踪）：
+
+```bash
+muninn verify
+```
+
+| 本仓库验证路径实测（Apple M4） | 中位耗时 | 实际执行范围 |
+| --- | ---: | --- |
+| 全仓套件重跑（`cargo test --workspace --offline --locked`） | 53,039.6 ms | 全部 25 个测试目标 |
+| `muninn verify` 单受影响集成测试（未命中缓存真跑） | 2,232.3 – 7,209.0 ms | 17 个目标中仅唤醒 1 个（快 **7.4 – 23.8 倍**） |
+| `muninn verify` 因果锥 BLAKE3 证明缓存命中 | **42.4 ms** | 0 个子进程启动（快 **1,252 倍**） |
+
+验证失败时，`muninn verify` 不做 256 字节硬截断，而是与最近一次绿灯输出基线做结构差分，在剥离重复构建进度的同时，完整保留字符串断言对比值、夹在日志中间的自定义业务报错，以及报错位置的 5 行源码现场。当改了甲文件反复导致测试失败、直到同步更新乙文件才转绿时，雾尼会自动在本机记下“漏改孪生”抗体，并可通过 `muninn contract export` 导出为零脚本、零时间戳的声明式契约（`.muninn/contracts.toml`）随代码库零冲突共享。
 
 ## 一次跑几条
 

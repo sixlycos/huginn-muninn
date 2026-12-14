@@ -5,6 +5,7 @@
 <p align="center">
   <a href="./README.zh-CN.md">简体中文</a> ·
   <a href="#try-it">Try it</a> ·
+  <a href="#causal-slice-and-affected-cone-verify">Causal engine</a> ·
   <a href="./docs/ADE_SETUP.md">Install</a> ·
   <a href="./docs/CLI.md">CLI reference</a> ·
   <a href="./docs/BENCHMARKS.md#version-050">Benchmarks</a>
@@ -41,7 +42,15 @@ The demo creates two temporary projects. Watch a fix in the first project turn i
 
 Once you've [installed the binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary), try this prompt in your own repo. You don't need hooks.
 
-> Read the output of `muninn guide`. Use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.
+> Read the output of `muninn guide`. Use `muninn slice` to inspect a symbol's callers and types in one turn, or use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.
+
+Want to see what Huginn & Muninn would save on **your own repository's real history** before changing any workflow? Run one read-only replay at your Git root:
+
+```bash
+muninn impact --html impact.html
+```
+
+It replays recent non-merge commits against your local AST and import graph, creating a stand-alone offline HTML report comparing full-file reads and full-suite runs against 5-layer causal slices and affected-cone verification.
 
 <details>
 <summary>Downloads and upgrades from 4.x</summary>
@@ -49,6 +58,30 @@ Once you've [installed the binary](./docs/ADE_SETUP.md#1-install-the-muninn-bina
 Version numbers restarted after 4.0.0. This page describes **0.5.0**. Choose v0.5.0 on [Releases](https://github.com/sixlycos/huginn-muninn/releases) and check `muninn --version` after installation. If you only see 4.x, try the source demo above. Automatic test permissions need fresh approval. [Upgrade and rollback instructions](./docs/ADE_SETUP.md#upgrading-from-4x)
 
 </details>
+
+## Causal slice and affected-cone verify
+
+Before editing an unfamiliar function, agents often spend five to ten turns searching and reading whole files to find definitions, input types, call sites, and tests. `muninn slice` pulls those five layers from the local AST, co-change history, and repo contracts in one call.
+
+```bash
+muninn slice discover_git_repo
+```
+
+On this six-crate repository on an Apple M4, reading the ten involved files in full costs 77,790 tokens. The 5-layer slice returned the implementation, cross-crate types, call sites, and covering test commands in **931 tokens** (`83.6x` leaner under `o200k_base`, `42.8 ms` warm median via an on-demand micro-kernel that exits to `0 MB` after ten idle minutes). Across five cross-crate symbols, slices averaged **904 tokens** versus **44,789 tokens** (`49.6x` leaner).
+
+After an edit, `muninn verify` runs only the test targets inside the modified causal cone (including Python `sys.audit` and Node.js `--import` dynamic JSON or fixture reads) without per-file setup:
+
+```bash
+muninn verify
+```
+
+| Verification path on this checkout (Apple M4) | Median wall time | What ran |
+| --- | ---: | --- |
+| Full workspace suite (`cargo test --workspace --offline --locked`) | 53,039.6 ms | All 25 test targets |
+| `muninn verify` on one affected integration target, uncached | 2,232.3 – 7,209.0 ms | 1 of 17 targets (`7.4x – 23.8x` faster) |
+| `muninn verify` when the causal cone's BLAKE3 Merkle proof matches | **42.4 ms** | 0 subprocesses (`1,252x` faster) |
+
+When a check fails, `muninn verify` subtracts the passing green-baseline log templates instead of slicing to 256 bytes, preserving string assertions, custom middle-of-log domain errors, and a 5-line source frame around the failure site. When editing one file repeatedly breaks a partner file's check until both change together, Muninn records a local `ForgottenTwin` antibody and lets you export confirmed, zero-shell twin contracts to `.muninn/contracts.toml` with `muninn contract export` for conflict-free team sharing.
 
 ## Choose how many commands run at once
 

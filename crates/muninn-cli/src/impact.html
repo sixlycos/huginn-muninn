@@ -1,0 +1,597 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Huginn &amp; Muninn · Causal Impact Replay</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #faf9f5;
+    --surface: #ffffff;
+    --surface-2: #f3f1ea;
+    --ink: #151513;
+    --muted: #63615a;
+    --line: #e4e1d7;
+    --accent: #0d6e5b;
+    --accent-soft: rgba(13, 110, 91, 0.11);
+    --old-bar: #c9c4b6;
+    --warn: #b45309;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111210;
+      --surface: #181a17;
+      --surface-2: #212420;
+      --ink: #efeee8;
+      --muted: #9a988e;
+      --line: #2b2e29;
+      --accent: #34d399;
+      --accent-soft: rgba(52, 211, 153, 0.13);
+      --old-bar: #3d413a;
+      --warn: #f59e0b;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: var(--sans);
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 32px 20px 56px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 22px;
+    border-bottom: 1px solid var(--line);
+  }
+  .eyebrow {
+    font-family: var(--mono);
+    font-size: 12px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  h1 {
+    margin: 6px 0 4px;
+    font-size: clamp(24px, 3.4vw, 34px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.18;
+  }
+  .sub {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .lang-btn {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 7px 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .lang-btn:hover { border-color: var(--accent); }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin: 24px 0 28px;
+  }
+  .kpi {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 18px 20px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    color: var(--muted);
+    font-weight: 500;
+  }
+  .kpi-val {
+    margin: 6px 0 4px;
+    font-size: clamp(26px, 3vw, 36px);
+    font-weight: 750;
+    letter-spacing: -0.03em;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink);
+  }
+  .kpi-val span { color: var(--accent); }
+  .kpi-foot {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+  }
+  .workspace-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 0.92fr);
+    gap: 18px;
+    align-items: start;
+  }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+  .panel-head {
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .panel-head small {
+    font-family: var(--mono);
+    font-weight: 400;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .commit-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .commit-row {
+    width: 100%;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 13px 16px;
+    cursor: pointer;
+    color: inherit;
+    font: inherit;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: center;
+  }
+  .commit-list li:last-child .commit-row { border-bottom: 0; }
+  .commit-row:hover { background: var(--surface-2); }
+  .commit-row[aria-selected="true"] {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .c-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .c-meta {
+    margin-top: 3px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .c-metrics {
+    text-align: right;
+    font-family: var(--mono);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .c-ratio {
+    font-weight: 700;
+    color: var(--accent);
+  }
+  .c-skip {
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .detail-body { padding: 18px 18px 20px; }
+  .d-oid {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .d-subject {
+    margin: 4px 0 14px;
+    font-size: 16px;
+    font-weight: 650;
+    line-height: 1.35;
+    word-break: break-word;
+  }
+  .bar-group {
+    margin-bottom: 18px;
+    padding: 13px 14px;
+    background: var(--surface-2);
+    border-radius: 8px;
+  }
+  .bar-title {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    font-weight: 600;
+    margin-bottom: 9px;
+    gap: 8px;
+  }
+  .bar-row {
+    margin: 7px 0;
+    font-size: 12px;
+  }
+  .bar-caption {
+    display: flex;
+    justify-content: space-between;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    margin-bottom: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .track {
+    height: 9px;
+    background: var(--line);
+    border-radius: 4px;
+    overflow: hidden;
+  }
+  .fill-old {
+    height: 100%;
+    background: var(--old-bar);
+    border-radius: 4px;
+  }
+  .fill-new {
+    height: 100%;
+    background: var(--accent);
+    border-radius: 4px;
+    min-width: 3px;
+  }
+  .suite-matrix {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 8px;
+  }
+  .dot {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    background: var(--line);
+  }
+  .dot.active { background: var(--accent); }
+  .tag-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 8px 0 14px;
+  }
+  .tag {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: var(--surface-2);
+    border: 1px solid var(--line);
+    word-break: break-all;
+  }
+  .tag.twin {
+    border-color: var(--warn);
+    color: var(--warn);
+  }
+  .cmd-box {
+    margin-top: 14px;
+    padding: 11px 12px;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    font-family: var(--mono);
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+  .cmd-box code {
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .copy-btn {
+    flex-shrink: 0;
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 4px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  footer {
+    margin-top: 26px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  @media (max-width: 780px) {
+    .wrap { padding: 20px 14px 40px; }
+    .kpis { grid-template-columns: 1fr; gap: 10px; }
+    .workspace-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <div class="eyebrow" id="eyebrow">Huginn &amp; Muninn · Offline Causal Replay</div>
+      <h1 id="headline">Repository Impact Report</h1>
+      <p class="sub" id="subhead"></p>
+    </div>
+    <button type="button" class="lang-btn" id="langBtn">中文 / EN</button>
+  </header>
+
+  <section class="kpis" aria-label="Summary metrics">
+    <div class="kpi">
+      <div class="kpi-label" id="k1Label">Context Token Reduction</div>
+      <div class="kpi-val" id="k1Val">-</div>
+      <div class="kpi-foot" id="k1Foot"></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label" id="k2Label">Redundant Test Runs Skipped</div>
+      <div class="kpi-val" id="k2Val">-</div>
+      <div class="kpi-foot" id="k2Foot"></div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label" id="k3Label">Indexed Causal Topology</div>
+      <div class="kpi-val" id="k3Val">-</div>
+      <div class="kpi-foot" id="k3Foot"></div>
+    </div>
+  </section>
+
+  <main class="workspace-grid">
+    <section class="panel">
+      <div class="panel-head">
+        <span id="listTitle">Recent Real Commits</span>
+        <small id="listHint">Select a commit to inspect</small>
+      </div>
+      <ul class="commit-list" id="commitList" role="listbox"></ul>
+    </section>
+
+    <section class="panel" id="detailPanel">
+      <div class="panel-head">
+        <span id="detailTitle">Causal X-Ray</span>
+        <small id="detailFiles"></small>
+      </div>
+      <div class="detail-body" id="detailBody"></div>
+    </section>
+  </main>
+
+  <footer>
+    <span id="footNote">100% local AST &amp; Git graph analysis. Zero model calls, zero network requests, zero absolute paths.</span>
+    <span id="footVer"></span>
+  </footer>
+</div>
+
+<script type="application/json" id="impact-data">__IMPACT_DATA__</script>
+<script>
+(() => {
+  const data = JSON.parse(document.getElementById('impact-data').textContent);
+  const preferZh = (navigator.language || '').toLowerCase().startsWith('zh');
+  let lang = preferZh ? 'zh' : 'en';
+  let activeIdx = 0;
+
+  const I18N = {
+    en: {
+      eyebrow: 'Huginn & Muninn · Offline Causal Replay',
+      title: `${data.repo_name} — Real Commit Savings`,
+      sub: `Replayed ${data.commits.length} recent Git commits against ${data.indexed_files} source files and ${data.indexed_symbols} AST symbols.`,
+      k1Label: 'Orientation Context Reduction',
+      k1Foot: `${data.total_naive_tokens.toLocaleString()} full-read tok -> ${data.total_slice_tokens.toLocaleString()} slice tok`,
+      k2Label: 'Redundant Test Targets Skipped',
+      k2Foot: `${data.total_affected_runs} affected runs vs ${data.total_full_suite_runs} full-suite runs`,
+      k3Label: 'Live Causal Graph',
+      k3Foot: `${data.indexed_files} files · ${data.causal_edges} import edges · ${data.twin_contracts} twin rules`,
+      listTitle: 'Recent Commits Replayed',
+      listHint: 'Click to inspect causal cone',
+      detailTitle: '5-Layer Slice & Verifier Cone',
+      orientLabel: '1. Context Tokens to Understand Impact',
+      oldOrient: 'Full-file reads across callers & types',
+      newOrient: '5-layer Causal Slice (1 turn, lossless)',
+      verifyLabel: '2. Verification Targets Woken Up',
+      touchedLabel: 'Touched Paths & Guarded Twins',
+      tryCmd: 'Reproduce live:',
+      copy: 'Copy',
+      copied: 'Copied',
+      empty: 'No recent non-merge commits found in this repository.',
+      foot: '100% local AST & Git graph analysis. Zero model calls, zero network requests, zero private paths.',
+      skippedWord: 'skipped',
+      filesUnit: 'file(s)',
+      causalFilesUnit: 'causal files',
+      leanerFmt: (r) => `${r}× leaner`
+    },
+    zh: {
+      eyebrow: 'Huginn & Muninn · 真实历史提交离线回放战报',
+      title: `${data.repo_name} — 真实提交省流与提速账单`,
+      sub: `基于本仓最近 ${data.commits.length} 次真实提交、${data.indexed_files} 份源码与 ${data.indexed_symbols} 个语法节点实测推演。`,
+      k1Label: '摸底上下文额度压缩倍数',
+      k1Foot: `通读关联全文件 ${data.total_naive_tokens.toLocaleString()} 词 -> 五层因果切片 ${data.total_slice_tokens.toLocaleString()} 词`,
+      k2Label: '免跑无关测试套件比例',
+      k2Foot: `仅唤醒 ${data.total_affected_runs} 个受牵连目标（全量盲跑需 ${data.total_full_suite_runs} 个）`,
+      k3Label: '活体因果图谱规模',
+      k3Foot: `${data.indexed_files} 份文件 · ${data.causal_edges} 条跨文件依赖边 · ${data.twin_contracts} 条孪生契约`,
+      listTitle: '回放的真实历史提交',
+      listHint: '点击任一提交透视因果半径',
+      detailTitle: '五层切片与最小验证锥透视',
+      orientLabel: '1. 摸清跨文件影响面所需上下文额度',
+      oldOrient: '传统方式：多轮搜索并通读上下游完整文件',
+      newOrient: '双鸦方式：单次五层因果切片（实现+类型+调用点+测试）',
+      verifyLabel: '2. 增量验证唤醒目标（绿格为精准唤醒，灰格为安全免跑）',
+      touchedLabel: '本次改动文件与孪生防坑联动',
+      tryCmd: '在终端实测复现：',
+      copy: '复制',
+      copied: '已复制',
+      empty: '当前仓库暂无可回放的常规提交记录。',
+      foot: '纯本地语法树与版本历史确定性推演 · 零大模型调用 · 零联网请求 · 不含本机绝对路径。',
+      skippedWord: '免跑',
+      filesUnit: '份文件',
+      causalFilesUnit: '份关联文件',
+      leanerFmt: (r) => `精简 ${r}×`
+    }
+  };
+
+  function esc(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function render() {
+    const t = I18N[lang];
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    document.getElementById('eyebrow').textContent = t.eyebrow;
+    document.getElementById('headline').textContent = t.title;
+    document.getElementById('subhead').textContent = t.sub;
+    document.getElementById('k1Label').textContent = t.k1Label;
+    document.getElementById('k1Val').innerHTML = `<span>${data.overall_token_ratio.toFixed(1)}×</span>`;
+    document.getElementById('k1Foot').textContent = t.k1Foot;
+    document.getElementById('k2Label').textContent = t.k2Label;
+    document.getElementById('k2Val').innerHTML = `<span>${data.skipped_suite_pct.toFixed(1)}%</span>`;
+    document.getElementById('k2Foot').textContent = t.k2Foot;
+    document.getElementById('k3Label').textContent = t.k3Label;
+    document.getElementById('k3Val').textContent = data.indexed_symbols.toLocaleString();
+    document.getElementById('k3Foot').textContent = t.k3Foot;
+    document.getElementById('listTitle').textContent = t.listTitle;
+    document.getElementById('listHint').textContent = t.listHint;
+    document.getElementById('detailTitle').textContent = t.detailTitle;
+    document.getElementById('footNote').textContent = t.foot;
+    document.getElementById('footVer').textContent = `muninn v${data.version}`;
+
+    const listEl = document.getElementById('commitList');
+    listEl.innerHTML = '';
+    if (!data.commits.length) {
+      document.getElementById('detailBody').innerHTML = `<p class="sub">${esc(t.empty)}</p>`;
+      return;
+    }
+
+    data.commits.forEach((c, idx) => {
+      const li = document.createElement('li');
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'commit-row';
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', idx === activeIdx ? 'true' : 'false');
+      const skipped = Math.max(0, c.total_verifiers - c.affected_verifiers);
+      btn.innerHTML = `
+        <div style="min-width:0">
+          <div class="c-title">${esc(c.subject)}</div>
+          <div class="c-meta">${esc(c.oid)} · ${c.files_count} ${esc(t.filesUnit)} · ${esc(c.primary_target)}</div>
+        </div>
+        <div class="c-metrics">
+          <div class="c-ratio">${c.token_ratio.toFixed(1)}×</div>
+          <div class="c-skip">${skipped}/${c.total_verifiers} ${esc(t.skippedWord)}</div>
+        </div>
+      `;
+      btn.addEventListener('click', () => {
+        activeIdx = idx;
+        render();
+      });
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    });
+
+    const c = data.commits[activeIdx];
+    document.getElementById('detailFiles').textContent = `${c.naive_files} ${t.causalFilesUnit}`;
+    const slicePct = Math.max(2, Math.min(100, (c.slice_tokens / Math.max(1, c.naive_tokens)) * 100));
+    const totalDots = Math.min(32, Math.max(1, c.total_verifiers));
+    const activeDots = Math.min(totalDots, Math.round((c.affected_verifiers / Math.max(1, c.total_verifiers)) * totalDots));
+    let dotsHtml = '';
+    for (let i = 0; i < totalDots; i++) {
+      dotsHtml += `<span class="dot${i < activeDots ? ' active' : ''}"></span>`;
+    }
+
+    const filesHtml = c.files_sample.map(f => `<span class="tag">${esc(f)}</span>`).join('');
+    const twinsHtml = c.twins_guarded.map(tw => `<span class="tag twin">↔ ${esc(tw)}</span>`).join('');
+    const safeTarget = String(c.primary_target || '').replace(/[`$\\;\r\n|&<>'"]/g, '').trim() || 'workspace';
+    const cmdText = `muninn slice '${safeTarget}'`;
+
+    document.getElementById('detailBody').innerHTML = `
+      <div class="d-oid">commit ${esc(c.oid)}</div>
+      <div class="d-subject">${esc(c.subject)}</div>
+
+      <div class="bar-group">
+        <div class="bar-title">
+          <span>${esc(t.orientLabel)}</span>
+          <span style="color:var(--accent);font-family:var(--mono)">${esc(t.leanerFmt(c.token_ratio.toFixed(1)))}</span>
+        </div>
+        <div class="bar-row">
+          <div class="bar-caption"><span>${esc(t.oldOrient)} (${c.naive_files} ${esc(t.filesUnit)})</span><span>${c.naive_tokens.toLocaleString()} tok</span></div>
+          <div class="track"><div class="fill-old" style="width:100%"></div></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-caption"><span>${esc(t.newOrient)}</span><span>${c.slice_tokens.toLocaleString()} tok</span></div>
+          <div class="track"><div class="fill-new" style="width:${slicePct}%"></div></div>
+        </div>
+      </div>
+
+      <div class="bar-group">
+        <div class="bar-title">
+          <span>${esc(t.verifyLabel)}</span>
+          <span style="font-family:var(--mono)">${c.affected_verifiers} / ${c.total_verifiers}</span>
+        </div>
+        <div class="suite-matrix">${dotsHtml}</div>
+        ${c.verifier_ids.length ? `<div class="tag-list" style="margin-top:10px;margin-bottom:0">${c.verifier_ids.map(v => `<span class="tag">${esc(v)}</span>`).join('')}</div>` : ''}
+      </div>
+
+      <div style="font-size:12px;font-weight:600;color:var(--muted)">${esc(t.touchedLabel)}</div>
+      <div class="tag-list">${filesHtml}${twinsHtml}</div>
+
+      <div class="cmd-box">
+        <code>${esc(cmdText)}</code>
+        <button type="button" class="copy-btn" id="copyCmdBtn">${esc(t.copy)}</button>
+      </div>
+    `;
+
+    const copyBtn = document.getElementById('copyCmdBtn');
+    if (copyBtn && navigator.clipboard) {
+      copyBtn.addEventListener('click', () => {
+        navigator.clipboard.writeText(cmdText).then(() => {
+          copyBtn.textContent = t.copied;
+          setTimeout(() => { copyBtn.textContent = t.copy; }, 1200);
+        }).catch(() => {});
+      });
+    }
+  }
+
+  document.getElementById('langBtn').addEventListener('click', () => {
+    lang = lang === 'zh' ? 'en' : 'zh';
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

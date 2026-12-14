@@ -4,11 +4,17 @@
 
 ```bash
 muninn guide
+muninn slice SYMBOL_OR_PATH
+muninn verify
+muninn contract check
+muninn impact --commits 10
 muninn run --jobs 4 --limit 512 --json -- git status -sb ::: git log -1 --oneline
 muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
 muninn status --short
 muninn recall --json test
 ```
+
+改动前优先用 `muninn slice` 在约 650 个 token 内一次取齐目标实现、跨文件数据结构、真实调用点、共同变更孪生文件与最小测试；改动后用 `muninn verify` 自动仅运行受影响的验证目标（含 Python 与 Node 运行期动态读取的数据文件追踪），命中 BLAKE3 证明缓存时直接跳过子进程，失败时与绿灯基线做结构差分。`muninn contract` 管理零脚本的随仓共享契约（`.muninn/contracts.toml`）与本地反事实抗体；`muninn impact --html impact.html` 回放近期提交生成离线省流对比报告。
 
 把命令和参数逐个传给进程。独立的 `:::` 分隔同组并行任务，参数内的 `pkg::test` 不受影响。指定 `--flow` 后，独立的 `:then:` 分隔前后两组。前一组全部完成且成功后才启动下一组。每批共 1 至 16 条命令，`--jobs` 取 1 至 16，默认 4。启动前校验整批结构。子命令共享调用方工作目录、环境和权限。标准输入关闭，超时由宿主控制。逐条检查权限，写入同一文件的命令需分组。
 

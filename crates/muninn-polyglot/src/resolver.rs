@@ -154,21 +154,39 @@ const JS_TS_PROBES: &[&str] = &[
     ".ts",
     ".tsx",
     ".mts",
+    ".cts",
     ".js",
     ".jsx",
     ".mjs",
+    ".cjs",
     ".vue",
     ".svelte",
     "/index.ts",
     "/index.tsx",
     "/index.js",
+    "/index.mjs",
+    "/index.cjs",
 ];
 
 fn probe_js_ts_candidate(ws_root: &Path, base_cand: &Path) -> Option<String> {
     let base_str = base_cand.to_string_lossy();
-    // Handle ESM TypeScript `import './foo.js'` -> `foo.ts` / `foo.tsx`
+    // Handle ESM TypeScript `import './foo.js'` -> `foo.ts` / `foo.tsx` and `.mjs`/`.cjs` -> `.mts`/`.cts`
     if let Some(stem) = base_str.strip_suffix(".js") {
         for ext in [".ts", ".tsx", ".js"] {
+            let p = PathBuf::from(format!("{stem}{ext}"));
+            if let Some(rel) = to_ws_rel(ws_root, &p) {
+                return Some(rel);
+            }
+        }
+    } else if let Some(stem) = base_str.strip_suffix(".mjs") {
+        for ext in [".mts", ".mjs"] {
+            let p = PathBuf::from(format!("{stem}{ext}"));
+            if let Some(rel) = to_ws_rel(ws_root, &p) {
+                return Some(rel);
+            }
+        }
+    } else if let Some(stem) = base_str.strip_suffix(".cjs") {
+        for ext in [".cts", ".cjs"] {
             let p = PathBuf::from(format!("{stem}{ext}"));
             if let Some(rel) = to_ws_rel(ws_root, &p) {
                 return Some(rel);
