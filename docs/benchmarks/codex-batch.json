@@ -1,0 +1,76 @@
+{
+  "commit": "5cf673c50e8fa7a4e7055495235fa5fdf25179f3",
+  "build_commit": "e082e952ec9bc08d0735e68511ce66a681492d62",
+  "platform": "Windows x86_64",
+  "host": "Codex desktop app-server 0.177.4, code_mode",
+  "driver": "Local scripted Responses service, real Git and CLI. Fresh thread per turn. Elapsed time from turn/start to turn/completed. One warmup per method and five measured turns in each checkout. Each includes the same four commands.",
+  "command": "muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline",
+  "methods": {
+    "sequential": "Four successive tool requests, each with one exec_command",
+    "native_parallel": "One request with Promise.all over four exec_command calls",
+    "muninn": "One request with one exec_command call for the entire batch"
+  },
+  "all_results_checked_against_direct_output": true,
+  "clean_worktrees": true,
+  "receipts_unchanged": true,
+  "fresh_clone_no_hooks": {
+    "order": ["sequential", "native_parallel", "muninn", "sequential", "muninn", "native_parallel", "muninn", "sequential", "native_parallel", "muninn", "native_parallel", "sequential", "native_parallel", "muninn", "sequential", "native_parallel", "sequential", "muninn"],
+    "sequential": {
+      "warmup_ms": 1707.12,
+      "turn_ms": [1587.3, 1619.23, 1595.28, 1571.37, 1602.29],
+      "median_ms": 1595.28
+    },
+    "native_parallel": {
+      "warmup_ms": 492.1,
+      "turn_ms": [492.62, 467.69, 471.85, 500.0, 472.38],
+      "median_ms": 472.38
+    },
+    "muninn": {
+      "warmup_ms": 468.21,
+      "turn_ms": [431.98, 455.94, 438.73, 434.89, 425.32],
+      "median_ms": 434.89
+    }
+  },
+  "checkout_three_project_hooks": {
+    "order": ["sequential", "native_parallel", "muninn", "sequential", "muninn", "native_parallel", "muninn", "sequential", "native_parallel", "muninn", "native_parallel", "sequential", "native_parallel", "muninn", "sequential", "native_parallel", "sequential", "muninn"],
+    "sequential": {
+      "warmup_ms": 3022.57,
+      "turn_ms": [2900.82, 3069.95, 2957.44, 2855.74, 2833.94],
+      "median_ms": 2900.82,
+      "pre_tool_use_ms": [
+        [259, 247, 251, 246],
+        [283, 264, 288, 245],
+        [258, 247, 248, 240],
+        [257, 240, 245, 245],
+        [244, 245, 242, 242]
+      ],
+      "stop_ms": [246, 246, 302, 248, 240]
+    },
+    "native_parallel": {
+      "warmup_ms": 1087.86,
+      "turn_ms": [1036.05, 1052.26, 1171.99, 1174.22, 1126.55],
+      "median_ms": 1126.55,
+      "pre_tool_use_ms": [
+        [296, 300, 305, 318],
+        [295, 295, 309, 319],
+        [323, 323, 343, 347],
+        [332, 333, 338, 354],
+        [297, 297, 297, 319]
+      ],
+      "stop_ms": [242, 246, 241, 261, 257]
+    },
+    "muninn": {
+      "warmup_ms": 934.46,
+      "turn_ms": [936.77, 968.82, 976.43, 1054.94, 931.5],
+      "median_ms": 968.82,
+      "pre_tool_use_ms": [
+        [255],
+        [258],
+        [274],
+        [280],
+        [250]
+      ],
+      "stop_ms": [244, 243, 256, 266, 244]
+    }
+  }
+}

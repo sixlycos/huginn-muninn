@@ -17,6 +17,21 @@ We ran two separate experiments on Windows x64 with the 4.0.0 release build. Eac
 
 **What the token count covers.** We counted stdout and stderr with `o200k_base`, including CLI headers. For Git, we compared 18,691 bytes of complete output with a 1,152-byte preview. The 256-byte allowance per command discards the middle of long results. Narrow the query or raise the limit when a preview leaves a question open. For the [separate test fixture](#how-much-output-reaches-the-agent), `--focus` kept the exit status and pass count, omitting individual test names and build logs. The measurement excludes tool protocol framing, prompts, model processing and billing.
 
+## One tool call in Codex
+
+We also timed the [README example](../README.md) inside Codex on Windows x64. It asks Git for status, two diff summaries and the latest commit. All three approaches ran in **one turn**. Huginn reduced the number of shell calls from four to one.
+
+| Median time per turn | Four sequential calls | Four parallel calls | One `muninn run` call |
+| --- | ---: | ---: | ---: |
+| Fresh clone, no hooks | 1,595.28 ms | 472.38 ms | 434.89 ms |
+| Working checkout, three project hooks | 2,900.82 ms | 1,126.55 ms | 968.82 ms |
+
+Against **native parallel calls**, the batch took 7.9% less time in the fresh clone and 14.0% less in the configured checkout. Most of the improvement over sequential calls came from parallelism. Hooks add work. With the three project hooks, each batch triggered one `PreToolUse` instead of four. Both paths still triggered `Stop` once. Compare methods within a row. The two checkouts have different local state.
+
+**Method.** We used Codex desktop app-server 0.177.4 in code mode at [`5cf673c`](https://github.com/sixlycos/huginn-muninn/commit/5cf673c50e8fa7a4e7055495235fa5fdf25179f3). A local scripted Responses service requested four successive shell calls, one `Promise.all` over four calls, or the single README command. Each configuration used an isolated Codex profile. After one warmup per method, we varied the order and timed five turns per method from `turn/start` through `turn/completed`, each in a new thread. Git and the tools ran locally. The numbers include host and hook overhead and exclude app startup, cloud inference and internet latency.
+
+All 144 Git results across 36 turns, including warmups, matched direct execution. Both worktrees stayed clean and these reads produced no test receipts. This small experiment uses short outputs and differs from the fixed Git benchmark above. [Individual turn times and hook durations](./benchmarks/codex-batch.json)
+
 ## Codex after-edit example
 
 In one controlled turn on [this checkout at `0c8a3e9`](https://github.com/sixlycos/huginn-muninn/commit/0c8a3e975cb92811441c252197ac5bd6b824da49), two rapid edits triggered **one background run with 25 tests passing**. We used Codex desktop app-server 0.177.4 on Windows x64 with a temporary Codex profile. A local scripted Responses service requested the tools. The project hooks, worktree, Muninn approval and Cargo runs were real.
