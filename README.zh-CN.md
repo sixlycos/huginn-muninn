@@ -1,26 +1,31 @@
-# Huginn & Muninn · 双鸦
+<h1 align="center">Huginn &amp; Muninn · 双鸦</h1>
 
-[English](./README.md) · [安装](./docs/ADE_SETUP.md) · [命令手册](./docs/CLI.md) · [实测](./docs/BENCHMARKS.md#version-050)
+<p align="center"><strong>一轮对话，多条命令！<br>少等结果，少用 Token。</strong></p>
 
-`muninn` 是给 Codex 和 Claude Code 用的本地命令行工具。它帮你从长日志里找出报错。如果同样的编译错误以前修过，它还能告诉你上次是怎么改好的。
-
-拿一个 Rust 项目举例。我们用 `muninn` 跑测试，发现算折扣的那项没过。加了 `--focus`，助手收到的完整输出就两行。
-
-```bash
-muninn run --focus -- cargo test
-```
-
-> `[1] exit=101 summary`<br>
-> `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
-
-直接看 `src/lib.rs` 第 3 行，就知道 5 和 7 哪个是期望值。左右顺序和代码里一样。摘要只会显示[小整数或布尔值](./docs/CLI.md#understanding-assertions)。
-
-再看一组全部通过的测试。这次只需要退出码和通过数。
+<p align="center">
+  <a href="./README.md">English</a> ·
+  <a href="#试一试">试一试</a> ·
+  <a href="./docs/ADE_SETUP.md">安装</a> ·
+  <a href="./docs/CLI.md">命令手册</a> ·
+  <a href="./docs/BENCHMARKS.md#version-050">实测</a>
+</p>
 
 <picture>
   <source media="(max-width: 600px)" srcset="./assets/focus-compact.svg" />
   <img src="./assets/focus.svg" width="100%" alt="Apple M4 上的一次实测，250 项测试通过。Agent 看到退出码 0 和 250 passed，输出从 2,134 个 token 减到 11 个。" />
 </picture>
+
+**福金**把互不依赖的命令一起跑，从长日志里找出报错。**雾尼**记住哪些改法通过了检查，下次遇到同样的问题时提醒你。
+
+两者都在一个本地命令行工具 `muninn` 里。你可以直接在终端用，也可以让 Codex、Claude Code 或 Antigravity 调用它。用 [Orca](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders) 时，打开只读面板就能看到文件改动和失败记录。
+
+想知道仓库刚改了什么？一次看完当前分支、未暂存的改动、已暂存的改动和最近一次提交。
+
+```bash
+muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
+```
+
+用 `:::` 连起来，助手只需调用一次。最多放 16 条命令，默认 4 条并行，结果按原顺序返回。[看看这条命令在 Codex 里省了多少时间](./docs/BENCHMARKS.md#one-tool-call-in-codex)
 
 ## 试一试
 
@@ -43,11 +48,29 @@ cargo run --quiet --locked --bin muninn -- demo
 
 </details>
 
+## 从测试日志里找报错
+
+在平时用的检查命令前加上 `muninn run --focus --` 就能试。下面是四个小项目在 Mac 上的实测结果。
+
+| 项目 | 运行命令 | 输出中的报错 |
+| --- | --- | --- |
+| Python | `muninn run --focus -- pytest -q` | `FAIL test_total.py::test_total` |
+| TypeScript | `muninn run --focus -- tsc --noEmit` | `TS2322 price.ts:1:7  number -> string` |
+| Go | `muninn run --focus -- go test ./...` | `FAIL TestDiscount price_test.go:3` |
+| Rust | `muninn run --focus -- cargo test` | `FAIL check_discount src/lib.rs:3:5` |
+
+最后一个例子里，算折扣的测试没过。下面是助手收到的完整输出。
+
+> `[1] exit=101 summary`<br>
+> `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
+
+直接看 `src/lib.rs` 第 3 行，就知道 5 和 7 哪个是期望值。左右顺序和代码里一样。摘要只会显示[小整数或布尔值](./docs/CLI.md#understanding-assertions)。
+
 ## 复用上次的改法
 
 Rust 里很多类型错误都叫 `E0308`，但修法可能完全不同。
 
-我们在一个项目里试了两次。函数应该返回 `String`，实际返回了 `&str`。每次都在表达式后面加上 `.to_owned()`，再用双鸦跑 `cargo check`，两次都通过了。
+我们在同一个项目里复现了两次类型错误。函数应该返回 `String`，实际返回了 `&str`。每次都在表达式后面加上 `.to_owned()`，再用双鸦跑 `cargo check`，两次都通过了。
 
 换到同一台电脑上的另一个项目，再遇到这个问题时，`muninn run --focus -- cargo check` 的输出里多了一行。
 
@@ -64,17 +87,9 @@ global history: x.to_owned()
   <img src="./assets/replay.svg" width="100%" alt="项目 A 两次验证相同改法。项目 B 遇到相同错误和类型组合时，雾尼给出一行历史提示。" />
 </picture>
 
-## 并行跑几条 Git 命令
-
-想让助手看看改了哪些文件、改动有多大，可以把两条命令用 `:::` 连起来。它们并行跑，结果按你写的顺序返回。看 Git 输出时别加 `--focus`，否则可能只剩退出码。
-
-```bash
-muninn run -- git status -sb ::: git diff --stat
-```
-
-读 `git grep` 的结果时，留意 `truncated 2/69 lines` 这样的提示。Git 返回了 69 行，预览里只完整显示了 2 行。没看到要找的函数，最好再按函数名查一次。
-
 ## 短日志漏掉了什么
+
+看 Git 输出时别加 `--focus`，否则可能只剩退出码。读 `git grep` 的结果时，留意 `truncated 2/69 lines` 这样的提示。Git 返回了 69 行，预览里只完整显示了 2 行。没看到要找的函数，最好再按函数名查一次。
 
 我们选了 6 种报错，分别放在日志开头、中间和末尾。每条命令的输出限 256 字节，定位问题所需的信息一项都没丢才算通过。
 

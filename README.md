@@ -1,26 +1,31 @@
-# Huginn & Muninn
+<h1 align="center">Huginn &amp; Muninn</h1>
 
-[简体中文](./README.zh-CN.md) · [Install](./docs/ADE_SETUP.md) · [CLI reference](./docs/CLI.md) · [Benchmarks](./docs/BENCHMARKS.md#version-050)
+<p align="center"><strong>More commands. One turn!<br>Less waiting. Fewer tokens.</strong></p>
 
-`muninn` is a local CLI for coding agents like Codex and Claude Code. It picks failing tests out of long build logs. If you've fixed the same compiler error before, it can show the edit that passed your checks last time.
-
-Suppose you ask Codex to fix a failing discount test. Run the suite through `muninn` and the agent can go straight to the assertion. Here's the entire response from our sample project.
-
-```bash
-muninn run --focus -- cargo test
-```
-
-> `[1] exit=101 summary`<br>
-> `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
-
-The test compared 5 with 7. Open `src/lib.rs` at line 3 to see which value it expected. The summary keeps the order of the operands and only shows [small integers or booleans](./docs/CLI.md#understanding-assertions).
-
-When the suite passes, you get the exit code and the count.
+<p align="center">
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="#try-it">Try it</a> ·
+  <a href="./docs/ADE_SETUP.md">Install</a> ·
+  <a href="./docs/CLI.md">CLI reference</a> ·
+  <a href="./docs/BENCHMARKS.md#version-050">Benchmarks</a>
+</p>
 
 <picture>
   <source media="(max-width: 600px)" srcset="./assets/focus-compact.svg" />
   <img src="./assets/focus.svg" width="100%" alt="In one Apple M4 test run, 2,134 output tokens became 11. The agent saw exit=0 and 250 passed." />
 </picture>
+
+**Huginn** runs independent commands in parallel and picks failures out of long logs. **Muninn** remembers which fixes passed your checks and suggests them when the same problem comes back.
+
+Both ship in one local CLI, `muninn`. Run it in your terminal or have Codex, Claude Code or Antigravity call it. In [Orca](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders), the read-only panel shows file changes and recent failures in your working tree.
+
+Want to see what changed? Get the current branch, unstaged and staged changes, and the last commit in one tool call.
+
+```bash
+muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
+```
+
+Join up to 16 independent commands with `:::`. Four run in parallel by default. Results come back in order. [See how this batch performed in Codex](./docs/BENCHMARKS.md#one-tool-call-in-codex).
 
 ## Try it
 
@@ -40,6 +45,24 @@ The demo replays a fix across two temporary projects and leaves your editor sett
 Version numbers restarted after 4.0.0. This page describes **0.5.0**. Choose v0.5.0 on [Releases](https://github.com/sixlycos/huginn-muninn/releases) and check `muninn --version` after installation. If you only see 4.x, try the source demo above. Automatic test permissions need fresh approval. [Upgrade and rollback instructions](./docs/ADE_SETUP.md#upgrading-from-4x)
 
 </details>
+
+## Find the failure in a test log
+
+Put `muninn run --focus --` in front of the check you already use. Here are the diagnostics we got from four small projects on a Mac.
+
+| Project | Command | Diagnostic excerpt |
+| --- | --- | --- |
+| Python | `muninn run --focus -- pytest -q` | `FAIL test_total.py::test_total` |
+| TypeScript | `muninn run --focus -- tsc --noEmit` | `TS2322 price.ts:1:7  number -> string` |
+| Go | `muninn run --focus -- go test ./...` | `FAIL TestDiscount price_test.go:3` |
+| Rust | `muninn run --focus -- cargo test` | `FAIL check_discount src/lib.rs:3:5` |
+
+In the Rust project, the discount test failed. Here's the entire response the agent received.
+
+> `[1] exit=101 summary`<br>
+> `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
+
+The test compared 5 with 7. Open `src/lib.rs` at line 3 to see which value it expected. The summary keeps the order of the operands and only shows [small integers or booleans](./docs/CLI.md#understanding-assertions).
 
 ## A fix you've seen before
 
@@ -62,17 +85,9 @@ Change the expected type to `i32` and Rust still reports `E0308`, but the hint d
   <img src="./assets/replay.svg" width="100%" alt="Two verified fixes in project A produce a one-line hint when the same Rust type mismatch appears in project B." />
 </picture>
 
-## Run Git commands together
-
-To see which files changed and by how much, join two independent commands with `:::`. They run in parallel and return in order. Leave off `--focus` when you need the contents of a successful command.
-
-```bash
-muninn run -- git status -sb ::: git diff --stat
-```
-
-When reading `git grep` results, look for headings like `truncated 2/69 lines`. Git returned 69 lines and only two complete lines fit in the preview. If you're looking for a function and don't see it, search for its name before concluding it's gone.
-
 ## What gets lost
+
+Leave off `--focus` when you need the contents of a successful command. When reading `git grep` results, look for headings like `truncated 2/69 lines`. Git returned 69 lines and only two complete lines fit in the preview. If you're looking for a function and don't see it, search for its name before concluding it's gone.
 
 We put six kinds of errors at the beginning, middle and end of a log. With 256 bytes per command, a case counted only if every detail needed to locate the failure survived.
 
