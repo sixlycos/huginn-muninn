@@ -44,6 +44,7 @@ fn approved_edit_tests_are_quiet_deduplicated_and_revocable() {
     git(&["init", "-q"]);
     for i in 1..=5 {
         fs::write(&source, format!("pub fn value() -> i32 {{ {i} }}")).unwrap();
+        fs::write(repo.join("src/peer.rs"), format!("// revision {i}")).unwrap();
         fs::write(
             &test,
             format!(
@@ -51,8 +52,9 @@ fn approved_edit_tests_are_quiet_deduplicated_and_revocable() {
 use std::io::Write;
 #[test]
 fn login() {{
+    let reject = std::fs::read_to_string("src/peer.rs").unwrap().contains("reject");
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open("runs.txt").unwrap();
-    writeln!(f, "run").unwrap();
+    writeln!(f, "{{}}", fixture::value()).unwrap();
     if fixture::value() == 39 {{
         for _ in 0..300 {{
             if std::path::Path::new("release").exists() {{ break; }}
@@ -60,12 +62,18 @@ fn login() {{
         }}
         std::fs::write("finished", "").unwrap();
     }}
-    assert!(fixture::value() > 0, "private-assertion");
+    assert!(!reject && fixture::value() > 0, "private-assertion");
 }}"#
             ),
         )
         .unwrap();
-        git(&["add", "Cargo.toml", "src/lib.rs", "tests/login.rs"]);
+        git(&[
+            "add",
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/peer.rs",
+            "tests/login.rs",
+        ]);
         git(&["commit", "-qm", "update login"]);
     }
     let cli = || {
@@ -193,10 +201,27 @@ fn login() {{
         "tool_name":"apply_patch","error":"edit failed","tool_input":{"command":"*** Update File: src/lib.rs"}}),
     );
     assert!(auto(&["status"], true).contains("waiting for edit"));
-    assert_eq!(edit("change", 7), json!({}));
+    for value in [11, 12, 13, 14, 7] {
+        assert_eq!(edit(&format!("burst-{value}"), value), json!({}));
+        sleep(Duration::from_millis(55));
+    }
+    assert!(
+        auto(&["status"], true).contains("queued"),
+        "Cargo started before the edit burst settled"
+    );
     wait(2, "passed");
+    assert_eq!(
+        fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["5", "7"]
+    );
     assert_eq!(edit("duplicate", 7), json!({}));
-    sleep(Duration::from_millis(300));
+    assert_eq!(edit("temporary", -2), json!({}));
+    assert_eq!(edit("undo", 7), json!({}));
+    wait(2, "reused");
+    sleep(Duration::from_millis(650));
     assert_eq!(count(), 2);
     edit("failure", -1);
     wait(3, "failed");
@@ -210,6 +235,16 @@ fn login() {{
     };
     assert!(prompt().contains("login"));
     assert!(!prompt().contains("login"));
+    fs::write(&source, "pub fn value() -> i32 { 8 }").unwrap();
+    let stale = auto(&["status"], true);
+    assert!(
+        stale.contains("unverified") && !stale.contains("failed"),
+        "{stale}"
+    );
+    let handoff = cli().args(["status", "--short"]).output().unwrap();
+    assert!(!String::from_utf8(handoff.stdout)
+        .unwrap()
+        .contains("auto test failed"));
     edit("fix", 8);
     wait(4, "passed");
     edit("slow", 39);
@@ -251,9 +286,41 @@ fn login() {{
     assert!(auto(&["status"], true).contains("unverified"));
     edit("latest", 41);
     wait(8, "passed");
+    edit("undo-across-head", 42);
+    git(&["commit", "--allow-empty", "-qm", "new head"]);
+    edit("old-bytes", 41);
+    wait(9, "passed");
+    assert!(!auto(&["status"], true).contains("reused"));
+    // Two independently approved files share the same test. Only the second
+    // changes while a failing run is blocked. The first must not retain its failure.
+    auto(&["try", "src/peer.rs"], true);
+    auto(&["enable", "src/peer.rs"], true);
+    let peer = |id: &str, text: &str| {
+        fs::write(repo.join("src/peer.rs"), text).unwrap();
+        event(json!({
+            "hook_event_name": "PostToolUse", "session_id": "edits", "cwd": repo,
+            "tool_name": "apply_patch", "tool_use_id": id,
+            "tool_input": {"command": "*** Begin Patch\n*** Update File: src/peer.rs\n*** End Patch"}
+        }))
+    };
+    fs::remove_file(repo.join("release")).unwrap();
+    edit("joint", 39);
+    peer("peer", "// reject");
+    wait(11, "running");
+    assert_eq!(auto(&["status"], true).matches("running").count(), 2);
+    peer("peer-fix", "// accept");
+    fs::write(repo.join("release"), "").unwrap();
+    wait(12, "passed");
+    let latest = auto(&["status"], true);
+    assert!(
+        !latest.contains("failed") && latest.contains("unverified"),
+        "{latest}"
+    );
+    assert!(!prompt().contains("auto test failed"));
+    peer("undo-across-drift", "// temporary");
     fs::write(&test, "// changed").unwrap();
-    edit("drift", 10);
-    wait(8, "paused");
+    peer("drift", "// accept");
+    wait(12, "paused");
     auto(&["revoke", "--all"], true);
     assert!(!auto(&["status"], true).contains("login"));
 }

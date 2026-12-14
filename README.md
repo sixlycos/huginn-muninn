@@ -47,7 +47,7 @@ Built-in `muninn guide` matches the [agent skill](./skills/muninn/SKILL.md) (155
 
 In a trusted Rust checkout, `muninn auto list` shows which sources and tests changed together, how often and which command would run. In this repo, `muninn auto try crates/muninn-cli/src/memory.rs` runs the `learning` suite once. A passing trial shows a separate `muninn auto enable` command for you to approve.
 
-An existing edit hook can then run that test in the background when the source changes. Success stays quiet. Check `muninn auto status` or stop future runs with `muninn auto revoke crates/muninn-cli/src/memory.rs`. Ordinary editor saves do not trigger tests. See [permissions and limits](./docs/CLI.md#after-edit-tests).
+An existing edit hook groups rapid changes to the same test command. After 500 ms of quiet, a background worker checks the latest version. A quick undo can reuse a matching pass. Success stays quiet. Check `muninn auto status` or stop future runs with `muninn auto revoke crates/muninn-cli/src/memory.rs`. Ordinary editor saves do not trigger tests. See [permissions and limits](./docs/CLI.md#after-edit-tests).
 
 ## Parallel checks and trimmed logs
 

@@ -45,6 +45,27 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
     let (handled, queued) = edit(&dir, |rules| {
         let mut handled = Vec::new();
         let mut queued = false;
+        let now = chrono::Utc::now().timestamp_millis();
+        // An observed edit outside the watched group makes an undo inconclusive.
+        let group = paths
+            .first()
+            .and_then(|p| rules.get(*p))
+            .filter(|first| {
+                paths.iter().all(|p| {
+                    rules.get(*p).is_some_and(|r| {
+                        !matches!(r.state, State::Trial | State::Paused)
+                            && r.command == first.command
+                    })
+                })
+            })
+            .map(|first| first.command.clone());
+        for rule in rules.values_mut() {
+            if group.as_ref() != Some(&rule.command) {
+                if let Some(last) = &mut rule.receipt {
+                    last.passed = None;
+                }
+            }
+        }
         for &source in paths {
             let Some(rule) = rules.get_mut(source) else {
                 continue;
@@ -60,7 +81,16 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
             if rule.source_hash != hash || rule.state == State::Unverified {
                 rule.source_hash = hash;
                 rule.state = State::Queued;
+                rule.queued_at_ms = now;
                 queued = true;
+            }
+        }
+        if queued {
+            let worker = lockfile(&dir, "worker.lock")?;
+            match worker.try_lock() {
+                Ok(()) => (),
+                Err(std::fs::TryLockError::WouldBlock) => queued = false,
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
             }
         }
         Ok((handled, queued))
@@ -68,6 +98,7 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
     if queued && launch(repo).is_err() {
         edit(&dir, |rules| {
             for rule in rules.values_mut().filter(|r| r.state == State::Queued) {
+                rule.receipt = None;
                 rule.state = State::Failed("could not start worker".into());
             }
             Ok(())
@@ -77,8 +108,115 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
     Ok(handled)
 }
 
-// Serialize Cargo within a worktree. The writer lock covers authorization and
-// process creation, never compilation or tests. Revoke can always remove a rule.
+// Only the background worker sleeps. All sources sharing a command share its deadline.
+const QUIET_MS: i64 = 500;
+
+fn next_command(rules: &Rules, now: i64) -> Option<(&str, u64)> {
+    let mut deadlines = BTreeMap::new();
+    for rule in rules.values().filter(|r| r.state == State::Queued) {
+        let age = now.saturating_sub(rule.queued_at_ms);
+        let delay = if (0..QUIET_MS).contains(&age) {
+            (QUIET_MS - age) as u64
+        } else {
+            0
+        };
+        let group = deadlines.entry(rule.command.as_str()).or_insert(0);
+        *group = (*group).max(delay);
+    }
+    deadlines.into_iter().min_by_key(|(_, delay)| *delay)
+}
+
+// A shared test depends on all approved sources for that command, including
+// siblings whose edit event may not have arrived yet. Never infer authority here.
+fn snapshot(repo: &GitRepoPaths, rules: &Rules, command: &str) -> Option<String> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(read_head_and_branch(repo).0?.as_bytes());
+    for (source, rule) in rules {
+        if rule.command == command && !matches!(rule.state, State::Trial | State::Paused) {
+            if !learned::source_path(source) {
+                return None;
+            }
+            let bytes = digest(&repo.repo_top, source).ok()?;
+            hash.update(&serde_json::to_vec(&(source, &rule.inputs, bytes)).ok()?);
+        }
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
+
+enum Next {
+    Idle,
+    Wait(u64),
+    Again,
+    Run(String, String, Child),
+}
+
+fn start(repo: &GitRepoPaths, rules: &mut Rules) -> Next {
+    let Some((command, delay)) = next_command(rules, chrono::Utc::now().timestamp_millis()) else {
+        return Next::Idle;
+    };
+    if delay > 0 {
+        return Next::Wait(delay);
+    }
+    let command = command.to_owned();
+    for (source, rule) in rules.iter_mut() {
+        if rule.command == command && rule.state == State::Queued {
+            if let Err(state) = current(repo, source, rule) {
+                rule.state = state;
+                rule.receipt = None;
+            }
+        }
+    }
+    let queued = |r: &Rule| r.command == command && r.state == State::Queued;
+    let Some(first) = rules.values().find(|r| queued(r)) else {
+        return Next::Again;
+    };
+    let Some(key) = snapshot(repo, rules, &command) else {
+        for rule in rules.values_mut().filter(|r| queued(r)) {
+            rule.state = State::Unverified;
+            rule.receipt = None;
+        }
+        return Next::Again;
+    };
+    // Only an undo before a new run starts can restore the previous success.
+    if let Some(count) = rules.values().filter(|r| queued(r)).find_map(|r| {
+        r.receipt
+            .as_ref()
+            .filter(|last| last.snapshot == key)?
+            .passed
+    }) {
+        for rule in rules.values_mut().filter(|r| queued(r)) {
+            rule.state = State::Reused(count);
+            rule.receipt = Some(Receipt {
+                snapshot: key.clone(),
+                passed: Some(count),
+            });
+        }
+        return Next::Again;
+    }
+    let child = spawn_test(&repo.repo_top, first);
+    for rule in rules.values_mut().filter(|r| r.command == command) {
+        rule.receipt = None;
+        if rule.state == State::Queued {
+            rule.state = if child.is_ok() {
+                State::Running
+            } else {
+                State::Failed("could not launch Cargo".into())
+            };
+        } else if matches!(
+            rule.state,
+            State::Passed(_) | State::Reused(_) | State::Failed(_)
+        ) {
+            rule.state = State::Unverified;
+        }
+    }
+    match child {
+        Ok(child) => Next::Run(command, key, child),
+        Err(_) => Next::Again,
+    }
+}
+
+// Serialize Cargo within a worktree. Keep both the quiet period and Cargo
+// outside the writer lock so a new edit or revoke always gets through.
 pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
     if disabled() || !dir.join("tests.json").is_file() {
         return Ok(());
@@ -89,48 +227,41 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
     }
     loop {
         let next = edit(dir, |rules| {
-            let mut job = None;
-            for (source, rule) in rules.iter_mut() {
-                if rule.state != State::Queued {
-                    continue;
-                }
-                if let Err(state) = current(repo, source, rule) {
-                    rule.state = state;
-                    continue;
-                }
-                match spawn_test(&repo.repo_top, rule) {
-                    Ok(child) => {
-                        job = Some((rule.command.clone(), child));
-                        rule.state = State::Running;
-                        break;
-                    }
-                    Err(_) => rule.state = State::Failed("could not launch Cargo".into()),
-                }
-            }
-            if let Some((command, _)) = &job {
-                for (source, rule) in rules.iter_mut() {
-                    if rule.state == State::Queued && rule.command == *command {
-                        rule.state = current(repo, source, rule).err().unwrap_or(State::Running);
-                    }
-                }
-            } else {
-                // A new enqueue after this point must be able to start its own worker.
+            let action = start(repo, rules);
+            if matches!(action, Next::Idle) {
+                // A later enqueue must be able to start its own worker.
                 worker.unlock()?;
             }
-            Ok(job)
+            Ok(action)
         })?;
-        let Some((command, child)) = next else {
-            return Ok(());
+        let (command, key, child) = match next {
+            Next::Idle => return Ok(()),
+            Next::Again => continue,
+            Next::Wait(ms) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                continue;
+            }
+            Next::Run(command, key, child) => (command, key, child),
         };
         let outcome = crate::runner::test_receipt(child);
         edit(dir, |rules| {
+            let superseded = rules
+                .values()
+                .any(|r| r.command == command && r.state == State::Queued)
+                || snapshot(repo, rules, &command).as_ref() != Some(&key);
             for (source, rule) in rules.iter_mut() {
                 if rule.state != State::Running || rule.command != command {
                     continue;
                 }
                 rule.state = if let Err(state) = current(repo, source, rule) {
                     state
+                } else if superseded {
+                    State::Unverified
                 } else {
+                    rule.receipt = Some(Receipt {
+                        snapshot: key.clone(),
+                        passed: outcome.as_ref().ok().copied(),
+                    });
                     match &outcome {
                         Ok(count) => State::Passed(*count),
                         Err(err) => State::Failed(err.to_string()),
@@ -142,6 +273,23 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
     }
 }
 
+// Cache only for this read. A shared suite can have dozens of approved sources.
+fn stale_results<'a>(repo: &'a GitRepoPaths, rules: &'a Rules) -> impl FnMut(&Rule) -> bool + 'a {
+    let mut snapshots = BTreeMap::new();
+    move |rule| {
+        rules
+            .values()
+            .any(|r| r.command == rule.command && r.state == State::Queued)
+            || rule.receipt.as_ref().is_some_and(|last| {
+                snapshots
+                    .entry(rule.command.clone())
+                    .or_insert_with(|| snapshot(repo, rules, &rule.command))
+                    .as_ref()
+                    != Some(&last.snapshot)
+            })
+    }
+}
+
 pub(super) fn status(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
     let rules = load(dir)?;
     if rules.is_empty() {
@@ -150,18 +298,26 @@ pub(super) fn status(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
     if disabled() {
         println!("Automatic runs disabled by MUNINN_AUTO=off");
     }
-    for (source, rule) in rules {
+    let mut stale = stale_results(repo, &rules);
+    for (source, rule) in &rules {
+        let check = current(repo, source, rule);
         let label = match &rule.state {
+            State::Passed(_) | State::Reused(_) | State::Failed(_)
+                if check.is_err() || stale(rule) =>
+            {
+                "unverified, previous result expired".into()
+            }
             State::Trial => "trial passed, not enabled".into(),
             State::Watching => "enabled, waiting for edit".into(),
             State::Queued => "queued".into(),
             State::Running => "running".into(),
             State::Unverified => "unverified, waiting for edit".into(),
             State::Passed(n) => format!("{n} passed"),
+            State::Reused(n) => format!("{n} passed (reused)"),
             State::Failed(msg) => format!("failed: {msg}"),
             State::Paused => "paused, run a fresh trial".into(),
         };
-        let changed = if current(repo, &source, &rule).is_ok() {
+        let changed = if check.is_ok() {
             ""
         } else {
             " (inputs changed)"
@@ -179,12 +335,13 @@ pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
         return None;
     }
     let rules = load(&directory(repo, home).ok()?).ok()?;
+    let mut stale = stale_results(repo, &rules);
     rules.iter().find_map(|(path, rule)| {
         if !learned::source_path(path) || !learned::source_path(&rule.test) {
             return None;
         }
         match rule.state {
-            State::Failed(_) => Some(format!(
+            State::Failed(_) if current(repo, path, rule).is_ok() && !stale(rule) => Some(format!(
                 "[auto test failed] {path} -> {} | muninn auto status",
                 rule.test
             )),
@@ -194,4 +351,50 @@ pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
             _ => None,
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_read_during_transition() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let path = dir.join("tests.json");
+        let writer = lockfile(dir, "writer.lock").unwrap();
+        writer.lock().unwrap();
+        store::publish(
+            &path,
+            br#"{"a.rs":{"command":"a","test":"a","inputs":"","source_hash":"","state":"queued"}}"#,
+        )
+        .unwrap();
+        std::thread::scope(|scope| {
+            let (send, recv) = mpsc::channel();
+            scope.spawn(move || send.send(load(dir).unwrap().len()).unwrap());
+            let early = recv.recv_timeout(Duration::from_millis(100));
+            store::publish(&path, b"{}").unwrap();
+            writer.unlock().unwrap();
+            assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
+            assert_eq!(recv.recv().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn latest_edit_delays_only_its_command_and_legacy_queues_are_ready() {
+        let mut rules: Rules = serde_json::from_value(serde_json::json!({
+            "a.rs": {"command":"shared","test":"a","inputs":"","source_hash":"","state":"queued"},
+            "b.rs": {"command":"shared","test":"a","inputs":"","source_hash":"","state":"queued","queued_at_ms":950},
+            "c.rs": {"command":"other","test":"c","inputs":"","source_hash":"","state":"queued"}
+        })).unwrap();
+        assert_eq!(next_command(&rules, 1000), Some(("other", 0)));
+        rules.remove("c.rs");
+        assert_eq!(next_command(&rules, 1000), Some(("shared", 450)));
+        assert_eq!(next_command(&rules, 1450), Some(("shared", 0)));
+        rules.remove("b.rs");
+        assert_eq!(next_command(&rules, 1000), Some(("shared", 0)));
+    }
 }

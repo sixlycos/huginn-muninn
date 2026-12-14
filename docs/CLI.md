@@ -34,7 +34,11 @@ Use a trusted Git worktree. Each command below is a separate decision. Substitut
 
 These commands do not install hooks. An existing [PostToolUse integration](./ADE_SETUP.md) must invoke this build and use the same Muninn home. A successful file-edit event with changed contents queues the approved target. Ordinary saves and shell writes are outside this trigger. The existing edit pipeline reads UTF-8 files up to 300 KiB.
 
-One worker runs tests serially in a worktree and exits when its queue is empty. Repeated identical contents do not queue another run. Edits during a test keep the latest queued version. Success adds no test message to the agent. A failure or pause appears in `muninn status --short` and on the next supported prompt or session event, subject to deduplication and the context budget. Inspect `muninn auto status` for the last diagnostic. The host must allow background children.
+The background worker waits for **500 ms without another content change to the same approved command**. Five rapid edits can share one run, even across approved sources. Identical edits do not extend the wait. Another ready command can run first. One worker runs Cargo serially per worktree and exits when the queue is empty. The host must allow background children.
+
+An in-flight run can finish. A newer edit to the same command supersedes its result and only the latest pending version runs. Revocation also works during the wait. Success adds no test message to the agent. A current failure or pause appears in `muninn status --short` and on the next supported prompt or session event, subject to deduplication and the context budget.
+
+`muninn auto status` marks an expired result as `unverified`. Undoing an edit before the next run starts can restore the last automated pass as `reused`. The worker checks the approval inputs, HEAD and contents of the approved sources sharing the command. An observed edit outside that group disables reuse of that pass. Failed checks and trials never supply a reusable pass. Changes outside these checks, such as an unobserved dependency edit, can still require a manual rerun.
 
 Changing the test, branch, relevant manifests, root lockfile, build or Cargo configuration invalidates the approval on recheck. Run a fresh trial and approve again. Set `MUNINN_AUTO=off` in the host to suppress new triggers. This is separate from `MUNINN_LEARN`. Read the [trust boundaries](../SECURITY.md) first.
 

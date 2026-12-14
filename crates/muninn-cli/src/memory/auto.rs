@@ -29,8 +29,15 @@ enum State {
     Running,
     Unverified,
     Passed(usize),
+    Reused(usize),
     Failed(String),
     Paused,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    snapshot: String,
+    passed: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +48,10 @@ struct Rule {
     inputs: String,
     source_hash: String,
     state: State,
+    #[serde(default)]
+    queued_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<Receipt>,
 }
 
 type Rules = BTreeMap<String, Rule>;
@@ -64,6 +75,16 @@ fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
 }
 
 fn load(dir: &Path) -> Result<Rules> {
+    if !dir.join("tests.json").try_exists()? {
+        return Ok(Rules::new());
+    }
+    // On Windows an open reader can prevent the worker's atomic replacement.
+    let reader = lockfile(dir, "writer.lock")?;
+    reader.lock_shared()?;
+    load_locked(dir)
+}
+
+fn load_locked(dir: &Path) -> Result<Rules> {
     let path = dir.join("tests.json");
     if !path.try_exists()? {
         return Ok(Rules::new());
@@ -73,7 +94,9 @@ fn load(dir: &Path) -> Result<Rules> {
         meta.is_file() && meta.len() <= 128 * 1024,
         "Invalid approval file"
     );
-    Ok(serde_json::from_reader(File::open(path)?.take(128 * 1024))?)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)?.take(128 * 1024).read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
 }
 
 fn lockfile(dir: &Path, name: &str) -> Result<File> {
@@ -89,7 +112,7 @@ fn edit<T>(dir: &Path, change: impl FnOnce(&mut Rules) -> Result<T>) -> Result<T
     fs::create_dir_all(dir)?;
     let writer = lockfile(dir, "writer.lock")?;
     writer.lock()?;
-    let mut rules = load(dir)?;
+    let mut rules = load_locked(dir)?;
     let before = serde_json::to_vec(&rules)?;
     let result = change(&mut rules)?;
     let bytes = serde_json::to_vec(&rules)?;
@@ -181,6 +204,8 @@ fn candidate(root: &Path, cache: &CochangeCache, source: &str) -> Option<Rule> {
         inputs: String::new(),
         source_hash: String::new(),
         state: State::Trial,
+        queued_at_ms: 0,
+        receipt: None,
     })
 }
 

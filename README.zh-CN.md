@@ -47,7 +47,7 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 在可信的 Rust 仓库运行 `muninn auto list`，查看源码、关联测试、共同提交比例和具体命令。例如在本仓库，`muninn auto try crates/muninn-cli/src/memory.rs` 会试跑一次 `learning` 测试组。试跑通过后，只有明确执行输出中的 `muninn auto enable` 命令才会授权。
 
-已接入的编辑 Hook 收到该文件的改动后会在后台跑测试，成功时保持安静。用 `muninn auto status` 查看结果，用 `muninn auto revoke crates/muninn-cli/src/memory.rs` 撤销。普通编辑器保存不会触发。详见[接管与撤销](./playbooks/code-mode.md#修改后自动测试)。
+已接入的编辑 Hook 会在后台合并指向同一测试命令的连续修改，停笔 500 毫秒后验证最新版本。快速撤回改动时，仍然有效的通过结果可以复用。成功时保持安静。用 `muninn auto status` 查看结果，用 `muninn auto revoke crates/muninn-cli/src/memory.rs` 撤销。普通编辑器保存不会触发。详见[接管与撤销](./playbooks/code-mode.md#修改后自动测试)。
 
 ## 福金并行跑检查、精简日志
 
