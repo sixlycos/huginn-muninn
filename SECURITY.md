@@ -1,5 +1,13 @@
 # Security & Privacy Model
 
+## Reporting a security issue
+
+Keep suspected data leaks, permission bypasses and cross-project exposure out of public issues and pull requests. Open the repository’s [Security tab](https://github.com/sixlycos/huginn-muninn/security). If **Report a vulnerability** is available, use it to send a private report. Otherwise, [request a private contact channel](https://github.com/sixlycos/huginn-muninn/issues/new) with only the words “Private contact requested”. Wait for a private channel before sharing any details.
+
+In private, describe the affected version, platform, expected boundary and the smallest reproduction using invented data. Omit real credentials, private paths, original logs and hook payloads.
+
+如发现数据泄露、越权执行或跨项目误读，请勿在公开 Issue 或 PR 中披露细节。先在 [Security 页面](https://github.com/sixlycos/huginn-muninn/security)查看是否有私密报告入口。若没有，仅[请求私下联系](https://github.com/sixlycos/huginn-muninn/issues/new)，不要描述问题。获得私密渠道后再发送版本、平台和虚构数据构成的最小复现。
+
 ## 1. Hard Sovereignty Boundaries
 
 - **Pure-Rust, zero `unsafe`**: All workspace crates enable `#![forbid(unsafe_code)]`.
@@ -29,8 +37,4 @@
 
 ## 3. Secret Scanning in CI
 
-This repository runs `gitleaks/gitleaks-action@v2` in GitHub Actions (`.github/workflows/ci.yml`) to prevent hardcoded secrets or personal credentials from entering Git history.
-
-## 4. Reporting Vulnerabilities
-
-If you find a safety bypass, state-isolation bug, or secret-redaction leak, please open a minimal proof-of-concept issue or private security advisory with the exact hook payload and expected vs. actual output.
+The [CI workflow](./.github/workflows/ci.yml) runs Gitleaks on pushes and pull requests targeting main. Scanning can miss sensitive data. Review your diff before sharing it.

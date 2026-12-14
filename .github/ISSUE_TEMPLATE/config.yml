@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security reports · 安全反馈
+    url: https://github.com/sixlycos/huginn-muninn/blob/main/SECURITY.md#reporting-a-security-issue
+    about: Keep security details out of public issues. 请勿公开敏感复现细节。
+  - name: CLI and installation help · 使用与安装
+    url: https://github.com/sixlycos/huginn-muninn/blob/main/docs/CLI.md
+    about: Check command syntax, behavior and setup options. 查看命令用法和接入说明。

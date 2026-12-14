@@ -1,0 +1,35 @@
+name: Bug report · 问题反馈
+description: A command, preview or reminder gave the wrong result. 命令、预览或提醒异常。
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Use invented data and relative paths. For a possible data leak or unauthorized execution, follow the [security policy](https://github.com/sixlycos/huginn-muninn/blob/main/SECURITY.md#reporting-a-security-issue) instead.
+
+        这里的内容公开可见。请用虚构数据和相对路径。涉及泄露或越权执行时，请走上面的安全反馈渠道。
+  - type: input
+    id: environment
+    attributes:
+      label: Version and environment · 版本与环境
+      description: Include the output of `muninn --version`, OS, CPU and host if relevant.
+      placeholder: muninn 0.5.0, macOS arm64, terminal
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Minimal reproduction · 最小复现步骤
+      description: Include the command, flags and a tiny synthetic example. Omit full logs and private project names.
+      placeholder: |
+        1. Create a temporary Git repo with four files named aa, bb, cc, dd.
+        2. Run muninn run --limit 9 -- git ls-files --others
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result · 预期与实际结果
+      description: Which line, status, exit code or hint changed what you would do next?
+    validations:
+      required: true

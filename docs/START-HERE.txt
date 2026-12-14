@@ -1,6 +1,6 @@
 Huginn & Muninn  /  Windows x64
-More commands. One turn!  Less waiting. Fewer tokens.
-一轮对话，多条命令！少等结果，少用 Token。
+Run checks together, find the failing line and recall a verified fix.
+并行执行检查，找出报错那一行，看看上次是怎么修好的。
 
 双击 OPEN-ME.html，切换项目，看看雾尼什么时候会提示，什么时候保持安静。
 Open OPEN-ME.html to replay a fix across projects. The example works offline.

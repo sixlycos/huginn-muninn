@@ -1,25 +1,40 @@
 # Harness & Orca Setup Guide (`muninn` v0.5.0)
 
-`muninn` is a single native Rust executable (`0` Python, `0` Node daemon, `0` resident MCP) focused on **Claude Code**, **OpenAI Codex**, **Google Antigravity (AGY CLI)**, and **Orca**. Every integration below is **100% opt-in**, offline at runtime, and reversible in one command.
+`muninn` runs in a terminal on its own. Install it once, then choose whether to connect Codex, Claude Code, Antigravity or Orca. At the root of a Git repository, `muninn init` previews [related files and a suggested check](./CLI.md#first-check) without writing files or running the check.
 
-> **Read-only preview first.** Running `muninn init` with no flags modifies **0 files**. It looks for [related files and a first check](./CLI.md#first-check), then lists your project layout and available integrations. No suggested check runs during setup.
-> **Legacy `cm` alias**: `cm` remains a transitional alias in source builds and prints `cm is now muninn. Please update your scripts.` on stderr. Legacy `~/.cm/rules.toml` and `.cm/rules.toml` are still read without auto-migration (`muninn doctor` prints a migration hint when found).
+Already using 4.x? [Pause automatic tests before switching versions](#upgrading-from-4x).
 
 ---
 
 ## 1. Install the `muninn` Binary
 
+### From source
+
+For a new installation with stable Rust and Git, run the following in a terminal. Cargo normally installs the executable in `~/.cargo/bin`. Add that directory to your PATH if your shell can't find `muninn`.
+
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
 cd huginn-muninn
-cargo build --release --locked
-
-# Copy `target/release/muninn` (or `target\release\muninn.exe` on Windows) onto your PATH,
-# e.g. `~/.local/bin/` or `C:\Users\<you>\.local\bin\`, then verify:
+cargo install --locked --path crates/muninn-cli --bin muninn
+muninn --version
 muninn doctor
+muninn demo
 ```
 
-The release workflow builds `muninn-linux-x86_64`, `muninn-macos-arm64`, `muninn-macos-x86_64`, `muninn-windows-x86_64.exe` and a Windows ZIP. Choose a [release](https://github.com/sixlycos/huginn-muninn/releases) with the features you need. Verify its checksum against `SHA256SUMS.txt`. Rename a standalone binary to `muninn` or `muninn.exe` before placing it on PATH.
+To build without installing, use `cargo build --release --locked`. The executables in `target/release` include the legacy `cm` alias. It prints a migration notice on stderr. `muninn doctor` reports old rules at `~/.cm/rules.toml` or `.cm/rules.toml`. It leaves those files in place.
+
+### Prebuilt downloads
+
+Look for **v0.5.0** on [Releases](https://github.com/sixlycos/huginn-muninn/releases). If only 4.x is listed, use the source instructions above for this version. Download the file for your system and `SHA256SUMS.txt` from the same release. Compare the hash printed by the command below with the entry for that filename. Stop if they differ.
+
+| Platform | Check the download |
+| --- | --- |
+| macOS, Apple silicon | `shasum -a 256 muninn-macos-arm64` |
+| macOS, Intel | `shasum -a 256 muninn-macos-x86_64` |
+| Linux, x86-64 | `sha256sum muninn-linux-x86_64` |
+| Windows, x64 (PowerShell) | `Get-FileHash .\muninn-windows-x86_64.zip -Algorithm SHA256` |
+
+On macOS or Linux, rename the verified file to `muninn`, run `chmod +x muninn` and try `./muninn --version` before putting it on PATH. For the standalone Windows executable, use the same PowerShell check with the `.exe` filename and rename it to `muninn.exe`.
 
 On Windows, extract the ZIP and open `OPEN-ME.html`. The replay runs offline and needs no installation. Try `.\muninn.exe demo` and `.\muninn.exe guide` in PowerShell. In a checkout, `cargo run --quiet --locked --bin muninn -- demo` works without installation.
 
@@ -121,7 +136,7 @@ Reference config: [`adapters/harnesses/antigravity/hooks.example.json`](../adapt
 
 ## 4. Grammar Plugin Directory (`~/.muninn/grammars`)
 
-`muninn` ships **7 built-in Tree-sitter AST languages** (`TypeScript`, `TSX`, `JavaScript`, `Vue/Svelte/Astro <script>`, `Python`, `Go`, `Rust`). Additional languages — including `C`, `C++`, `Java`, `C#`, `Kotlin`, `Swift`, `Ruby`, `PHP`, `Zig`, etc. — are auto-detected for repository overview and `.muninn/rules.toml` pattern rules, and can use prebuilt grammars placed in `~/.muninn/grammars`:
+The binary includes Tree-sitter support for TypeScript, TSX, JavaScript, Python, Go, Rust and the `<script>` sections of Vue, Svelte and Astro files. Muninn also recognizes languages such as C++, Java and Swift in repository overviews and pattern rules. You can place prebuilt grammars for additional languages in `~/.muninn/grammars`.
 
 ```bash
 muninn lang list           # Show 7 built-in AST languages + extended languages

@@ -1,0 +1,29 @@
+name: Feature request · 使用场景
+description: Describe a task you want the CLI to handle. 说说你想解决的实际问题。
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English and 简体中文 are welcome. This form is public. Use invented examples only.
+        请勿粘贴真实日志、凭据或私有路径。[Security reports · 安全反馈](https://github.com/sixlycos/huginn-muninn/blob/main/SECURITY.md#reporting-a-security-issue)
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do? · 想完成什么任务？
+      description: Describe the tool or workflow and where you get stuck.
+      placeholder: My test runner prints a failing case halfway through a long build. I need its file and line.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example and desired result · 示例与期望结果
+      description: A few made-up lines are enough. Which fields must survive, and which should stay private?
+    validations:
+      required: true
+  - type: textarea
+    id: workaround
+    attributes:
+      label: Current workaround · 目前的处理方法
+      description: What do you have to read or run again?
