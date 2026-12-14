@@ -300,10 +300,9 @@ pub fn resolve_import_target(
                     .parent()
                     .unwrap_or(caller_dir)
                     .join(rest.replace("::", "/"))
-            } else if let Some(rest) = spec.strip_prefix("self::") {
-                caller_dir.join(rest.replace("::", "/"))
             } else {
-                return None;
+                let rest = spec.strip_prefix("self::")?;
+                caller_dir.join(rest.replace("::", "/"))
             };
             for cand in [base.with_extension("rs"), base.join("mod.rs")] {
                 if let Some(rel) = to_ws_rel(ws_root, &cand) {

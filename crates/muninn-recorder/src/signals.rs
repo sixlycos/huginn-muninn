@@ -801,7 +801,7 @@ pub fn build_session_blackbox(
     prune_stale_failures(repo, &mut failures, now_ts);
 
     // Priority 1: External hunks <= 3 (most recent first)
-    ext_items.sort_by(|a, b| b.0.cmp(&a.0));
+    ext_items.sort_by_key(|item| std::cmp::Reverse(item.0));
     let top_ext: Vec<String> = ext_items.into_iter().take(3).map(|(_, s)| s).collect();
 
     // Priority 2: Active shell failure <= 1 (from another session)
@@ -814,7 +814,7 @@ pub fn build_session_blackbox(
         .map(|f| format!("- Fail({}x) {}", f.occurrences, failure_summary(f)));
 
     // Priority 3: Uncommitted AI-edited files <= 5 (most recent first)
-    recent_files.sort_by(|a, b| b.0.cmp(&a.0));
+    recent_files.sort_by_key(|item| std::cmp::Reverse(item.0));
     let top_recent: Vec<String> = recent_files
         .into_iter()
         .take(5)
@@ -1085,7 +1085,7 @@ pub fn collect_worktree_status(
 
     let sibling_worktrees = list_sibling_worktree_edits(repo, now_ts);
 
-    ext_preview_items.sort_by(|a, b| b.0.cmp(&a.0));
+    ext_preview_items.sort_by_key(|item| std::cmp::Reverse(item.0));
     let top_ext: Vec<String> = ext_preview_items
         .into_iter()
         .take(3)
@@ -1094,7 +1094,7 @@ pub fn collect_worktree_status(
     let top_fail: Option<String> = open_failures
         .first()
         .map(|f| format!("- Fail({}x) {}", f.occurrences, f.summary()));
-    recent_preview_items.sort_by(|a, b| b.0.cmp(&a.0));
+    recent_preview_items.sort_by_key(|item| std::cmp::Reverse(item.0));
     let top_recent: Vec<String> = recent_preview_items
         .into_iter()
         .take(5)

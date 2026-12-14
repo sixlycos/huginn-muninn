@@ -458,7 +458,7 @@ impl<'a> BlobReader<'a> {
         let n = out.by_ref().take(size).read_to_end(&mut body)?;
         let mut end = [0];
         out.read_exact(&mut end)?;
-        if n as u64 != size || end != [b'\n'] {
+        if n as u64 != size || end != *b"\n" {
             bail!("invalid cat-file response");
         }
         Ok((kind == "blob").then_some(body))

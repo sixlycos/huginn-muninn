@@ -46,17 +46,14 @@ pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
     }
     let decoded = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&raw[3..]).into_owned()
-    } else if raw.starts_with(&[0xFF, 0xFE]) {
-        let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else if raw.starts_with(&[0xFE, 0xFF]) {
-        let u16s: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
+    } else if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
+        let decode = if raw[0] == 0xFF {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let (pairs, _) = raw[2..].as_chunks::<2>();
+        let u16s: Vec<_> = pairs.iter().copied().map(decode).collect();
         String::from_utf16_lossy(&u16s)
     } else {
         String::from_utf8_lossy(raw).into_owned()
@@ -611,7 +608,7 @@ pub fn handle_hook_command_full(
                 if let Ok(recorded) =
                     record_after_edit(&repo, &repo_targets, ev.harness.as_str(), &session_key)
                 {
-                    for (path, rec) in repo_targets.iter().zip(recorded.into_iter()) {
+                    for (path, rec) in repo_targets.iter().zip(recorded) {
                         let key = canon_path(path);
                         if let Some(prev_bytes) = rec.old_bytes {
                             if let Ok(prev_str) = String::from_utf8(prev_bytes) {
@@ -999,6 +996,28 @@ mod tests {
         fs::write(dir.join("README.md"), "# test\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-q", "-m", "init"]);
+    }
+
+    #[test]
+    fn utf16_hook_input_uses_the_bom_and_only_complete_code_units() {
+        let payload = r#"{"text":"双鸦 🐦"}"#;
+        for little in [true, false] {
+            let mut bytes = if little {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for unit in payload.encode_utf16() {
+                bytes.extend(if little {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            assert_eq!(parse_hook_stdin_bytes(&bytes), json!({"text":"双鸦 🐦"}));
+            bytes.push(0);
+            assert_eq!(parse_hook_stdin_bytes(&bytes), json!({"text":"双鸦 🐦"}));
+        }
     }
 
     #[test]

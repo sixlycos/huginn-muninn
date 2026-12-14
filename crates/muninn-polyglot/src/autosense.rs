@@ -46,7 +46,7 @@ pub fn scan_workspace_topology(ws_root: &Path) -> PolyglotScanReport {
     );
 
     // Sort zones deepest-first so `zone_for_file` matches the most specific sub-package
-    zones.sort_by(|a, b| b.rel_root.len().cmp(&a.rel_root.len()));
+    zones.sort_by_key(|zone| std::cmp::Reverse(zone.rel_root.len()));
 
     PolyglotScanReport {
         workspace_root: canon_path(ws_root),
