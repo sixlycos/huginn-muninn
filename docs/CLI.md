@@ -29,6 +29,7 @@ Use a trusted Git worktree. Each command below is a separate decision. Substitut
 | `muninn auto try src/lib.rs` | Run that test once. A zero exit and a positive Rust test count are required. The trial grants no ongoing permission |
 | `muninn auto enable src/lib.rs` | Approve the tested pair for this worktree if the trial still matches. Review the test and trust future edits before granting permission |
 | `muninn auto status` | Inspect trials, approvals, pending work and the last outcome per source |
+| `muninn auto receipt [--json]` | Read the worktree's recent automated checks and current coverage. JSON includes the timestamp, command and outcome of each batch |
 | `muninn auto revoke src/lib.rs` | Remove one trial or approval and discard queued work for it |
 | `muninn auto revoke --all` | Clear all trials and approvals in this worktree. Running tests can finish |
 
@@ -41,6 +42,14 @@ An in-flight run can finish. A newer edit to the same command supersedes its res
 `muninn auto status` marks an expired result as `unverified`. Undoing an edit before the next run starts can restore the last automated pass as `reused`. The worker checks the approval inputs, HEAD and contents of the approved sources sharing the command. An observed edit outside that group disables reuse of that pass. Failed checks and trials never supply a reusable pass. Changes outside these checks, such as an unobserved dependency edit, can still require a manual rerun.
 
 Changing the test, branch, relevant manifests, root lockfile, build or Cargo configuration invalidates the approval on recheck. Run a fresh trial and approve again. Set `MUNINN_AUTO=off` in the host to suppress new triggers. This is separate from `MUNINN_LEARN`. Read the [trust boundaries](../SECURITY.md) first.
+
+### Reading the receipt
+
+`muninn auto receipt` is a read-only report for people. Hooks never inject it into the agent context. The history covers up to 32 recent batches in this worktree, oldest first in JSON. Reading it does not reset it. Trials, identical contents, queued work cancelled before launch and failed launches do not count as runs.
+
+- Each changed approved file counts once per observed content change. A batch with five changes contributes four to `merged`. The fifth change can trigger one Cargo run or reuse a matching pass. Reuse adds no run. These counts describe actual grouping and reuse without estimating time saved.
+- A run starts when Cargo launches, even if multiple files share the command. A completed run has one outcome. Superseded and revoked runs contribute no passing tests. A started run without a recorded outcome stays unfinished. `tests_passed` is present only for an accepted pass.
+- The final line rechecks current approved sources. A previous pass can coexist with an unverified source after an external edit. For the exact path and failure summary use `muninn auto status`. An empty report carries no evidence of passing checks.
 
 ## Run checks
 

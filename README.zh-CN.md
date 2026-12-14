@@ -49,6 +49,8 @@ cargo install --locked --path crates/muninn-cli --bin muninn
 
 已接入的编辑 Hook 会在后台合并指向同一测试命令的连续修改，停笔 500 毫秒后验证最新版本。快速撤回改动时，仍然有效的通过结果可以复用。成功时保持安静。用 `muninn auto status` 查看结果，用 `muninn auto revoke crates/muninn-cli/src/memory.rs` 撤销。普通编辑器保存不会触发。详见[接管与撤销](./playbooks/code-mode.md#修改后自动测试)。
 
+任务结束时运行 `muninn auto receipt`，查看当前工作树最近最多 32 批检查。连续改了五次、实际只跑一次，就记四次合并。复用上次通过结果单独计数。回执还会列出当前待验证的文件数量，成功时不向 Agent 注入回执。[计数口径](./playbooks/code-mode.md#修改后自动测试)
+
 ## 福金并行跑检查、精简日志
 
 `:::` 并行跑独立命令，`:then:` 按组衔接后续命令。

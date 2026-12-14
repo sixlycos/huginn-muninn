@@ -11,7 +11,7 @@
 
 ## 2. Per-Worktree State & Secret Redaction
 
-- Trials and grants live under `$MUNINN_HOME/auto/<worktree hash>/tests.json` outside the checkout. They include relative paths, the test command, content digests, execution state and a short failure summary. Keep that directory private. `muninn auto revoke --all` clears the current worktree's grants and pending work. Removing hooks or disabling learning leaves grants intact.
+- Trials and grants live under `$MUNINN_HOME/auto/<worktree hash>/tests.json` outside the checkout. They include relative paths, the test command, content digests, execution state and a short failure summary. The receipt retains up to 32 recent batches with timestamps, commands, counts and outcomes, without raw test output. Revoking one source preserves this history. Keep that directory private. `muninn auto revoke --all` clears the current worktree's history, grants and pending work. Removing hooks or disabling learning leaves grants intact.
 
 - Worktree state is stored locally under `<git-dir>/muninn/` (`writes.json`, `failures.json`, `denials.json`, `reverts.json`, `pin.json`, `delivered.json`, `pin_delivered.json`, `timeline.json`, `cochange.bin`, `index.bin`) and is never staged into commits.
 - Recorded shell command failures (`failures.json`) scrub common token, bearer and key-value patterns. This is best effort. Host tools, shell history and installed hooks may record commands independently.

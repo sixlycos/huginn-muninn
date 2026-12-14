@@ -1,3 +1,4 @@
+use super::activity::Outcome;
 use super::*;
 
 fn disabled() -> bool {
@@ -79,6 +80,12 @@ pub(crate) fn after_edit(repo: &GitRepoPaths, home: &Path, paths: &[&str]) -> Re
             };
             handled.push(source.to_owned());
             if rule.source_hash != hash || rule.state == State::Unverified {
+                if rule.state != State::Queued {
+                    rule.pending_changes = 0;
+                }
+                if rule.source_hash != hash {
+                    rule.pending_changes = rule.pending_changes.saturating_add(1);
+                }
                 rule.source_hash = hash;
                 rule.state = State::Queued;
                 rule.queued_at_ms = now;
@@ -150,7 +157,8 @@ enum Next {
     Run(String, String, Child),
 }
 
-fn start(repo: &GitRepoPaths, rules: &mut Rules) -> Next {
+fn start(repo: &GitRepoPaths, ledger: &mut Ledger) -> Next {
+    let rules = &mut ledger.rules;
     let Some((command, delay)) = next_command(rules, chrono::Utc::now().timestamp_millis()) else {
         return Next::Idle;
     };
@@ -178,6 +186,10 @@ fn start(repo: &GitRepoPaths, rules: &mut Rules) -> Next {
         return Next::Again;
     };
     // Only an undo before a new run starts can restore the previous success.
+    let changes = rules
+        .values()
+        .filter(|r| queued(r))
+        .fold(0u64, |sum, r| sum.saturating_add(r.pending_changes));
     if let Some(count) = rules.values().filter(|r| queued(r)).find_map(|r| {
         r.receipt
             .as_ref()
@@ -191,6 +203,7 @@ fn start(repo: &GitRepoPaths, rules: &mut Rules) -> Next {
                 passed: Some(count),
             });
         }
+        activity::record(&mut ledger.history, command, changes, Outcome::Reused);
         return Next::Again;
     }
     let child = spawn_test(&repo.repo_top, first);
@@ -210,7 +223,15 @@ fn start(repo: &GitRepoPaths, rules: &mut Rules) -> Next {
         }
     }
     match child {
-        Ok(child) => Next::Run(command, key, child),
+        Ok(child) => {
+            activity::record(
+                &mut ledger.history,
+                command.clone(),
+                changes,
+                Outcome::Started,
+            );
+            Next::Run(command, key, child)
+        }
         Err(_) => Next::Again,
     }
 }
@@ -226,8 +247,8 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
         return Ok(());
     }
     loop {
-        let next = edit(dir, |rules| {
-            let action = start(repo, rules);
+        let next = update(dir, |ledger| {
+            let action = start(repo, ledger);
             if matches!(action, Next::Idle) {
                 // A later enqueue must be able to start its own worker.
                 worker.unlock()?;
@@ -244,11 +265,20 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
             Next::Run(command, key, child) => (command, key, child),
         };
         let outcome = crate::runner::test_receipt(child);
-        edit(dir, |rules| {
+        update(dir, |ledger| {
+            let rules = &mut ledger.rules;
             let superseded = rules
                 .values()
                 .any(|r| r.command == command && r.state == State::Queued)
                 || snapshot(repo, rules, &command).as_ref() != Some(&key);
+            let mut result = if rules
+                .values()
+                .any(|r| r.command == command && matches!(r.state, State::Running | State::Queued))
+            {
+                Outcome::Superseded
+            } else {
+                Outcome::Revoked
+            };
             for (source, rule) in rules.iter_mut() {
                 if rule.state != State::Running || rule.command != command {
                     continue;
@@ -263,18 +293,28 @@ pub(super) fn drain(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
                         passed: outcome.as_ref().ok().copied(),
                     });
                     match &outcome {
-                        Ok(count) => State::Passed(*count),
-                        Err(err) => State::Failed(err.to_string()),
+                        Ok(count) => {
+                            result = Outcome::Passed;
+                            State::Passed(*count)
+                        }
+                        Err(err) => {
+                            result = Outcome::Failed;
+                            State::Failed(err.to_string())
+                        }
                     }
                 };
             }
+            activity::finish(&mut ledger.history, &command, result, outcome.ok());
             Ok(())
         })?;
     }
 }
 
 // Cache only for this read. A shared suite can have dozens of approved sources.
-fn stale_results<'a>(repo: &'a GitRepoPaths, rules: &'a Rules) -> impl FnMut(&Rule) -> bool + 'a {
+pub(super) fn stale_results<'a>(
+    repo: &'a GitRepoPaths,
+    rules: &'a Rules,
+) -> impl FnMut(&Rule) -> bool + 'a {
     let mut snapshots = BTreeMap::new();
     move |rule| {
         rules
@@ -291,7 +331,7 @@ fn stale_results<'a>(repo: &'a GitRepoPaths, rules: &'a Rules) -> impl FnMut(&Ru
 }
 
 pub(super) fn status(repo: &GitRepoPaths, dir: &Path) -> Result<()> {
-    let rules = load(dir)?;
+    let rules = load(dir)?.rules;
     if rules.is_empty() {
         println!("No trials or approvals. Discover tests with muninn auto list.");
     }
@@ -334,7 +374,7 @@ pub(crate) fn warning(repo: &GitRepoPaths, home: &Path) -> Option<String> {
     if disabled() || !home.join("auto").is_dir() {
         return None;
     }
-    let rules = load(&directory(repo, home).ok()?).ok()?;
+    let rules = load(&directory(repo, home).ok()?).ok()?.rules;
     let mut stale = stale_results(repo, &rules);
     rules.iter().find_map(|(path, rule)| {
         if !learned::source_path(path) || !learned::source_path(&rule.test) {
@@ -374,7 +414,7 @@ mod tests {
         .unwrap();
         std::thread::scope(|scope| {
             let (send, recv) = mpsc::channel();
-            scope.spawn(move || send.send(load(dir).unwrap().len()).unwrap());
+            scope.spawn(move || send.send(load(dir).unwrap().rules.len()).unwrap());
             let early = recv.recv_timeout(Duration::from_millis(100));
             store::publish(&path, b"{}").unwrap();
             writer.unlock().unwrap();

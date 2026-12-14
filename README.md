@@ -49,6 +49,8 @@ In a trusted Rust checkout, `muninn auto list` shows which sources and tests cha
 
 An existing edit hook groups rapid changes to the same test command. After 500 ms of quiet, a background worker checks the latest version. A quick undo can reuse a matching pass. Success stays quiet. Check `muninn auto status` or stop future runs with `muninn auto revoke crates/muninn-cli/src/memory.rs`. Ordinary editor saves do not trigger tests. See [permissions and limits](./docs/CLI.md#after-edit-tests).
 
+Run `muninn auto receipt` at the end of a task to see what ran, how many changes were merged and which checks are still pending. The [receipt](./docs/CLI.md#reading-the-receipt) covers up to 32 recent batches in this worktree and stays out of hook messages.
+
 ## Parallel checks and trimmed logs
 
 `:::` runs independent commands in parallel, and `:then:` chains the next group.

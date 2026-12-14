@@ -12,11 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use super::{learned, store, target};
 
+mod activity;
 mod worker;
 pub(crate) use worker::{after_edit, warning};
 
 const USAGE: &str =
-    "muninn auto list | try SOURCE | enable SOURCE | status | revoke SOURCE | revoke --all
+    "muninn auto list | try SOURCE | enable SOURCE | status | receipt [--json] | revoke SOURCE | revoke --all
 Use Git-root-relative paths. Try runs project code once. Enable allows that test on future
 edits in this trusted worktree via an existing PostToolUse hook. No hooks are installed.";
 
@@ -50,11 +51,20 @@ struct Rule {
     state: State,
     #[serde(default)]
     queued_at_ms: i64,
+    #[serde(default)]
+    pending_changes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<Receipt>,
 }
 
 type Rules = BTreeMap<String, Rule>;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Ledger {
+    rules: Rules,
+    history: activity::History,
+}
 
 fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
     let root = repo.repo_top.canonicalize()?;
@@ -74,9 +84,9 @@ fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn load(dir: &Path) -> Result<Rules> {
+fn load(dir: &Path) -> Result<Ledger> {
     if !dir.join("tests.json").try_exists()? {
-        return Ok(Rules::new());
+        return Ok(Ledger::default());
     }
     // On Windows an open reader can prevent the worker's atomic replacement.
     let reader = lockfile(dir, "writer.lock")?;
@@ -84,10 +94,10 @@ fn load(dir: &Path) -> Result<Rules> {
     load_locked(dir)
 }
 
-fn load_locked(dir: &Path) -> Result<Rules> {
+fn load_locked(dir: &Path) -> Result<Ledger> {
     let path = dir.join("tests.json");
     if !path.try_exists()? {
-        return Ok(Rules::new());
+        return Ok(Ledger::default());
     }
     let meta = path.symlink_metadata()?;
     ensure!(
@@ -96,7 +106,13 @@ fn load_locked(dir: &Path) -> Result<Rules> {
     );
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     File::open(path)?.take(128 * 1024).read_to_end(&mut bytes)?;
-    Ok(serde_json::from_slice(&bytes)?)
+    // Older worktrees have only a source-to-rule map. Do not infer past runs.
+    Ok(serde_json::from_slice(&bytes).or_else(|_| {
+        serde_json::from_slice(&bytes).map(|rules| Ledger {
+            rules,
+            ..Default::default()
+        })
+    })?)
 }
 
 fn lockfile(dir: &Path, name: &str) -> Result<File> {
@@ -109,16 +125,23 @@ fn lockfile(dir: &Path, name: &str) -> Result<File> {
 }
 
 fn edit<T>(dir: &Path, change: impl FnOnce(&mut Rules) -> Result<T>) -> Result<T> {
+    update(dir, |ledger| change(&mut ledger.rules))
+}
+
+fn update<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> Result<T> {
     fs::create_dir_all(dir)?;
     let writer = lockfile(dir, "writer.lock")?;
     writer.lock()?;
-    let mut rules = load_locked(dir)?;
-    let before = serde_json::to_vec(&rules)?;
-    let result = change(&mut rules)?;
-    let bytes = serde_json::to_vec(&rules)?;
+    let mut ledger = load_locked(dir)?;
+    let before = serde_json::to_vec(&ledger)?;
+    let result = change(&mut ledger)?;
+    let mut bytes = serde_json::to_vec(&ledger)?;
     if bytes != before {
+        while bytes.len() > 128 * 1024 && ledger.history.pop_front().is_some() {
+            bytes = serde_json::to_vec(&ledger)?;
+        }
         ensure!(
-            rules.len() <= 64 && bytes.len() <= 128 * 1024,
+            ledger.rules.len() <= 64 && bytes.len() <= 128 * 1024,
             "Revoke an old test first"
         );
         store::publish(&dir.join("tests.json"), &bytes)?;
@@ -205,6 +228,7 @@ fn candidate(root: &Path, cache: &CochangeCache, source: &str) -> Option<Rule> {
         source_hash: String::new(),
         state: State::Trial,
         queued_at_ms: 0,
+        pending_changes: 0,
         receipt: None,
     })
 }
@@ -349,6 +373,9 @@ pub(crate) fn command(repo: Option<&GitRepoPaths>, home: &Path, args: &[String])
             }
         }
         ["status"] => worker::status(repo, &dir()?)?,
+        ["receipt"] | ["receipt", "--json"] => {
+            activity::show(repo, load(&dir()?)?, words.len() == 2)?
+        }
         ["--drain"] => worker::drain(repo, &dir()?)?,
         _ => bail!(USAGE),
     }

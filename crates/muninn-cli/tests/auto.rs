@@ -146,6 +146,10 @@ fn login() {{
             sleep(Duration::from_millis(75));
         }
     };
+    let receipt =
+        || -> Value { serde_json::from_str(&auto(&["receipt", "--json"], true)).unwrap() };
+    assert!(auto(&["receipt"], true).contains("No automatic"));
+    assert_eq!(receipt()["runs"], 0);
     let list = auto(&["list"], true);
     assert!(
         list.contains("5/5") && list.contains("cargo test --test login"),
@@ -177,6 +181,7 @@ fn login() {{
     assert_eq!(count(), 1);
     fs::write(&source, "pub fn value() -> i32 { 5 }").unwrap();
     auto(&enable, true);
+    assert_eq!(receipt()["batches"], json!([]), "trials are not automation");
     let other = temp.path().join("other");
     fs::create_dir_all(other.join(".git")).unwrap();
     let isolated = cli()
@@ -210,6 +215,15 @@ fn login() {{
         "Cargo started before the edit burst settled"
     );
     wait(2, "passed");
+    let burst = receipt();
+    assert_eq!(burst["source_changes"], 5);
+    assert_eq!(burst["runs"], 1);
+    assert_eq!(burst["merged"], 4);
+    assert_eq!(burst["passed"], 1);
+    assert_eq!(burst["batches"][0]["command"], "cargo test --test login");
+    assert_eq!(burst["batches"][0]["tests_passed"], 1);
+    assert_eq!(burst, receipt(), "reading must not consume a receipt");
+    assert!(auto(&["receipt"], true).contains("4 merged"));
     assert_eq!(
         fs::read_to_string(&runs)
             .unwrap()
@@ -221,10 +235,22 @@ fn login() {{
     assert_eq!(edit("temporary", -2), json!({}));
     assert_eq!(edit("undo", 7), json!({}));
     wait(2, "reused");
+    let undo = receipt();
+    assert_eq!(undo["source_changes"], 7);
+    assert_eq!(undo["merged"], 5);
+    assert_eq!(undo["reused"], 1);
+    assert_eq!(undo["runs"], 1);
+    assert_eq!(undo["current"]["verified"], 1);
+    let quiet = event(
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"quiet","prompt":"continue"}),
+    );
+    assert!(!quiet.to_string().contains("reused") && !quiet.to_string().contains("passed"));
     sleep(Duration::from_millis(650));
     assert_eq!(count(), 2);
     edit("failure", -1);
     wait(3, "failed");
+    assert_eq!(receipt()["current"]["failed"], 1);
+    assert!(!receipt().to_string().contains("private-assertion"));
     let handoff = cli().args(["status", "--short"]).output().unwrap();
     assert!(String::from_utf8(handoff.stdout)
         .unwrap()
@@ -237,6 +263,8 @@ fn login() {{
     assert!(!prompt().contains("login"));
     fs::write(&source, "pub fn value() -> i32 { 8 }").unwrap();
     let stale = auto(&["status"], true);
+    assert_eq!(receipt()["current"]["failed"], 0);
+    assert_eq!(receipt()["current"]["unverified"], 1);
     assert!(
         stale.contains("unverified") && !stale.contains("failed"),
         "{stale}"
@@ -311,6 +339,10 @@ fn login() {{
     peer("peer-fix", "// accept");
     fs::write(repo.join("release"), "").unwrap();
     wait(12, "passed");
+    let joint = receipt();
+    assert_eq!(joint["superseded"], 2, "{joint}");
+    assert_eq!(joint["runs"], 9, "{joint}");
+    assert_eq!(joint["current"]["failed"], 0);
     let latest = auto(&["status"], true);
     assert!(
         !latest.contains("failed") && latest.contains("unverified"),
@@ -321,6 +353,8 @@ fn login() {{
     fs::write(&test, "// changed").unwrap();
     peer("drift", "// accept");
     wait(12, "paused");
+    assert_eq!(receipt()["current"]["paused"], 1);
     auto(&["revoke", "--all"], true);
+    assert_eq!(receipt()["batches"], json!([]));
     assert!(!auto(&["status"], true).contains("login"));
 }

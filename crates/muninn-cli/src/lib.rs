@@ -70,6 +70,7 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn auto list|status          Discover related tests or inspect this worktree's approvals
+  muninn auto receipt [--json]     Show actual runs, merged changes and reused passes
   muninn auto try|enable|revoke SOURCE     Trial, approve or revoke one after-edit test
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
   muninn init [--claude|--codex|--antigravity|--project-rules]
