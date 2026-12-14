@@ -15,21 +15,21 @@
   <img src="./assets/focus.svg" width="100%" alt="In one Apple M4 test run, 2,134 output tokens became 11. The agent saw exit=0 and 250 passed." />
 </picture>
 
-**Huginn** runs independent commands in parallel and picks failures out of long logs. **Muninn** remembers which fixes passed your checks and suggests them when the same problem comes back.
-
-Both ship in one local CLI, `muninn`. Run it in your terminal or have Codex, Claude Code or Antigravity call it. In [Orca](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders), the read-only panel shows file changes and recent failures in your working tree.
-
-Want to see what changed? Get the current branch, unstaged and staged changes, and the last commit in one tool call.
+`git diff` doesn't need to wait for `git status`. With `muninn`, a coding agent can check the current branch, both staged and unstaged changes, and the latest commit in one shell call.
 
 ```bash
 muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
 ```
 
-Join up to 16 independent commands with `:::`. Four run in parallel by default. Results come back in order. [See how this batch performed in Codex](./docs/BENCHMARKS.md#one-tool-call-in-codex).
+That's **Huginn** at work. Separate independent commands with `:::` to run them in parallel. The results come back in the order you wrote them. [See how long these four queries took in Codex](./docs/BENCHMARKS.md#one-tool-call-in-codex).
+
+For tests, add `--focus` to pick the failures out of a long log. For a type mismatch, **Muninn** also checks your local history. If it finds a match, you can [see the edit that passed the last check](#how-muninn-remembers-a-fix) right below the error.
+
+Both ship in one local CLI. Run `muninn` in your terminal or have Codex, Claude Code, or Antigravity call it. In [Orca's read-only panel](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders), you can see which files changed and which checks failed.
 
 ## Try it
 
-If you have `muninn` installed, run `muninn demo`. To try it from source, you'll need Git and Rust.
+If you have 0.5.0 installed, run `muninn demo`. With Git and Rust, you can also try it straight from source.
 
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
@@ -37,7 +37,11 @@ cd huginn-muninn
 cargo run --quiet --locked --bin muninn -- demo
 ```
 
-The demo replays a fix across two temporary projects and leaves your editor settings alone. To use it in your own repo, [install the binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary) and ask your agent to read the output of `muninn guide`. Hooks are optional.
+The demo creates two temporary projects. Watch a fix in the first project turn into a hint in the second. Your editor settings stay untouched.
+
+Once you've [installed the binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary), try this prompt in your own repo. You don't need hooks.
+
+> Read the output of `muninn guide`. Use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.
 
 <details>
 <summary>Downloads and upgrades from 4.x</summary>
@@ -46,9 +50,31 @@ Version numbers restarted after 4.0.0. This page describes **0.5.0**. Choose v0.
 
 </details>
 
-## Find the failure in a test log
+## Choose how many commands run at once
 
-Put `muninn run --focus --` in front of the check you already use. Here are the diagnostics we got from four small projects on a Mac.
+Skip the staged diff and you have three commands left. Pass `--jobs 2` to run at most two at a time. The third starts as soon as either of the first two finishes.
+
+```bash
+muninn run --jobs 2 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
+```
+
+| Setting | How to change it |
+| --- | --- |
+| Batch size | Separate commands with `:::`. A batch takes 1 to 16 commands across all groups. The cap is fixed. Split larger batches into separate calls. |
+| Parallel jobs | `--jobs` accepts 1 to 16 and defaults to 4. Use `--jobs 1` to run commands one at a time. |
+| Output per command | `--limit 256` allows 256 bytes per command. The range is 1 to 65,536 bytes. The default is 2,048 bytes, or 384 with `--focus`. |
+
+Some commands do need to wait. For example, you might want to run the tests only if the code compiles.
+
+```bash
+muninn run --flow -- cargo check :then: cargo test
+```
+
+With `--flow`, every command before `:then:` must pass before the next group starts. If one fails, the rest of its group still finishes.
+
+## Find the failing test
+
+Leave `--focus` off when reading a diff. A successful command might return just an exit code in that mode. For tests and type checks, add `--focus` to pick out failing tests and error locations. Here's what we got from four small projects on a Mac.
 
 | Project | Command | Diagnostic excerpt |
 | --- | --- | --- |
@@ -57,20 +83,32 @@ Put `muninn run --focus --` in front of the check you already use. Here are the 
 | Go | `muninn run --focus -- go test ./...` | `FAIL TestDiscount price_test.go:3` |
 | Rust | `muninn run --focus -- cargo test` | `FAIL check_discount src/lib.rs:3:5` |
 
-In the Rust project, the discount test failed. Here's the entire response the agent received.
+When the Rust discount test failed, the agent got exactly two lines.
 
 > `[1] exit=101 summary`<br>
 > `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
 
-The test compared 5 with 7. Open `src/lib.rs` at line 3 to see which value it expected. The summary keeps the order of the operands and only shows [small integers or booleans](./docs/CLI.md#understanding-assertions).
+Was 5 the expected value or was it 7? Open `src/lib.rs` at line 3 to find out. The summary keeps the operands in source order and shows only [small integers and booleans it can pair reliably](./docs/CLI.md#understanding-assertions).
 
-## A fix you've seen before
+## How Muninn remembers a fix
 
-Rust reports `E0308` for all kinds of type mismatches. The error code alone tells you very little about which fix to try.
+We ran this check at the root of a Rust project in Git.
 
-We reproduced the same mistake twice in one project. A function returned a `&str` where Rust expected a `String`. Both times we added `.to_owned()` and ran `cargo check` through Muninn to verify the fix.
+```bash
+muninn run --focus -- cargo check
+```
 
-We tried the same mismatch in a second project on the same machine. This time `muninn run --focus -- cargo check` printed an extra line.
+Rust reported `E0308`. A function returned `&str` where it promised a `String`. We changed `"hello"` to `"hello".to_owned()` and ran the same command again. The check passed.
+
+Here's what `muninn recall --auto E0308` showed after that first fix.
+
+```text
+[project recovery] E0308 (&str -> String) x.to_owned() | src/lib.rs | cargo check passed
+```
+
+The `x` stands for the expression we changed. Muninn kept the conversion and left out the string literal. The next time the same mismatch came up in that project, the diagnostic included `project history: x.to_owned()`.
+
+We hit the same problem again in that repository, made the same edit, and passed the check a second time. By default, it takes two independent confirmations like these within 30 days before Muninn can suggest that edit in other compatible projects on the same machine. Here's what we saw in the second project.
 
 ```text
 [1] exit=101 summary
@@ -78,18 +116,42 @@ E0308 src/lib.rs:2:5  &str -> String
 global history: x.to_owned()
 ```
 
-Change the expected type to `i32` and Rust still reports `E0308`, but the hint disappears. Muninn leaves the edit to you.
+Change the expected type to `i32` and Rust still reports `E0308`, but the hint disappears. You decide whether the earlier fix fits. A hint never edits a file or reruns a command.
 
 <picture>
   <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
   <img src="./assets/replay.svg" width="100%" alt="Two verified fixes in project A produce a one-line hint when the same Rust type mismatch appears in project B." />
 </picture>
 
-## What gets lost
+<details>
+<summary>How does Muninn recognize the edit? What else can it remember?</summary>
 
-Leave off `--focus` when you need the contents of a successful command. When reading `git grep` results, look for headings like `truncated 2/69 lines`. Git returned 69 lines and only two complete lines fit in the preview. If you're looking for a function and don't see it, search for its name before concluding it's gone.
+When the check fails, Muninn records the location, the types, and a hash of the file that failed to compile. If the same check passes within an hour, Muninn tries removing `.to_owned()` at that location in memory. It records that edit only if the entire file without the added call hashes to its original value. Your file on disk stays untouched.
 
-We put six kinds of errors at the beginning, middle and end of a log. With 256 bytes per command, a case counted only if every detail needed to locate the failure survived.
+Muninn recognizes [a small set of edits in Rust and TypeScript](./crates/muninn-cli/src/memory/repair.rs). It can also learn how to run a project's tests. In a Python project with `pytest.ini`, we ran `pytest -q` through Muninn twice in separate calls. Both passed. Running `muninn recall --auto test` returned `[project passed] python.test: pytest -q`. That entry tells the agent how to run the suite. It says nothing about how to fix a failing test.
+
+</details>
+
+## Override a suggestion
+
+Suppose you'd rather check the function signature before adding another `.to_owned()`. Save a project note under the error code.
+
+```bash
+muninn remember e0308 "Check the return type before adding .to_owned()"
+muninn recall e0308
+```
+
+Now `muninn recall e0308` brings up your note. The note suppresses automatic edit hints for all `E0308` errors in this project. You can still inspect the underlying record with `muninn recall --auto E0308`.
+
+Save different text under the same key and Muninn archives the old version. Run `muninn archive e0308` to retire the project note. The automatic hint can appear again unless a global note uses the same key. [More about recall](./docs/CLI.md#recall)
+
+Set `MUNINN_LEARN=project` in the calling environment to keep automatic learning and lookup in this repository. Set `MUNINN_LEARN=off` to turn both off. Existing records stay on disk and manual notes still work.
+
+## Can you still find the error?
+
+All 250 tests in the opening example passed on an Apple M4. With `--focus`, the output shrank from 2,134 tokens to 11 and the suite took slightly longer to run. When a test fails, the line that tells you where to look matters more than the token count.
+
+We put six kinds of errors at the beginning, middle, and end of a log. At 256 bytes per command, a case counted only if every detail needed to locate the failure survived.
 
 | Test | What reached the agent |
 | --- | --- |
@@ -99,15 +161,15 @@ We put six kinds of errors at the beginning, middle and end of a log. With 256 b
 
 ![Complete diagnoses out of 18 cases across nine byte limits. Both modes reach 18 at 8,192 bytes.](./assets/diagnostics.svg)
 
-In the 250-test example on Apple M4, the output shrank from 2,134 tokens to 11. The suite took slightly longer to run. These results tell us which clues survived. They can't tell us how often an agent would fix the bug.
+For Git queries, `truncated 2/69 lines` means only two of 69 lines made it through in full. If a function seems to be missing, search for it by name. This experiment measured which clues survived. It can't tell us how often an agent will fix the bug.
 
 [Git preview sizes](./assets/git-preview.svg) · [Reproduce the benchmarks](./docs/BENCHMARKS.md#version-050)
 
-## Local data and permissions
+## What stays on disk
 
-Muninn makes no model calls and saves no raw command logs. By default, compatible projects on this machine can share verified fixes. Set `MUNINN_LEARN=project` to keep automatic learning in one repository or `MUNINN_LEARN=off` to disable automatic learning and recall.
+`muninn` makes no model calls. Automatic records can include relative paths, error locations, and check commands. They exclude source text, patches, and raw logs. Automatic records shared across local projects also omit project paths.
 
-Commands run with your permissions. There's no built-in sandbox or timeout. Even a short preview can contain sensitive text. [Security and privacy](./SECURITY.md)
+Commands inherit your permissions. There's no built-in sandbox or timeout. Even a short summary can contain sensitive text. [Security and privacy](./SECURITY.md)
 
 If `--focus` missed the line you needed, [show us a small example](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml) with made-up data. Keep real logs private.
 

@@ -15,21 +15,21 @@
   <img src="./assets/focus.svg" width="100%" alt="Apple M4 上的一次实测，250 项测试通过。Agent 看到退出码 0 和 250 passed，输出从 2,134 个 token 减到 11 个。" />
 </picture>
 
-**福金**把互不依赖的命令一起跑，从长日志里找出报错。**雾尼**记住哪些改法通过了检查，下次遇到同样的问题时提醒你。
-
-两者都在一个本地命令行工具 `muninn` 里。你可以直接在终端用，也可以让 Codex、Claude Code 或 Antigravity 调用它。用 [Orca](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders) 时，打开只读面板就能看到文件改动和失败记录。
-
-想知道仓库刚改了什么？一次看完当前分支、未暂存的改动、已暂存的改动和最近一次提交。
+审代码时，`git diff` 不用等 `git status` 跑完。用 `muninn`，编程助手只需调用一次终端，就能看到当前分支、已暂存和未暂存的改动，还有最近一次提交。
 
 ```bash
 muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
 ```
 
-用 `:::` 连起来，助手只需调用一次。最多放 16 条命令，默认 4 条并行，结果按原顺序返回。[看看这条命令在 Codex 里省了多少时间](./docs/BENCHMARKS.md#one-tool-call-in-codex)
+用 `:::` 隔开互不依赖的命令，**福金**就会并行执行，结果按你写的顺序返回。[看这四条命令在 Codex 里花了多久](./docs/BENCHMARKS.md#one-tool-call-in-codex)
+
+跑测试时，加上 `--focus` 就能让福金从长日志里挑出失败的用例。碰到类型错误，**雾尼**还会查本机的修复记录。找到匹配的记录时，[上次通过检查的改法](#上次这个错是怎么修好的)就跟在报错下面。
+
+这两项功能都在本地命令行工具 `muninn` 里。你可以在终端直接用，也可以让 Codex、Claude Code 或 Antigravity 调用它。在 [Orca 的只读面板](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders)里还能查看文件改动和失败记录。
 
 ## 试一试
 
-装好后直接运行 `muninn demo`。如果手头有 Git 和 Rust，也可以先从源码试跑。
+装好了 0.5.0 就直接跑 `muninn demo`。还没装的话，有 Git 和 Rust 就能从源码试跑。
 
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
@@ -37,9 +37,11 @@ cd huginn-muninn
 cargo run --quiet --locked --bin muninn -- demo
 ```
 
-演示会建两个临时项目。你能看到第一个项目里验证过的改法，怎么在第二个项目里派上用场。整个过程不会改动编辑器设置。
+演示会在两个临时项目里重现同一个错误。你能看到雾尼怎样把第一个项目里验证过的改法带到第二个项目。整个过程不会改动编辑器设置。
 
-要在自己的项目里用，按[安装指南](./docs/ADE_SETUP.md#1-install-the-muninn-binary)装好 `muninn`，让助手读一次 `muninn guide` 的输出就可以了。无需配置 Hook。
+[装好双鸦](./docs/ADE_SETUP.md#1-install-the-muninn-binary)后，在自己的项目里对编程助手说这句话就能试，不用配置 Hook。
+
+> 先读一遍 `muninn guide` 的输出，再用 `muninn run` 一次查完当前分支、已暂存和未暂存的改动、最近一次提交。只看，不改文件。
 
 <details>
 <summary>下载 0.5.0 或从 4.x 切换</summary>
@@ -48,9 +50,31 @@ cargo run --quiet --locked --bin muninn -- demo
 
 </details>
 
-## 从测试日志里找报错
+## 一次跑几条
 
-在平时用的检查命令前加上 `muninn run --focus --` 就能试。下面是四个小项目在 Mac 上的实测结果。
+去掉开头示例里的 `git diff --cached --stat`，就剩下三条命令。加上 `--jobs 2`，前两条一起跑，任意一条结束就开始跑第三条。
+
+```bash
+muninn run --jobs 2 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
+```
+
+| 设置 | 用法 |
+| --- | --- |
+| 总条数 | 用 `:::` 隔开命令。每批 1 到 16 条，分组也算在内。上限固定，超过 16 条就分批跑。 |
+| 并行数 | `--jobs` 默认是 4，可设为 1 到 16。`--jobs 1` 就是按顺序一条条跑。 |
+| 输出量 | `--limit 256` 给每条命令留 256 字节。可设为 1 到 65,536 字节，普通模式默认 2,048，`--focus` 默认 384。 |
+
+要等编译检查通过再跑测试，可以这样写。
+
+```bash
+muninn run --flow -- cargo check :then: cargo test
+```
+
+加上 `--flow` 后，`:then:` 前面的命令全部通过，后面那组才会启动。前面有一条失败，同组的其他命令还会跑完。
+
+## 测试没过，先看哪一行
+
+看 `git diff` 时别加 `--focus`，否则成功时可能只剩退出码。跑测试或查类型时再加，让福金从长日志里找出失败的用例或报错位置。下面是四个小项目在 Mac 上的实测结果。
 
 | 项目 | 运行命令 | 输出中的报错 |
 | --- | --- | --- |
@@ -59,20 +83,32 @@ cargo run --quiet --locked --bin muninn -- demo
 | Go | `muninn run --focus -- go test ./...` | `FAIL TestDiscount price_test.go:3` |
 | Rust | `muninn run --focus -- cargo test` | `FAIL check_discount src/lib.rs:3:5` |
 
-最后一个例子里，算折扣的测试没过。下面是助手收到的完整输出。
+最后那个折扣测试失败时，助手只收到了两行。
 
 > `[1] exit=101 summary`<br>
 > `FAIL check_discount src/lib.rs:3:5  left: 5, right: 7`
 
-直接看 `src/lib.rs` 第 3 行，就知道 5 和 7 哪个是期望值。左右顺序和代码里一样。摘要只会显示[小整数或布尔值](./docs/CLI.md#understanding-assertions)。
+5 和 7 哪个是期望值？打开 `src/lib.rs` 第 3 行就知道了。双鸦按代码里的顺序列出左右两边，只显示能确认配对的[小整数和布尔值](./docs/CLI.md#understanding-assertions)。
 
-## 复用上次的改法
+## 上次这个错是怎么修好的
 
-Rust 里很多类型错误都叫 `E0308`，但修法可能完全不同。
+我们在一个 Rust 项目的 Git 根目录跑了这条命令。
 
-我们在同一个项目里复现了两次类型错误。函数应该返回 `String`，实际返回了 `&str`。每次都在表达式后面加上 `.to_owned()`，再用双鸦跑 `cargo check`，两次都通过了。
+```bash
+muninn run --focus -- cargo check
+```
 
-换到同一台电脑上的另一个项目，再遇到这个问题时，`muninn run --focus -- cargo check` 的输出里多了一行。
+Rust 报了 `E0308`。函数要返回 `String`，实际给了 `&str`。我们把 `"hello"` 改成 `"hello".to_owned()`，再跑一遍上面的命令，检查通过了。
+
+这时运行 `muninn recall --auto E0308`，就能查到一条本地记录。
+
+```text
+[project recovery] E0308 (&str -> String) x.to_owned() | src/lib.rs | cargo check passed
+```
+
+`x` 代表原来的表达式。雾尼记得加过 `.to_owned()`，没有把 `"hello"` 存进去。下次在这个项目碰到同样的类型错误，报错下面会多一行 `project history: x.to_owned()`。
+
+我们在同一个项目里又修了一次同样的错误。默认情况下，同一改法在 30 天内经过两次独立验证，雾尼才会在本机其他兼容项目里提示它。换到第二个项目，我们看到了这三行。
 
 ```text
 [1] exit=101 summary
@@ -80,18 +116,42 @@ E0308 src/lib.rs:2:5  &str -> String
 global history: x.to_owned()
 ```
 
-如果这次函数要的是 `i32`，报错编号还是 `E0308`，这条建议就不会出现。双鸦不会替你改代码。
+如果函数要返回的是 `i32`，错误码还是 `E0308`，这条建议就不会出现。要不要采纳，由你判断。提示本身不会改文件，也不会重跑命令。
 
 <picture>
   <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
   <img src="./assets/replay.svg" width="100%" alt="项目 A 两次验证相同改法。项目 B 遇到相同错误和类型组合时，雾尼给出一行历史提示。" />
 </picture>
 
-## 短日志漏掉了什么
+<details>
+<summary>雾尼怎么认出这次改动？它还能记住什么？</summary>
 
-看 Git 输出时别加 `--focus`，否则可能只剩退出码。读 `git grep` 的结果时，留意 `truncated 2/69 lines` 这样的提示。Git 返回了 69 行，预览里只完整显示了 2 行。没看到要找的函数，最好再按函数名查一次。
+第一次检查失败，雾尼记下报错位置、类型和出错文件的哈希值。如果你在一小时内用同一条命令复查通过，雾尼会在内存里试着去掉报错处新增的 `.to_owned()`。去掉后，整份文件的哈希值和出错时一样，它才会记下这个改法。这个过程不会改动你的源文件。
 
-我们选了 6 种报错，分别放在日志开头、中间和末尾。每条命令的输出限 256 字节，定位问题所需的信息一项都没丢才算通过。
+雾尼只认[这些 Rust 和 TypeScript 改法](./crates/muninn-cli/src/memory/repair.rs)。它也能记住项目用哪条命令跑测试。比如在有 `pytest.ini` 的 Python 项目里，我们分两次用双鸦跑通了 `pytest -q`。再用 `muninn recall --auto test` 查询，就能看到 `[project passed] python.test: pytest -q`。这条记录只说明测试怎么跑。
+
+</details>
+
+## 不想再看到这条建议
+
+假如你想先核对函数的返回类型，再决定要不要加 `.to_owned()`，可以用错误码当标题，写一条项目笔记。
+
+```bash
+muninn remember e0308 "Check the return type before adding .to_owned()"
+muninn recall e0308
+```
+
+现在 `muninn recall e0308` 会先显示你的笔记。这个项目再报 `E0308` 时，雾尼就不会附上自动建议了。原记录还在，用 `muninn recall --auto E0308` 就能查到。
+
+用同一个标题写入新内容，旧版会自动归档。想撤下这条笔记，运行 `muninn archive e0308`。如果没有同名的全局笔记，原来的建议就能重新出现。[查看记忆命令](./docs/CLI.md#recall)
+
+只想让雾尼在当前仓库学习和查找记录，就在调用它的环境里设置 `MUNINN_LEARN=project`。设为 `MUNINN_LEARN=off` 会关掉自动学习和自动提示，已有记录还在，手写笔记照常能用。
+
+## 日志变短了，还能找到报错吗？
+
+开头那 250 项测试在 Apple M4 上全部通过。加上 `--focus` 后，输出从 2,134 个 token 减到 11 个，测试反而跑得稍慢。遇到失败时，更要紧的是能不能找到出错的那一行。
+
+我们把 6 种报错分别放在日志开头、中间和末尾。每条命令限 256 字节，定位问题所需的信息一项都没丢才算通过。
 
 | 实测 | 保留下来的信息 |
 | --- | --- |
@@ -101,15 +161,15 @@ global history: x.to_owned()
 
 ![9 档字节上限下能完整定位错误的样本数。到 8,192 字节时，两种方式都通过了全部 18 份。](./assets/diagnostics.svg)
 
-在 Apple M4 上，开头那 250 项测试的输出从 2,134 个 token 减到了 11 个，跑完却多花了点时间。我们测了日志里还看得见哪些线索。至于助手最终能修好多少问题，这组实验回答不了。
+读 Git 输出时，`truncated 2/69 lines` 表示 69 行里只完整显示了 2 行。如果要找的函数没出现，按函数名再查一次。这组实验能告诉你哪些线索还在，无法推算助手最终能修好多少问题。
 
 [Git 预览曲线](./assets/git-preview.svg) · [实测数据和复现步骤](./docs/BENCHMARKS.md#version-050)
 
-## 本地数据与权限
+## 哪些数据会留在本机
 
-`muninn` 本身不调用模型，也不保存原始运行日志。同一台机器上的兼容项目默认可以复用验证过的改法。只想在当前仓库里用，可以设置 `MUNINN_LEARN=project`。设置 `MUNINN_LEARN=off` 则关闭自动学习和召回。
+`muninn` 本身不调用模型。自动记忆里可能有相对路径、报错位置和检查命令，不保存源码、补丁或原始日志。同机跨项目共享的自动记录不带项目路径。
 
-命令用你的权限运行，没有内置沙箱和超时。摘要仍可能含有敏感内容。[数据和权限说明](./SECURITY.md)
+命令用你的权限运行，没有内置沙箱和超时。摘要里也可能有敏感内容。[查看数据和权限说明](./SECURITY.md)
 
 如果 `--focus` 漏掉了你最需要的那一行，欢迎用几行虚构数据[帮我们复现](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml)。请别贴真实日志。
 
