@@ -58,11 +58,11 @@ Skip the staged diff and you have three commands left. Pass `--jobs 2` to run at
 muninn run --jobs 2 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
 ```
 
-| Setting | How to change it |
+| Goal | How to do it |
 | --- | --- |
-| Batch size | Separate commands with `:::`. A batch takes 1 to 16 commands across all groups. The cap is fixed. Split larger batches into separate calls. |
-| Parallel jobs | `--jobs` accepts 1 to 16 and defaults to 4. Use `--jobs 1` to run commands one at a time. |
-| Output per command | `--limit 256` allows 256 bytes per command. The range is 1 to 65,536 bytes. The default is 2,048 bytes, or 384 with `--focus`. |
+| Add another command | Separate commands with `:::`. Each batch takes 1 to 16 commands across all groups. The cap is fixed. Split larger batches into separate calls. |
+| Run two at a time | `--jobs 2`. The default is 4. Choose 1 to 16. For sequential runs, use `--jobs 1`. |
+| Keep 256 bytes per command | `--limit 256`. The range is 1 to 65,536 bytes. The default is 2,048 bytes, or 384 with `--focus`. |
 
 Some commands do need to wait. For example, you might want to run the tests only if the code compiles.
 
