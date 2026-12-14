@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="384" viewBox="0 0 780 384" role="img" aria-labelledby="title desc">
+  <title id="title">Four fixed Git queries · output tokens by preview limit</title>
+  <desc id="desc">The dashed line is direct Git output at 5,837 tokens. Doubling the byte limit from 64 to 8,192 per command yields 144, 219, 369, 656, 1,262, 2,513, 4,519 and 5,893 tokens including runner headers.</desc>
+  <defs>
+    <linearGradient id="area" x2="0" y2="1">
+      <stop stop-color="#ecb76c" stop-opacity=".27"/><stop offset="1" stop-color="#ecb76c" stop-opacity=".04"/>
+    </linearGradient>
+  </defs>
+  <rect width="780" height="384" rx="14" fill="#0d1725"/>
+  <g font-family="system-ui, sans-serif" font-size="20" fill="#bdcce0">
+    <path d="M82 73H712M82 147H712M82 221H712M82 295H712" stroke="#2d3c4e"/>
+    <g text-anchor="end">
+      <text x="61" y="80">6k</text><text x="61" y="154">4k</text>
+      <text x="61" y="228">2k</text><text x="61" y="302">0</text>
+    </g>
+    <path d="M82 79.03H712" stroke="#9cb5d5" stroke-width="2" stroke-dasharray="7 6"/>
+    <text x="82" y="45" font-size="23">Git · 5,837 tokens</text>
+    <text x="712" y="45" fill="#f3c17b" text-anchor="end" font-size="23">5,893</text>
+    <!-- x = 82 + 90 log2(limit / 64), y = 295 − 0.037 tokens. See macos-arm64.json. -->
+    <path d="M82 289.67 172 286.90 262 281.35 352 270.73 442 248.31 532 202.02 622 127.80 712 76.96V295H82Z" fill="url(#area)"/>
+    <polyline points="82,289.67 172,286.90 262,281.35 352,270.73 442,248.31 532,202.02 622,127.80 712,76.96" fill="none" stroke="#f3c17b" stroke-linejoin="round" stroke-width="3.5"/>
+    <g fill="#0d1725" stroke="#f3c17b" stroke-width="3">
+      <circle cx="82" cy="289.67" r="5"/><circle cx="172" cy="286.9" r="5"/>
+      <circle cx="262" cy="281.35" r="7" fill="#f3c17b"/><circle cx="352" cy="270.73" r="5"/>
+      <circle cx="442" cy="248.31" r="5"/><circle cx="532" cy="202.02" r="5"/>
+      <circle cx="622" cy="127.8" r="5"/><circle cx="712" cy="76.96" r="5"/>
+    </g>
+    <path d="M262 202V267" stroke="#f3c17b" stroke-width="2" stroke-dasharray="4 4"/>
+    <g text-anchor="middle">
+      <text x="262" y="185" fill="#f3c17b" font-weight="bold" font-size="26">369 tokens</text>
+      <text x="82" y="329">64</text><text x="172" y="329">128</text>
+      <text x="262" y="329" fill="#f3c17b" font-weight="bold">256</text><text x="352" y="329">512</text>
+      <text x="442" y="329">1,024</text><text x="532" y="329">2,048</text>
+      <text x="622" y="329">4,096</text><text x="712" y="329">8,192</text>
+      <text x="397" y="366" font-size="21" fill="#edf2f9">--limit · bytes / command</text>
+    </g>
+  </g>
+</svg>

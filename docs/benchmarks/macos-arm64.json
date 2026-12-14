@@ -1,0 +1,235 @@
+{
+  "version": "muninn 4.0.0",
+  "build_commit": "b26d0ea015e6507ef25ea4b0f4c961c0af009572",
+  "platform": "macOS 26.5.2 arm64",
+  "cpu": "Apple M4",
+  "git": "git version 2.50.1 (Apple Git-155)",
+  "rust": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+  "tokenizer": "o200k_base",
+  "tiktoken": "0.12.0",
+  "sample_count": 11,
+  "scope": "Warm cache, fresh processes, includes startup. Alternate listed order and reverse, starting measured rounds in listed order. Tokens count stdout and stderr including CLI headers, excluding JSON verification.",
+  "git_queries": {
+    "commands": [
+      [
+        "git",
+        "log",
+        "-50",
+        "--oneline",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "ls-tree",
+        "-r",
+        "--name-only",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "diff",
+        "--stat",
+        "a8cd4a9~10",
+        "a8cd4a9"
+      ],
+      [
+        "git",
+        "grep",
+        "-n",
+        "pub fn",
+        "a8cd4a9",
+        "--",
+        "crates/muninn-recorder/src"
+      ]
+    ],
+    "warmups": 1,
+    "limit_bytes_per_child": 256,
+    "bytes_by_command": [
+      4353,
+      2770,
+      3869,
+      7699
+    ],
+    "direct": {
+      "wall_ms": [
+        65.97,
+        55.096,
+        64.762,
+        56.425,
+        57.792,
+        49.554,
+        58.525,
+        44.003,
+        42.359,
+        47.106,
+        50.064
+      ],
+      "median_ms": 55.096,
+      "output_bytes": 18691,
+      "output_tokens": 5837
+    },
+    "jobs1": {
+      "wall_ms": [
+        69.124,
+        48.989,
+        80.592,
+        58.864,
+        61.814,
+        45.956,
+        54.153,
+        43.414,
+        41.149,
+        42.633,
+        48.204
+      ],
+      "median_ms": 48.989,
+      "output_bytes": 1150,
+      "output_bytes_samples": [
+        1152,
+        1149,
+        1152,
+        1152,
+        1151,
+        1149,
+        1152,
+        1149,
+        1149,
+        1149,
+        1150
+      ],
+      "output_tokens": 369
+    },
+    "jobs4": {
+      "wall_ms": [
+        26.487,
+        23.014,
+        27.133,
+        30.789,
+        21.857,
+        20.827,
+        28.355,
+        30.301,
+        18.81,
+        19.632,
+        21.161
+      ],
+      "median_ms": 23.014,
+      "output_bytes": 1152,
+      "output_bytes_samples": [
+        1152,
+        1152,
+        1152,
+        1152,
+        1152,
+        1152,
+        1152,
+        1152,
+        1149,
+        1150,
+        1152
+      ],
+      "output_tokens": 369
+    }
+  },
+  "preview_sizes": [
+    {
+      "limit_bytes_per_child": 64,
+      "output_bytes": 384,
+      "output_tokens": 144
+    },
+    {
+      "limit_bytes_per_child": 128,
+      "output_bytes": 640,
+      "output_tokens": 219
+    },
+    {
+      "limit_bytes_per_child": 256,
+      "output_bytes": 1152,
+      "output_tokens": 369
+    },
+    {
+      "limit_bytes_per_child": 512,
+      "output_bytes": 2176,
+      "output_tokens": 656
+    },
+    {
+      "limit_bytes_per_child": 1024,
+      "output_bytes": 4223,
+      "output_tokens": 1262
+    },
+    {
+      "limit_bytes_per_child": 2048,
+      "output_bytes": 8317,
+      "output_tokens": 2513
+    },
+    {
+      "limit_bytes_per_child": 4096,
+      "output_bytes": 14936,
+      "output_tokens": 4519
+    },
+    {
+      "limit_bytes_per_child": 8192,
+      "output_bytes": 18778,
+      "output_tokens": 5893
+    }
+  ],
+  "passing_tests": {
+    "count": 250,
+    "warmups": 2,
+    "raw": {
+      "wall_ms": [
+        40.794,
+        38.95,
+        39.241,
+        37.757,
+        42.606,
+        42.631,
+        47.04,
+        38.105,
+        39.514,
+        41.813,
+        39.315
+      ],
+      "median_ms": 39.514,
+      "output_bytes": 6903,
+      "output_tokens": 2134
+    },
+    "normal": {
+      "wall_ms": [
+        45.988,
+        47.437,
+        41.854,
+        41.33,
+        50.018,
+        48.44,
+        54.936,
+        41.564,
+        41.704,
+        54.787,
+        46.056
+      ],
+      "median_ms": 46.056,
+      "output_bytes": 2087,
+      "output_tokens": 657
+    },
+    "focus": {
+      "wall_ms": [
+        49.207,
+        54.387,
+        40.934,
+        44.465,
+        45.488,
+        43.929,
+        43.378,
+        44.282,
+        41.869,
+        46.045,
+        48.751
+      ],
+      "median_ms": 44.465,
+      "output_bytes": 30,
+      "output_tokens": 11
+    },
+    "focus_text": "[1] exit=0 summary\n250 passed"
+  }
+}

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="432" height="190" viewBox="0 0 432 190" role="img" aria-labelledby="title">
+  <title id="title">250 tests passed · 2,134 to 11 tokens on Apple M4</title>
+  <defs>
+    <g id="wing" stroke="#0b1521" stroke-width="1.3" stroke-linejoin="round">
+      <path fill="currentColor" d="M0 179 48 95 22 117 69 48 97 35 110 12 134 5 151 14 157 22 177 34 143 30 127 45 131 86 109 123 79 139 40 180 46 149Z"/>
+      <path fill="#0b1727" opacity=".34" d="M0 179 80 95 46 149ZM22 117 69 48 58 84ZM40 180 108 82 109 123 79 139ZM97 35 134 5 110 12Z"/>
+      <path fill="none" d="M22 117 83 67 109 123M0 179 108 82 46 149M40 180 79 139 108 82 131 86 116 47 97 35 69 48 108 82M58 84 83 67 97 35M143 30 152 18M127 45 116 47"/>
+      <path fill="#101d2c" d="M106 43Q110 17 134 5L151 14 143 30 127 45 117 73 116 47Z"/>
+      <path stroke="none" fill="currentColor" d="M125 18 139 15Q135 24 125 18"/>
+      <circle cx="133" cy="18" r="1.7" fill="#0c1522" stroke="none"/>
+    </g>
+  </defs>
+  <rect width="432" height="190" rx="13" fill="#0c1522"/>
+  <circle cx="338" cy="90" r="37" fill="none" stroke="#3c4a5b" stroke-dasharray="2 3"/>
+  <use xlink:href="#wing" color="#cadced" transform="translate(266 55) scale(.38)"/>
+  <use xlink:href="#wing" color="#edb86f" transform="translate(410 55) scale(-.38 .38)"/>
+  <path d="m338 82 5 7-5 7-5-7Z" fill="#edb86f"/>
+  <g font-family="SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#ecf1f7">
+    <text x="19" y="39" font-size="18"><tspan fill="#eeb66b">$</tspan> muninn run <tspan fill="#f5c785">--focus</tspan> -- cargo test</text>
+    <text x="19" y="82" fill="#adbed3">[1] exit=0 summary</text>
+    <text x="19" y="110" fill="#8ee1ba">250 passed</text>
+    <path d="M19 132H413" stroke="#34435a"/>
+    <text x="19" y="166" fill="#adbed3">2,134 → <tspan fill="#f5c785" font-weight="bold">11 tokens</tspan></text>
+    <text x="412" y="165" text-anchor="end" font-size="16" fill="#adbed3">Apple M4</text>
+  </g>
+</svg>

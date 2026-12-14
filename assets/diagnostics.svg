@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="350" viewBox="0 0 800 350" role="img" aria-labelledby="title desc">
+  <title id="title">Diagnostic fields retained in 18 synthetic failures</title>
+  <desc id="desc">At a 256-byte limit per command, focus kept all required fields in 17 of 18 cases, compared with 12 for head and tail previews. Both retained all 18 at 8,192 bytes.</desc>
+  <rect width="800" height="350" rx="14" fill="#0c1522"/>
+  <g font-family="system-ui, sans-serif" font-size="20" fill="#bdcce0">
+    <path d="M72 62H736M72 132H736M72 202H736M72 272H736" stroke="#35455a"/>
+    <path d="M321 54V272" stroke="#566479" stroke-dasharray="4 5"/>
+    <g text-anchor="end">
+      <text x="54" y="69">18</text><text x="54" y="139">12</text>
+      <text x="54" y="209">6</text><text x="54" y="279">0</text>
+    </g>
+    <g fill="none" stroke-width="3.5" stroke-linejoin="round">
+      <path d="M72 272 155 260.33 238 178.67 321 132H653L736 62" stroke="#91c0fa" stroke-dasharray="8 5"/>
+      <path d="M72 237 155 85.33 238 73.67H653L736 62" stroke="#f3c17b"/>
+    </g>
+    <g fill="#91c0fa">
+      <rect x="67" y="267" width="10" height="10"/><rect x="150" y="255.33" width="10" height="10"/>
+      <rect x="233" y="173.67" width="10" height="10"/><rect x="314" y="125" width="14" height="14"/>
+      <rect x="399" y="127" width="10" height="10"/><rect x="482" y="127" width="10" height="10"/>
+      <rect x="565" y="127" width="10" height="10"/><rect x="648" y="127" width="10" height="10"/>
+      <rect x="728" y="54" width="16" height="16"/>
+    </g>
+    <g fill="#f3c17b">
+      <circle cx="72" cy="237" r="5"/><circle cx="155" cy="85.33" r="5"/>
+      <circle cx="238" cy="73.67" r="5"/><circle cx="321" cy="73.67" r="7"/>
+      <circle cx="404" cy="73.67" r="5"/><circle cx="487" cy="73.67" r="5"/>
+      <circle cx="570" cy="73.67" r="5"/><circle cx="653" cy="73.67" r="5"/>
+      <circle cx="736" cy="62" r="5" stroke="#0c1522"/>
+    </g>
+    <g font-size="23" font-weight="600">
+      <text x="321" y="41" fill="#f3c17b" text-anchor="middle">--focus · 17/18</text>
+      <text x="340" y="173" fill="#91c0fa">Preview · 12/18</text>
+    </g>
+    <g text-anchor="middle" font-size="18">
+      <text x="72" y="301">32</text><text x="155" y="301">64</text><text x="238" y="301">128</text>
+      <text x="321" y="301" fill="#edf2f9" font-weight="bold">256</text><text x="404" y="301">512</text>
+      <text x="487" y="301">1,024</text><text x="570" y="301">2,048</text>
+      <text x="653" y="301">4,096</text><text x="736" y="301">8,192</text>
+      <text x="404" y="335" font-size="21" fill="#edf2f9">--limit · bytes / command</text>
+    </g>
+  </g>
+</svg>

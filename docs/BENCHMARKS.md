@@ -1,5 +1,64 @@
 # Reproducing the numbers
 
+## Apple Silicon
+
+We tested the v4.0.0 release build at `b26d0ea` on an Apple M4 running macOS 26.5.2 arm64, with Apple Git 2.50.1 and Rust 1.94.0. The [Mac measurements](./benchmarks/macos-arm64.json) include the 11 individual wall times for each method. The table reports medians and observed ranges in milliseconds, including process startup. Each invocation used a fresh process with warm caches.
+
+| Workload | Median | Min–max | Output tokens |
+| --- | ---: | ---: | ---: |
+| Four Git queries, sequential | 55.096 | 42.359–65.970 | 5,837 |
+| Same queries, one worker | 48.989 | 41.149–80.592 | 369 |
+| Same queries, four workers | 23.014 | 18.810–30.789 | 369 |
+| 250 tests, direct Cargo | 39.514 | 37.757–47.040 | 2,134 |
+| Same tests, plain preview | 46.056 | 41.330–54.936 | 657 |
+| Same tests, diagnostic summary | 44.465 | 40.934–54.387 | 11 |
+
+Use the [fixed Git queries](#parallel-execution) at `a8cd4a9` with one warmup per method and the [250-test fixture](#how-much-output-reaches-the-agent) with two. Alternate the listed order and its reverse, starting the measured rounds in listed order. We ran Cargo offline, with learning enabled in a temporary home. Token counts use `o200k_base` in tiktoken 0.12.0 on combined stdout and stderr including headers. Timings in the headers can change the byte count. The separate JSON validation checked exit status, order, original bytes and both ends of the previews. No IDE or model was timed.
+
+The four-worker batch took 58.2% less wall time than sequential Git in this sample. The passing-test summary **added 4.951 ms**. It retained the exit code and count while dropping all 250 test names. Check the evidence you need before choosing a mode.
+
+### Diagnostic coverage
+
+We measured whether a reader could still locate a known failure. The [offline script](./benchmarks/evidence.py) uses six synthetic log formats, each with one failure at the beginning, middle or end of 5,120 bytes of progress output. All 18 processes exit 1. We verified the direct output first, then replayed the same bytes through ordinary and focused previews at nine limits. A case scores one only if **every** required field occurs in the visible text. Shortened type notation must retain the direction. Exit status is checked separately and earns no points.
+
+| Log format | Required fields | Preview at 256 B | Focus at 256 B |
+| --- | --- | ---: | ---: |
+| Rust compiler | E0308, file, line, column, actual and expected types | 2/3 | 3/3 |
+| TypeScript compiler | TS2322, file, line, column, actual and expected types | 2/3 | 3/3 |
+| pytest | Full test node ID including path | 2/3 | 3/3 |
+| Go | Test name, file and line | 2/3 | 3/3 |
+| Rust panic | Test name, file, line and column | 2/3 | 3/3 |
+| Custom reconciliation log | Row number and invalid currency value | 2/3 | 2/3 |
+| **Total** | **All required fields** | **12/18** | **17/18** |
+
+The plain preview missed every middle case. Focus recovered five, missing the custom message `row 47 | invalid currency EURR`. All entries for a given format use the same failure text. This small, constructed set tests position and format sensitivity. It does not estimate production error frequency, false positives, or how often a model would solve the problem.
+
+**Real Cargo checks on the Mac.** In a temporary crate we ran `muninn run --focus --limit 256 -- cargo check` on a function returning `"example"` where a `String` was required. It reported `E0308 src/lib.rs:2:5  &str -> String`. A separate `cargo test` with the [failing assertion fixture](../crates/muninn-cli/tests/run.rs) reported `FAIL check_discount src/lib.rs:3:5` and exit 101 but omitted the values 5 and 7. Filtering out the only test under `--flow --focus` produced `0 passed, 1 filtered`, marked the check inconclusive and skipped the next step. These checks are separate from the 18 synthetic logs.
+
+### Git output coverage
+
+The same script checks **complete lines** in the four fixed Git outputs. The direct results contain 48 commits, 86 paths, 62 diff-stat lines and 69 grep hits. Each original line counts if an identical whole line occurs in its own preview. A partially visible line earns no credit. This measures how much can be inspected verbatim. The importance of a line depends on the question.
+
+| Bytes per command | Complete lines / 265 | Output tokens including headers |
+| ---: | ---: | ---: |
+| 64 | 2 | 144 |
+| 128 | 8 | 219 |
+| 256 | 19 | 369 |
+| 512 | 44 | 656 |
+| 1,024 | 76 | 1,262 |
+| 2,048 | 143 | 2,513 |
+| 4,096 | 227 | 4,519 |
+| 8,192 | 265 | 5,893 |
+
+Each token count here comes from one separate four-worker text capture per limit. The four unwrapped commands returned 5,837 tokens. For example, at 256 bytes, the preview still shows the diff total but loses the `keep_blobs_alive` declaration at `git_store.rs:416`. A narrower `git grep` for that symbol answers the question directly.
+
+To reproduce both coverage checks, use a trusted clone with full history, Python 3.9+ and Git. The script requires only the standard library. Run it from the root and compare with [the recorded results](./benchmarks/evidence-macos.json). The three flags in each 256-byte result correspond to start, middle and end. A 1 means every required field was visible.
+
+```sh
+cargo build --release --locked --bin muninn
+python3 docs/benchmarks/evidence.py
+```
+
 ## Release benchmarks
 
 We ran two separate experiments on Windows x64 with the 4.0.0 release build. Each figure is the median of 11 warm-cache runs, including process startup. The [raw measurements](./benchmarks/windows-v4.json) include every timing, the commands, output sizes, tool versions and commit IDs.

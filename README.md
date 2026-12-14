@@ -1,82 +1,167 @@
-# Huginn & Muninn
+<h1 align="center">Huginn &amp; Muninn</h1>
 
-[简体中文](./README.zh-CN.md)
+<p align="center"><strong>Find the failing line. Remember the fix next time.</strong></p>
 
-**More commands. One turn!**\
-**Less waiting. Fewer tokens.**
+<p align="center">
+  <a href="./README.zh-CN.md">简体中文</a> ·
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-survives-a-shorter-log">Log quality</a> ·
+  <a href="#mac-benchmarks">Mac</a>
+</p>
 
-The local `muninn` CLI lets coding agents like Codex batch up to 16 commands in one tool call, in parallel by default.
+<picture>
+  <source media="(max-width: 600px)" srcset="./assets/focus-compact.svg" />
+  <img src="./assets/focus.svg" width="100%" alt="On Apple M4, muninn run --focus -- cargo test returned [1] exit=0 summary and 250 passed. Output went from 2,134 to 11 tokens." />
+</picture>
 
-What changed? Get status, unstaged changes, staged changes, and the latest commit in one call.
+**Huginn** runs independent commands in parallel and finds errors in long logs. **Muninn** remembers checks that passed and fixes worth trying again. Both are part of `muninn`, a local Rust CLI for coding agents.
+
+On our [Mac test run](#mac-benchmarks), the pass count and exit code took 11 tokens. When we deliberately broke a Rust assertion, the same mode returned the failing test and its location.
+
+```text
+[1] exit=101 summary
+FAIL check_discount src/lib.rs:3:5
+```
+
+The two-line report leaves out the expected and actual values. Use it to find the failing assertion. Read the full failure when you need to understand the mismatch.
+
+## Quick start
+
+[Download a release](https://github.com/sixlycos/huginn-muninn/releases/latest) for macOS, Linux or Windows. Verify the file against `SHA256SUMS.txt`, rename the executable to `muninn` (`muninn.exe` on Windows) and put it on your `PATH`. The Windows ZIP also includes an offline replay in `OPEN-ME.html`.
+
+```sh
+muninn demo
+```
+
+The demo times two commands and replays simulated editor events in temporary Git projects. No account, model call, resident service or IDE setup required. In your own Git root, run `muninn init` for a read-only preview of related files and suggested checks. It writes nothing and runs no project code.
+
+<details>
+<summary>Try from source or install with Cargo</summary>
+
+With Rust and Git installed, run the demo in a trusted checkout.
+
+```sh
+git clone https://github.com/sixlycos/huginn-muninn.git
+cd huginn-muninn
+cargo run -q --locked -- demo
+```
+
+To keep the CLI on your machine, run `cargo install --locked --path crates/muninn-cli --bin muninn`. For an interactive offline replay, run `muninn demo --html replay.html` with a new filename.
+
+</details>
+
+<details>
+<summary>Ask your agent for a preview before installing anything</summary>
+
+```text
+Read the Batch preview section of AGENTS.md at
+https://github.com/sixlycos/huginn-muninn
+Inspect my project read-only. Draft one muninn run command to show
+what changed here. Explain each query and what the preview might omit.
+If no independent queries fit, say so. Do not install anything,
+write files, or run the proposed batch.
+```
+
+</details>
+
+## What survives a shorter log?
+
+We placed six kinds of failure at the start, middle and end of a log. A case counted only if **every field needed to locate that failure** survived. A Rust type error, for example, needed the error code, file, line, column and both types in the right order.
+
+<p align="center">
+  <img src="./assets/diagnostics.svg" width="800" alt="At 256 bytes per command, focus kept all required fields in 17 of 18 synthetic failures. A plain preview kept them in 12. Both reached 18 at 8,192 bytes." />
+</p>
+
+At **256 bytes per command**, a plain preview kept **12/18** cases intact. `--focus` kept **17/18**. Both missed a custom error buried in the middle. These are controlled log replays. They measure which clues stay visible. An agent still has to diagnose and fix the bug. [Cases, scoring and reproduction](./docs/BENCHMARKS.md#diagnostic-coverage)
+
+**Use plain mode for data.** In four real Git queries at the same limit, just **19 of 265 lines** survived intact. One omitted line defined `keep_blobs_alive`. A missing match in a preview is inconclusive. Narrow the query or raise the limit before drawing a conclusion.
+
+## What changed in this checkout?
+
+Ask for the branch, both sides of the staging area and the latest commit in **one tool call**.
 
 ```sh
 muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
 ```
 
-| 4 Git queries | Sequential | One call |
-| --- | ---: | ---: |
-| Elapsed time | 134.8 ms | **72.4 ms** (46% less) |
-| Output tokens | 5,837 | **369** (93.7% fewer) |
+Separate independent commands with `:::`. Huginn accepts up to 16 non-interactive commands per batch, uses up to four workers by default and returns results in input order. The agent has to request the batch explicitly. For a short guide it can read on demand, use `muninn guide`.
 
-Windows x64 median of 11 warm runs on four other fixed Git queries. Command output only, not a billing claim. `--limit 256` can omit the middle. [Benchmarks](./docs/BENCHMARKS.md#release-benchmarks) · [Raw data](./docs/benchmarks/windows-v4.json)
+How much does one call help if the agent already runs commands in parallel? We timed the command above in Codex.
 
-## Ask your agent to batch your commands
+| Codex checkout | 4 sequential calls | 4 parallel calls | 1 batch |
+| --- | ---: | ---: | ---: |
+| Fresh clone | 1,595 ms | 472 ms | **435 ms** |
+| With 3 project hooks | 2,901 ms | 1,127 ms | **969 ms** |
 
-Paste this into your coding agent with nothing installed.
+All three methods took one turn. Compared with four parallel calls, the batch took **7.9%** and **14.0%** less time respectively. Each cell is the median of five scripted turns on Windows x64, including host overhead and excluding cloud inference and network time. [Method and individual runs](./docs/BENCHMARKS.md#one-tool-call-in-codex)
 
-```text
-https://github.com/sixlycos/huginn-muninn
+### Run tests only after the checks pass
 
-Follow the Batch preview guide in AGENTS.md there.
-Inspect this project read-only and draft a ready-to-review command to
-show what changed in my repo in one muninn run call.
-Explain what it runs, or say so if nothing independent fits.
-Do not install anything, write files, or run the proposed command.
+```sh
+muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
 ```
 
-## How Huginn & Muninn work
+Formatting and diff checks run together. `:then:` starts the tests only if both checks pass. With `--flow --focus`, a recognized empty test suite can also block the next group even when the process exits zero. Unknown formats may slip through. [Exit codes and skipped steps](./docs/CLI.md#run-checks)
 
-`muninn` is a native Rust CLI with two parts. **Huginn** powers `muninn run`, an explicit batch runner for non-interactive commands. Separate independent commands with `:::` for up to 16 per batch across 4 workers by default, with results returned in input order and no hook required. Hooks do not automatically combine separate agent tool calls, so the agent supplies the batch.
+## Have I fixed this before?
 
-For checks like tests, linters, or builds, `--focus` is a separate diagnostic mode that trims passing logs and keeps failure output. Never use it for data reads. In a separate 11-run sample of 250 passing Rust tests, `--focus` cut command output from 2,139 to 11 tokens (99.5% fewer) while runtime moved from 112.9 ms to 124.1 ms (+11.2 ms).
+In the demo, Rust expects a `String` and receives `&str`. In project A, adding `.to_owned()` to the flagged expression fixes the error twice, with an independent `cargo check` after each edit.
 
-<p>
-  <picture>
-    <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
-    <img src="./assets/replay.svg" alt="Two verified E0308 fixes in repo A give repo B one global hint x.to_owned()" />
-  </picture>
+<picture>
+  <source media="(max-width: 600px)" srcset="./assets/replay-compact.svg" />
+  <img src="./assets/replay.svg" width="100%" alt="Two verified corrections in A lead to one history hint in B for E0308 with the same type mismatch." />
+</picture>
+
+When a compatible project B hits the same error **and type pair**, Muninn can add one line to the diagnostic. Change the expected type to `i32` and that suggestion disappears. The hint is a lead to verify in B. It never applies the edit.
+
+| To find… | Run |
+| --- | --- |
+| Previous fixes for a compiler error | `muninn recall --auto E0308` |
+| Unfinished work in this checkout | `muninn status --short` |
+| Callers of a module in this repo | `muninn brief crates/muninn-cli/src/memory.rs` |
+
+## Mac benchmarks
+
+On an Apple M4, parallel Git queries saved time. For an already fast test suite, the benefit was a smaller result.
+
+| Workload | Direct | With Huginn |
+| --- | ---: | ---: |
+| Four fixed Git queries, elapsed | 55.1 ms | **23.0 ms** |
+| Git output, tokens | 5,837 | **369** |
+| 250 passing Rust tests, elapsed | **39.5 ms** | 44.5 ms |
+| Test output, tokens | 2,134 | **11** |
+
+Medians of 11 warm runs per method on macOS 26.5.2, including process startup. Git compared sequential execution with four workers and `--limit 256` on [four longer queries](./docs/BENCHMARKS.md#parallel-execution). Tests compared `cargo test` with `--focus`. Token counts include command output and headers only. They do not predict your bill. [Ranges and reproduction](./docs/BENCHMARKS.md#apple-silicon) · [Raw measurements](./docs/benchmarks/macos-arm64.json)
+
+### How much Git output fits?
+
+<p align="center">
+  <img src="./assets/git-preview.svg" width="780" alt="Four Git queries. Full output was 5,837 tokens. At 256 bytes per command the preview was 369 tokens, at 2,048 it was 2,513, and at 8,192 it was 5,893 including headers." />
 </p>
 
-**Muninn** remembers verified commands and compiler fixes locally. After two verified `E0308` (`&str -> String`) fixes in repo **A**, compatible repo **B** gets one short clue (`x.to_owned()`). Different types stay silent.
+`--limit` sets a byte budget **per command**. Start small for an overview. A preview keeps the beginning and end, so a match in the middle can vanish. For an exact answer, narrow the query or raise the limit. At 8,192 bytes all four results fit and the headers pushed the total slightly above direct Git. [Line counts at all eight limits](./docs/BENCHMARKS.md#git-output-coverage)
 
-- **Multi-step flows and local recall.** Gate dependent steps with `--flow --focus` and `:then:`. It stops on failure or recognized zero-test runs while keeping diagnostics, though unknown output formats may not be recognized. Use `muninn recall --auto` for verified commands and fixes, `muninn status --short` for session handoffs, and `muninn brief` for module callers. [CLI](./docs/CLI.md)
-- **Opt-in Codex workflow.** Enable `muninn init --codex-workflow`, review `/hooks`, and open a new Codex session if needed. Run `muninn receipt` anytime for the last recorded Codex task receipt. [Setup](./docs/ADE_SETUP.md#openai-codex)
-- **After-edit Rust/Cargo tests.** Automatic after-edit runs apply only to explicitly approved Rust/Cargo tests in a trusted worktree. `muninn auto list` is read-only. Run one trial with `muninn auto try SOURCE` (such as `crates/muninn-cli/src/memory.rs`), approve that file for this worktree with `muninn auto enable SOURCE`, and inspect runs with `muninn auto receipt`. In one [Codex run on this repo](./docs/BENCHMARKS.md#codex-after-edit-example), `memory.rs` and `learning.rs` co-changed in 8 of 11 commits, and after approving that Cargo test, 2 rapid edits merged into 1 background run and passed all 25 tests. [After-edit limits](./docs/CLI.md#after-edit-tests)
+## What stays local?
 
-## Try, install, and preview
+Muninn learns supported commands from `muninn run` and enabled hooks. By default, compatible projects on this machine can share confirmed commands and repair hints. Shared automatic records omit source code, paths and raw logs. Hooks can pass a matching hint to the active agent and its model.
 
-Try the simulated demo in a trusted Rust checkout (add `--html target/replay.html` for an offline page). On Windows without Rust, download `muninn-windows-x86_64.zip` from the [latest release](https://github.com/sixlycos/huginn-muninn/releases/latest), verify `SHA256SUMS.txt`, unzip, and open `OPEN-ME.html`.
+- **Limit learning.** Set `MUNINN_LEARN=project` for one repository or `MUNINN_LEARN=off` to disable automatic learning and recall.
+- **Review every command.** Each program runs with your privileges, without a sandbox or built-in timeout. Summaries can omit details and expose sensitive output.
+- **Choose hooks separately.** The [Codex project workflow](./docs/ADE_SETUP.md#openai-codex) adds checks and `muninn receipt`. Full recording adds overwrite checks and undo snapshots. Avoid overlapping handlers. [Claude Code, Codex, Antigravity and Orca setup](./docs/ADE_SETUP.md)
 
-```sh
-cargo run -q --locked -- demo
-```
+<details>
+<summary>Run a Cargo test after an approved file edit</summary>
 
-For Windows, macOS, or Linux binaries, grab the matching file from the [latest release](https://github.com/sixlycos/huginn-muninn/releases/latest), verify `SHA256SUMS.txt`, rename a standalone binary to `muninn` (or `muninn.exe`), and put it on `PATH`. Or install from a trusted checkout with Cargo.
+To opt in to the Codex project workflow, run `muninn init --codex-workflow` and review the handlers in `/hooks`. Avoid adding them to a worktree with overlapping full recording hooks.
 
-```sh
-cargo install --locked --path crates/muninn-cli --bin muninn
-```
+In a trusted worktree with an active edit hook, use `muninn auto list` to review candidates. Replace `SOURCE` with a listed path. A passing `muninn auto try SOURCE` is a one-time trial. Only `muninn auto enable SOURCE` approves future runs for that pair. Ordinary editor saves do not trigger them.
 
-Once `muninn` is on `PATH`, run plain `muninn init` at any Git root for a read-only preview of recent Git co-changes, GitHub Actions, and manifests. It writes zero files and runs zero project code.
+In [one Codex example](./docs/BENCHMARKS.md#codex-after-edit-example), two quick patches shared one background run and all 25 tests passed. Use `muninn auto receipt` to see what actually ran, `MUNINN_AUTO=off` to pause new triggers and `muninn auto revoke SOURCE` to remove the grant. Removing hooks with `muninn uninstall --codex-workflow` is a separate step. [After-edit tests](./docs/CLI.md#after-edit-tests)
 
-## Permissions and controls
+</details>
 
-- **No resident daemon or model calls.** Approved after-edit tests can start a short-lived background worker, with no always-on daemon, MCP server, account, or model calls. Enabled hooks can still pass short local hints to your active AI.
-- **User privileges and narrow triggers.** Commands, tests, and build scripts run with your current user privileges and no sandbox, so review every suggested command first. `muninn auto try SOURCE` grants no ongoing permission. Only successful local patches through an active edit hook trigger approved tests, while ordinary editor saves stay ignored.
-- **Learning scope and trigger pause.** `MUNINN_LEARN=project` limits automatic learning to the current repo, `MUNINN_LEARN=off` turns off automatic learning and recall, and `MUNINN_AUTO=off` pauses only new after-edit triggers.
-- **Separate revoke and uninstall.** Revoke one file with `muninn auto revoke SOURCE`, and remove hooks separately with `muninn uninstall --codex-workflow`.
-- **Local storage and undo.** Data stays on disk with no source code or paths in shared clues. `--codex-workflow` saves no undo snapshots, while full hooks (`--claude`, `--codex`, `--antigravity`) add overwrite guards and explicit `muninn undo`. [Security](./SECURITY.md)
+<p align="center">
+  <a href="#quick-start"><img src="./assets/hero.webp" width="270" alt="The two ravens, Huginn and Muninn. Back to quick start." /></a>
+</p>
 
----
-
-[CLI](./docs/CLI.md) · [Setup](./docs/ADE_SETUP.md) · [Benchmarks](./docs/BENCHMARKS.md#release-benchmarks) · [Security](./SECURITY.md) · [Agent skill](./skills/muninn/SKILL.md) · [Agents](./AGENTS.md) · [Architecture](./ARCHITECTURE.md) · [Contributing](./CONTRIBUTING.md) · [MIT](./LICENSE)
+[CLI reference](./docs/CLI.md) · [Security](./SECURITY.md) · [Benchmarks](./docs/BENCHMARKS.md) · [Agent skill](./skills/muninn/SKILL.md) · [Agent guide](./AGENTS.md) · [Architecture](./ARCHITECTURE.md) · [Contributing](./CONTRIBUTING.md) · [MIT](./LICENSE)
