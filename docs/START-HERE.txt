@@ -1,4 +1,6 @@
 Huginn & Muninn  /  Windows x64
+More commands. One turn!  Less waiting. Fewer tokens.
+一轮对话，多条命令！少等结果，少用 Token。
 
 双击 OPEN-ME.html，切换项目，看看雾尼什么时候会提示，什么时候保持安静。
 Open OPEN-ME.html to replay a fix across projects. The example works offline.
@@ -12,10 +14,12 @@ In PowerShell, try these from the extracted folder. No installation needed.
 让 Agent 先运行 muninn guide，再按需验证。将 muninn.exe 放到 PATH 即可。
 Put muninn.exe on PATH and ask your agent to run muninn guide once.
 
-在 Git 仓库根目录按需执行。::: 只连接互不依赖的命令。
-Run from a Git root. Separate independent commands with :::.
+在 Git 仓库根目录，一次调用最多运行 16 条命令，默认 4 路并行。
+Batch up to 16 commands in one call at the Git root. The default is 4 workers.
+用 ::: 连接已获授权的独立命令。每条命令的输出只展示首尾预览。
+Join independent, authorized commands with :::. Long results show the start and end.
 
-    muninn run --limit 256 -- git status -sb ::: git diff --stat
+    muninn run --limit 256 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
     muninn status --short
     muninn recall --auto
     muninn recall --html project.html

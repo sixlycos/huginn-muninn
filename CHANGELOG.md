@@ -3,6 +3,7 @@
 ## [4.0.0] - 2026-12-14
 
 - The executable is now `muninn`. Source builds still include the transitional `cm` alias in 4.0. Update scripts before 4.1. The standalone release downloads use the new name.
+- Huginn runs up to 16 independent commands in one `muninn run` call. Separate them with `:::`. Four workers run by default. Results keep their original order and `--limit` bounds each output preview.
 - `muninn init` previews related files, tests and CI checks from existing Git history and manifests. The preview runs no project code and writes no files.
 - `muninn auto list` shows the evidence for a related Cargo test. Run it once with `auto try`, approve it with `auto enable` and stop it with `auto revoke`. Approvals are local to one worktree.
 - `muninn auto receipt` reports recorded Cargo runs, merged edits, reused passes and pending checks. Fast edits to the same test share a 500 ms quiet period.

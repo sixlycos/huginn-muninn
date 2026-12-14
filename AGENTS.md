@@ -2,6 +2,12 @@
 
 One native Rust CLI. Read [the short skill](./skills/muninn/SKILL.md) or run `muninn guide`. Use the checkout's binary when testing changes. An installed `muninn` or legacy `cm` may be older.
 
+## Batch preview
+
+When someone asks for a batch preview, use only permitted reads of **their project**. Pick one question the batch can answer, such as what changed since the last commit or where a symbol is used. Do not install tools, change files or hooks, upload data or run the proposed commands.
+
+Suggest one copyable `muninn run --limit 256 -- … ::: …` with independent, non-interactive reads. Use real paths and available tools. Explain what each command contributes and what a shortened result might omit. Keep dependent steps separate. Reserve `--focus` for diagnostics, as it can hide successful data reads. If there is no useful pair, say so. Stop at the proposal. Each command needs its own authorization before execution.
+
 ## Try this checkout
 
 ```sh

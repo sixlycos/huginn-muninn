@@ -1,0 +1,44 @@
+{
+  "commit": "0c8a3e975cb92811441c252197ac5bd6b824da49",
+  "platform": "Windows x86_64",
+  "host": "Codex desktop app-server 0.177.4",
+  "driver": "Scripted local Responses service, real tool calls and Cargo",
+  "source": "crates/muninn-cli/src/memory.rs",
+  "foreground": {
+    "command": "cargo test -p muninn-cli --test learning",
+    "exit": 0,
+    "output_bytes": 0
+  },
+  "after_edit": {
+    "command": "cargo test -p muninn-cli --test learning",
+    "source_changes": 2,
+    "outcome": "passed",
+    "tests_passed": 25
+  },
+  "turn": {
+    "checks": {
+      "passed": 1,
+      "failed": 0,
+      "inconclusive": 0,
+      "hidden_bytes": 2414,
+      "hints": 0
+    },
+    "auto": {
+      "source_changes": 2,
+      "merged": 1,
+      "runs": 1,
+      "passed": 1,
+      "failed": 0,
+      "reused": 0,
+      "superseded": 0,
+      "revoked": 0,
+      "unfinished": 0,
+      "queued": 0,
+      "unverified": 0
+    }
+  },
+  "host_message": "Huginn & Muninn · 1 check passed · 2414 B of successful output hidden · 1 auto run passed · 1 change merged",
+  "receipt_in_model_input": false,
+  "subsequent_idle_turn_silent": true,
+  "source_restored": true
+}

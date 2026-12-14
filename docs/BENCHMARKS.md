@@ -1,8 +1,42 @@
 # Reproducing the numbers
 
+## Release benchmarks
+
+We ran two separate experiments on Windows x64 with the 4.0.0 release build. Each figure is the median of 11 warm-cache runs, including process startup. The [raw measurements](./benchmarks/windows-v4.json) include every timing, the commands, output sizes, tool versions and commit IDs.
+
+| Workload | Direct | Muninn | Difference |
+| --- | ---: | ---: | ---: |
+| Four independent Git queries, sequential vs. four workers | 134.775 ms | 72.427 ms | 46.3% less time |
+| The same four queries, full output vs. 256-byte previews | 5,837 tokens | 369 tokens | 93.7% fewer tokens |
+| 250 passing Rust tests, output tokens | 2,139 | 11 | 99.5% fewer tokens |
+| The same 250 tests, wall time | 112.896 ms | 124.110 ms | 11.214 ms longer |
+
+**Repeat run.** After updating the bundled guide and package description at `e082e95`, we repeated the same protocol. The four queries took 121.478 ms sequentially and 68.183 ms in parallel. The 250 tests took 103.658 ms directly and 111.668 ms with `--focus`. Output sizes and token counts matched the first run in all six variants. Both sets of timings are in the [raw data](./benchmarks/windows-v4.json).
+
+**Where the speedup came from.** The same four Git queries took 145.170 ms with one worker. Running independent processes together saved time. Use the [fixed Git commands](#parallel-execution) below, warm each variant once, then alternate the order of the direct, one-worker and four-worker runs. Check each exit code, the original byte counts and the start and end of each preview. We measured local process time. Model and network latency are outside this comparison.
+
+**What the token count covers.** We counted stdout and stderr with `o200k_base`, including CLI headers. For Git, we compared 18,691 bytes of complete output with a 1,152-byte preview. The 256-byte allowance per command discards the middle of long results. Narrow the query or raise the limit when a preview leaves a question open. For the [separate test fixture](#how-much-output-reaches-the-agent), `--focus` kept the exit status and pass count, omitting individual test names and build logs. The measurement excludes tool protocol framing, prompts, model processing and billing.
+
+## Codex after-edit example
+
+In one controlled turn on [this checkout at `0c8a3e9`](https://github.com/sixlycos/huginn-muninn/commit/0c8a3e975cb92811441c252197ac5bd6b824da49), two rapid edits triggered **one background run with 25 tests passing**. We used Codex desktop app-server 0.177.4 on Windows x64 with a temporary Codex profile. A local scripted Responses service requested the tools. The project hooks, worktree, Muninn approval and Cargo runs were real.
+
+| What happened | What we measured |
+| --- | --- |
+| `muninn init` inspected Git history | Of 11 recent commits touching `memory.rs`, 8 also touched `learning.rs` |
+| Codex requested a separate foreground check | Exit 0, 2,414 bytes of successful output withheld, 0 bytes of command output returned |
+| Two `apply_patch` calls added and removed a comment on the approved source | 2 changes, 1 merged, 1 background Cargo run, 25 passing tests, 0 reused passes |
+| The turn ended after verification | One host receipt, no receipt in model input, no repeated message in the idle turn that followed |
+
+The [recorded counters](./benchmarks/codex-after-edit.json) cover that turn. The foreground check and the background run each executed `cargo test -p muninn-cli --test learning`. The trial was separate. Hidden bytes measure command output only. Timing, compiler messages and the number of tests can vary.
+
+To repeat the check, use a trusted clone with history and cached Cargo dependencies. Review the [three project hooks](./ADE_SETUP.md#openai-codex), then trial and separately approve `crates/muninn-cli/src/memory.rs` using the [after-edit commands](./CLI.md#after-edit-tests). Start with no reusable pass. In a fresh Codex session, request the foreground check and two successful local patches less than 500 ms apart. Wait for `muninn auto status` to settle before ending the turn. Compare `muninn receipt --json` with the latest batch in `muninn auto receipt --json`. A slower second edit may start another run. Revoke the trial or approval after the experiment.
+
+## Earlier measurements
+
 The original samples below use the release binary built from `f1e85a6` on Windows x86_64 with Rust 1.94.1 and Git 2.44.0. Each measurement starts a new process. Times include startup. We alternate the order after warmup and report the median. [Machine-readable results](./benchmarks/windows-x86_64.json) include p95 or range and sample counts. The edit hook comparison at the end uses a separate protocol.
 
-## Parallel execution
+### Parallel execution
 
 Four independent Git queries read the same commit every time. After one warmup and 11 measured runs, sequential Git took **127.19 ms**, the runner with one worker took **136.04 ms**, and four workers took **70.50 ms**. The 256-byte allowance per child reduced the combined result from 5,837 to 369 tokens. The JSON check compared exit codes, order, original output lengths and both ends of each preview.
 
@@ -12,7 +46,7 @@ muninn run --jobs 4 --limit 256 -- git log -50 --oneline a8cd4a9 ::: git ls-tree
 
 Run from a checkout with history. Repeat with `--jobs 1` and time the four Git commands separately. A single command can take longer through the wrapper.
 
-## How much output reaches the agent
+### How much output reaches the agent
 
 We generated a small Rust crate with 250 passing unit tests. Cargo ran offline with a warm cache. Automatic learning was enabled in an isolated home. Each variant ran twice to warm up and 11 more times for measurement.
 

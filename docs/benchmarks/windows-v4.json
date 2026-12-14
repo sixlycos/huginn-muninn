@@ -1,0 +1,101 @@
+{
+  "version": "4.0.0",
+  "checkout": "0c8a3e975cb92811441c252197ac5bd6b824da49",
+  "build_commit": "8184b4f4a1692c8f6f6070c8f394cf7ed9f40384",
+  "platform": "Windows x86_64",
+  "rust": "rustc 1.94.1 (e408947bf 2026-03-25)",
+  "git": "git version 2.44.0.windows.1",
+  "tokenizer": "o200k_base",
+  "tiktoken": "0.7.0",
+  "sample_count": 11,
+  "scope": "Warm cache, fresh process per invocation. Wall time includes startup. Tokens cover stdout and stderr, including CLI headers.",
+  "git_queries": {
+    "commands": [
+      ["git", "log", "-50", "--oneline", "a8cd4a9"],
+      ["git", "ls-tree", "-r", "--name-only", "a8cd4a9"],
+      [
+        "git",
+        "diff",
+        "--stat",
+        "a8cd4a9~10",
+        "a8cd4a9"
+      ],
+      ["git", "grep", "-n", "pub fn", "a8cd4a9", "--", "crates/muninn-recorder/src"]
+    ],
+    "warmups": 1,
+    "limit_bytes_per_child": 256,
+    "direct": {
+      "median_ms": 134.775,
+      "output_bytes": 18691,
+      "output_tokens": 5837,
+      "wall_ms": [137.487, 134.27, 134.583, 142.978, 139.59, 135.261, 134.775, 142.731, 129.944, 129.715, 128.814]
+    },
+    "jobs1": {
+      "median_ms": 145.17,
+      "output_bytes": 1152,
+      "output_tokens": 369,
+      "wall_ms": [151.083, 138.621, 148.843, 143.026, 150.83, 145.876, 137.897, 161.523, 145.17, 138.617, 138.959]
+    },
+    "jobs4": {
+      "median_ms": 72.427,
+      "output_bytes": 1152,
+      "output_tokens": 369,
+      "wall_ms": [74.522, 69.412, 80.691, 70.735, 69.195, 72.466, 72.427, 72.187, 79.92, 73.187, 70.89]
+    }
+  },
+  "passing_tests": {
+    "count": 250,
+    "warmups": 2,
+    "focus_text": "[1] exit=0 summary\n250 passed",
+    "raw": {
+      "median_ms": 112.896,
+      "output_bytes": 6907,
+      "output_tokens": 2139,
+      "wall_ms": [125.577, 119.915, 114.689, 115.779, 109.528, 113.805, 109.564, 110.727, 112.366, 112.896, 110.145]
+    },
+    "normal": {
+      "median_ms": 120.185,
+      "output_bytes": 2088,
+      "output_tokens": 660,
+      "wall_ms": [153.387, 120.185, 125.129, 119.722, 116.135, 126.492, 118.671, 118.525, 124.664, 123.693, 117.106]
+    },
+    "focus": {
+      "median_ms": 124.11,
+      "output_bytes": 30,
+      "output_tokens": 11,
+      "wall_ms": [124.11, 120.082, 123.042, 135.057, 127.425, 126.783, 121.857, 126.33, 122.629, 123.372, 133.939]
+    }
+  },
+  "repeat": {
+    "build_commit": "e082e952ec9bc08d0735e68511ce66a681492d62",
+    "scope": "Same commands, environment, warmups and sample counts as above. All output byte and token counts matched the first run.",
+    "git_queries": {
+      "direct": {
+        "median_ms": 121.478,
+        "wall_ms": [123.836, 128.683, 123.666, 122.939, 120.938, 121.261, 121.478, 125.324, 121.293, 120.586, 119.991]
+      },
+      "jobs1": {
+        "median_ms": 130.478,
+        "wall_ms": [129.586, 131.197, 130.401, 130.676, 130.074, 142.255, 130.193, 140.268, 130.989, 128.61, 130.478]
+      },
+      "jobs4": {
+        "median_ms": 68.183,
+        "wall_ms": [60.986, 71.076, 68.183, 67.578, 63.237, 80.452, 67.296, 73.001, 67.099, 68.979, 68.496]
+      }
+    },
+    "passing_tests": {
+      "raw": {
+        "median_ms": 103.658,
+        "wall_ms": [103.658, 104.449, 101.912, 102.037, 102.1, 102.078, 115.251, 123.616, 116.539, 103.627, 121.46]
+      },
+      "normal": {
+        "median_ms": 110.708,
+        "wall_ms": [111.33, 109.3, 110.708, 109.161, 109.004, 109.803, 118.537, 114.911, 113.873, 109.431, 126.732]
+      },
+      "focus": {
+        "median_ms": 111.668,
+        "wall_ms": [117.085, 109.759, 111.668, 110.737, 110.981, 112.343, 112.466, 110.499, 109.916, 113.975, 128.666]
+      }
+    }
+  }
+}

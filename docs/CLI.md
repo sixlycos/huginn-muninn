@@ -2,6 +2,29 @@
 
 See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SETUP.md), [中文调用协议](../playbooks/code-mode.md) and [local storage model](../SECURITY.md). Commands below describe this checkout. Check `muninn --help` on older binaries.
 
+## Run commands
+
+Send one explicit batch to Huginn in a single tool call. The runner works without hooks. It returns results in input order. It cannot combine calls the agent has already made.
+
+```sh
+muninn run --jobs 4 --limit 256 --json -- git status -sb ::: git diff --stat
+```
+
+- Pass each argument separately. A standalone `:::` separates independent commands. With `--flow`, a standalone `:then:` starts a group only if its predecessor passed. Commands already running in a group finish. Without `--flow`, `:then:` is an ordinary argument.
+- One batch accepts 1–16 programs, with 1–16 workers and a default of 4. The CLI validates batch syntax before launch. Children inherit the caller's environment, permissions and working directory. No interactive stdin or built-in timeout. Authorize each command separately.
+- `--limit` accepts 1–65,536 UTF-8 bytes per program across both output streams. Metadata and JSON escaping cost extra. Normal previews keep the head and tail within 2,048 bytes by default. Use normal mode for data.
+- `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
+
+### Run checks
+
+```sh
+muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
+```
+
+- `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
+- `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
+- The first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
+
 ## Try it
 
 | Command | Result |
@@ -64,21 +87,6 @@ The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at
 | `auto` | Batch counters from the worktree receipt, restricted to the same session and turn. `queued` counts distinct commands waiting to start, `unfinished` counts started batches with no recorded outcome and `unverified` counts queued sources that could not proceed |
 
 The snapshot reflects the moment the turn ended. A background test can finish later. Use `muninn auto status` for its current result. If a batch combines edits from several turns, only the worktree report takes credit. Successful checks are still quiet if storage is unavailable, and an unwritten result contributes no count.
-
-## Run checks
-
-```sh
-muninn run --jobs 4 --limit 256 --json -- git status -sb ::: git diff --stat
-muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
-```
-
-- Pass each argument separately. A standalone `:::` separates independent commands. With `--flow`, a standalone `:then:` starts a group only if its predecessor passed. Commands already running in a group finish. Without `--flow`, `:then:` is an ordinary argument.
-- One batch accepts 1–16 programs, with 1–16 workers and a default of 4. The CLI validates batch syntax before launch. Children inherit the caller's environment, permissions and working directory. No interactive stdin or built-in timeout. Authorize each command separately.
-- `--limit` accepts 1–65,536 UTF-8 bytes per program across both output streams. Metadata and JSON escaping cost extra. Normal previews keep the head and tail within 2,048 bytes by default. Use normal mode for data.
-- `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
-- `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
-- `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
-- The first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
 
 ## Recall
 
