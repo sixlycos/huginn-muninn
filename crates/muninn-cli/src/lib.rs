@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod causal_cmd;
 mod diagnostic;
 mod handoff;
 mod hook;
 mod init;
+mod kernel;
 mod memory;
 mod runner;
 mod status;
+mod verify;
 
 use std::env;
 use std::fs;
@@ -53,6 +56,12 @@ fn print_help() {
 USAGE:
   muninn <command> [options]
 
+CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + EPHEMERAL MICRO-KERNEL):
+  muninn slice [TARGET] [--budget TOKENS] [--json]   5-layer causal slice (focal + types + callers + twins + verifiers)
+  muninn verify [FILES...] [--fast] [--json]         Affected-cone verification, Merkle cache & green-baseline diff
+  muninn contract [list|check|twin|invariant|export] Dual-layer declarative repo contracts & counterfactual immunity
+  muninn kernel [status|stop] [--json]               On-demand workspace micro-kernel (auto-exits to 0 MB after idle)
+
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn guide                             Print the portable agent skill
   muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
@@ -94,7 +103,7 @@ RULES, LANGUAGES & BRANCH PIN:
     );
 }
 
-fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
+fn collect_git_dirty_files_internal(repo_root: &Path, include_deleted: bool) -> Vec<String> {
     let Ok(out) = Command::new("git")
         .args([
             "-C",
@@ -116,25 +125,40 @@ fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
             continue;
         }
         let code = &line[..2];
-        if code.contains('D') {
+        if !include_deleted && code.contains('D') {
             continue;
         }
         let raw_rel = line[3..].trim();
-        let rel = raw_rel
-            .rsplit_once(" -> ")
-            .map(|(_, r)| r)
-            .unwrap_or(raw_rel)
-            .trim_matches('"')
-            .replace('\\', "/");
-        if !rel.starts_with(".muninn/")
-            && !rel.starts_with(".cm/")
-            && !rel.starts_with(".raven/")
-            && !rel.is_empty()
-        {
-            files.push(rel);
+        let candidates: Vec<&str> = if let Some((old_p, new_p)) = raw_rel.rsplit_once(" -> ") {
+            if include_deleted {
+                vec![old_p, new_p]
+            } else {
+                vec![new_p]
+            }
+        } else {
+            vec![raw_rel]
+        };
+        for cand in candidates {
+            let rel = cand.trim_matches('"').replace('\\', "/");
+            if !rel.starts_with(".muninn/")
+                && !rel.starts_with(".cm/")
+                && !rel.starts_with(".raven/")
+                && !rel.is_empty()
+                && !files.contains(&rel)
+            {
+                files.push(rel);
+            }
         }
     }
     files
+}
+
+fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
+    collect_git_dirty_files_internal(repo_root, false)
+}
+
+fn collect_git_dirty_files_including_deleted(repo_root: &Path) -> Vec<String> {
+    collect_git_dirty_files_internal(repo_root, true)
 }
 
 struct CheckExecutionResult {
@@ -326,6 +350,19 @@ fn run() -> Result<i32> {
     let rest = &args[1..];
 
     match sub {
+        "slice" => {
+            let dirty = collect_git_dirty_files_including_deleted(&ws_root);
+            causal_cmd::handle_slice(&ws_root, git_repo.as_ref(), &dirty, rest)
+        }
+        "verify" => {
+            let dirty = collect_git_dirty_files_including_deleted(&ws_root);
+            causal_cmd::handle_verify(&ws_root, git_repo.as_ref(), &dirty, rest)
+        }
+        "contract" => {
+            let dirty = collect_git_dirty_files_including_deleted(&ws_root);
+            causal_cmd::handle_contract(&ws_root, git_repo.as_ref(), &dirty, rest)
+        }
+        "kernel" => causal_cmd::handle_kernel(&ws_root, git_repo.as_ref(), rest),
         "receipt" => {
             ensure!(
                 rest.is_empty() || rest == ["--json"],

@@ -1,0 +1,571 @@
+#![forbid(unsafe_code)]
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, ensure, Context, Result};
+use muninn_polyglot::causal::{format_causal_slice_human, CausalWorkspaceGraph};
+use muninn_recorder::cochange::load_or_update_cochange;
+use muninn_recorder::git_store::{read_head_and_branch, GitRepoPaths};
+use muninn_rules::contract::{
+    evaluate_contracts, InvariantContract, PrivateImmunityStore, SharedContractManifest,
+    SHARED_CONTRACTS_REL_PATH,
+};
+use serde_json::json;
+
+use crate::kernel::{
+    compute_slice_in_memory, configured_idle_ms, inspect_kernel_status, query_or_spawn_kernel,
+    serve_forever_until_idle, stop_kernel, KernelOp, KernelResponse,
+};
+use crate::verify::{execute_verify, format_verify_report_human, read_saved_log};
+
+pub fn handle_slice(
+    ws_root: &Path,
+    repo: Option<&GitRepoPaths>,
+    dirty_files: &[String],
+    args: &[String],
+) -> Result<i32> {
+    let mut as_json = false;
+    let mut no_kernel = false;
+    let mut budget = 650usize;
+    let mut target_parts = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--no-kernel" => {
+                no_kernel = true;
+                i += 1;
+            }
+            "--budget" => {
+                let val = args
+                    .get(i + 1)
+                    .context("Usage: muninn slice [TARGET] [--budget TOKENS] [--json]")?;
+                budget = val
+                    .parse::<usize>()
+                    .context("`--budget` must be an integer token count (120..=8192)")?;
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                bail!("Unknown slice flag `{flag}`. Usage: muninn slice [TARGET] [--budget TOKENS] [--json]");
+            }
+            other => {
+                target_parts.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    let target = (!target_parts.is_empty()).then(|| target_parts.join(" "));
+
+    let report = if !no_kernel {
+        repo.and_then(|r| {
+            match query_or_spawn_kernel(
+                ws_root,
+                r,
+                KernelOp::Slice {
+                    target: target.clone(),
+                    dirty_files: dirty_files.to_vec(),
+                    budget,
+                },
+            ) {
+                Some(KernelResponse::Slice(rep)) => Some(*rep),
+                _ => None,
+            }
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        let mut graph =
+            CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
+        let cochange = repo.map(load_or_update_cochange);
+        compute_slice_in_memory(
+            ws_root,
+            repo,
+            &mut graph,
+            cochange.as_ref(),
+            target.as_deref(),
+            dirty_files,
+            budget,
+        )
+    });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", format_causal_slice_human(&report));
+    }
+    Ok(0)
+}
+
+pub fn handle_verify(
+    ws_root: &Path,
+    repo: Option<&GitRepoPaths>,
+    dirty_files: &[String],
+    args: &[String],
+) -> Result<i32> {
+    let mut as_json = false;
+    let mut fast_only = false;
+    let mut no_cache = false;
+    let mut timeout_ms: Option<u64> = None;
+    let mut log_id: Option<String> = None;
+    let mut log_lines: Option<String> = None;
+    let mut targets = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--fast" => {
+                fast_only = true;
+                i += 1;
+            }
+            "--no-cache" => {
+                no_cache = true;
+                i += 1;
+            }
+            "--timeout-ms" => {
+                let v = args
+                    .get(i + 1)
+                    .context("Usage: muninn verify [--timeout-ms MS]")?;
+                timeout_ms = Some(
+                    v.parse::<u64>()
+                        .context("`--timeout-ms` must be milliseconds")?,
+                );
+                i += 2;
+            }
+            "--log" => {
+                log_id = Some(
+                    args.get(i + 1)
+                        .context("Usage: muninn verify --log <HANDLE> [--lines START:END]")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            "--lines" => {
+                log_lines = Some(
+                    args.get(i + 1)
+                        .context("Usage: muninn verify --log <HANDLE> --lines START:END")?
+                        .clone(),
+                );
+                i += 2;
+            }
+            flag if flag.starts_with('-') => {
+                bail!("Unknown verify flag `{flag}`. Usage: muninn verify [FILES...] [--fast] [--no-cache] [--json]");
+            }
+            file => {
+                targets.push(file.to_string());
+                i += 1;
+            }
+        }
+    }
+
+    if let Some(lid) = log_id {
+        let r = repo.context("Saved verification logs require a Git worktree")?;
+        let text = read_saved_log(&r.git_dir, &lid, log_lines.as_deref())?;
+        println!("{text}");
+        return Ok(0);
+    }
+
+    let mut graph =
+        CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
+    let rep = execute_verify(
+        ws_root,
+        repo,
+        &mut graph,
+        &targets,
+        dirty_files,
+        fast_only,
+        no_cache,
+        timeout_ms,
+    )?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else {
+        println!("{}", format_verify_report_human(&rep));
+    }
+    Ok(if rep.ok { 0 } else { 1 })
+}
+
+pub fn handle_contract(
+    ws_root: &Path,
+    repo: Option<&GitRepoPaths>,
+    dirty_files: &[String],
+    args: &[String],
+) -> Result<i32> {
+    let as_json = args.iter().any(|a| a == "--json");
+    let shared_flag = args.iter().any(|a| a == "--shared");
+    let sub = args
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.starts_with('-'))
+        .unwrap_or("list");
+
+    match sub {
+        "list" => {
+            let shared = SharedContractManifest::load(ws_root)?;
+            let mut private = repo
+                .map(|r| PrivateImmunityStore::load(&r.git_dir))
+                .unwrap_or_default();
+            let graph =
+                CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
+            let cur_head = repo.and_then(|r| read_head_and_branch(r).0);
+            if private.reconcile_with_graph(&graph, ws_root, cur_head.as_deref()) {
+                if let Some(r) = repo {
+                    let _ = private.save(&r.git_dir);
+                }
+            }
+            let active_ab: Vec<_> = private.antibodies.iter().filter(|a| !a.retired).collect();
+            let retired_count = private.antibodies.iter().filter(|a| a.retired).count();
+
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "shared_path": SHARED_CONTRACTS_REL_PATH,
+                        "shared": shared,
+                        "private_active_antibodies": active_ab,
+                        "private_auto_retired_count": retired_count,
+                    }))?
+                );
+            } else {
+                println!(
+                    "muninn Contracts · shared ({SHARED_CONTRACTS_REL_PATH}): {} twin(s), {} invariant(s), {} verifier(s) | local antibodies: {} active ({} auto-retired by refactor)",
+                    shared.twins.len(),
+                    shared.invariants.len(),
+                    shared.verifiers.len(),
+                    active_ab.len(),
+                    retired_count
+                );
+                for tw in &shared.twins {
+                    println!(
+                        "  [shared twin] `{}` <-> [{}] — {}",
+                        tw.anchor,
+                        tw.sync.join(", "),
+                        tw.reason
+                    );
+                }
+                for inv in &shared.invariants {
+                    println!(
+                        "  [shared invariant · {}] `{}` ({}) — {}",
+                        inv.severity, inv.id, inv.anchor, inv.reason
+                    );
+                }
+                for ab in active_ab {
+                    println!(
+                        "  [local {} · hits={}] `{}` — {}",
+                        ab.category.as_str(),
+                        ab.hit_count,
+                        ab.anchor_file,
+                        ab.summary
+                    );
+                }
+            }
+            Ok(0)
+        }
+
+        "check" => {
+            let explicit: Vec<String> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .cloned()
+                .collect();
+            let check_files = if explicit.is_empty() {
+                dirty_files.to_vec()
+            } else {
+                explicit
+            };
+
+            let findings = repo
+                .and_then(|r| {
+                    match query_or_spawn_kernel(
+                        ws_root,
+                        r,
+                        KernelOp::ContractCheck {
+                            dirty_files: check_files.clone(),
+                        },
+                    ) {
+                        Some(KernelResponse::Contracts { findings }) => Some(findings),
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
+                    let private = repo
+                        .map(|r| PrivateImmunityStore::load(&r.git_dir))
+                        .unwrap_or_default();
+                    evaluate_contracts(ws_root, &shared, &private, &check_files)
+                });
+
+            let has_error = findings.iter().any(|f| f.severity == "error");
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": !has_error,
+                        "inspected_files": check_files,
+                        "findings": findings,
+                    }))?
+                );
+            } else if findings.is_empty() {
+                println!(
+                    "PASS contract check ({} file(s) inspected, 0 violations)",
+                    check_files.len()
+                );
+            } else {
+                for f in &findings {
+                    println!("! [{} · {}] {}", f.severity.to_uppercase(), f.id, f.message);
+                }
+            }
+            Ok(if has_error { 1 } else { 0 })
+        }
+
+        "twin" => {
+            let pos: Vec<&str> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            ensure!(
+                pos.len() >= 3,
+                "Usage: muninn contract twin <ANCHOR_PATH> <SYNC_PATH> \"<REASON>\" [--shared]"
+            );
+            let anchor = pos[0];
+            let partner = pos[1];
+            let reason = pos[2..].join(" ");
+
+            if shared_flag {
+                let mut shared = SharedContractManifest::load(ws_root)?;
+                shared.upsert_twin(anchor, partner, &reason)?;
+                let saved = shared.save(ws_root)?;
+                println!(
+                    "Saved declarative twin contract `{anchor}` <-> `{partner}` to {}",
+                    saved.display()
+                );
+            } else {
+                let r = repo.context("Local private twin contracts require a Git repository (or pass `--shared`)")?;
+                let graph = CausalWorkspaceGraph::build(ws_root);
+                let mut private = PrivateImmunityStore::load(&r.git_dir);
+                private.record_failure(
+                    "manual-contract",
+                    &[anchor.replace('\\', "/")],
+                    true,
+                    &reason,
+                    0,
+                );
+                let _ = private.record_recovery(
+                    "manual-contract",
+                    &[anchor.replace('\\', "/"), partner.replace('\\', "/")],
+                    &graph,
+                );
+                private.save(&r.git_dir)?;
+                println!(
+                    "Saved local twin antibody `{anchor}` <-> `{partner}` (untracked by Git; run `muninn contract export` to share)."
+                );
+            }
+            Ok(0)
+        }
+
+        "invariant" => {
+            let mut must_contain = Vec::new();
+            let mut must_not_contain = Vec::new();
+            let mut forbid_regex = None;
+            let mut pos = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--require" => {
+                        must_contain.push(
+                            args.get(i + 1)
+                                .context("`--require` expects a pattern string")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--forbid" => {
+                        must_not_contain.push(
+                            args.get(i + 1)
+                                .context("`--forbid` expects a forbidden string")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--forbid-regex" => {
+                        forbid_regex = Some(
+                            args.get(i + 1)
+                                .context("`--forbid-regex` expects a regex")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    "--json" | "--shared" => i += 1,
+                    other if other.starts_with('-') => {
+                        bail!("Unknown invariant flag `{other}`");
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        i += 1;
+                    }
+                }
+            }
+            ensure!(
+                pos.len() >= 3,
+                "Usage: muninn contract invariant <ID> <ANCHOR_GLOB> [--require TEXT | --forbid TEXT | --forbid-regex REGEX] \"<REASON>\""
+            );
+            let id = pos[0].clone();
+            let anchor = pos[1].clone();
+            let reason = pos[2..].join(" ");
+            let mut shared = SharedContractManifest::load(ws_root)?;
+            shared.invariants.retain(|inv| inv.id != id);
+            shared.invariants.push(InvariantContract {
+                id: id.clone(),
+                anchor: anchor.clone(),
+                must_contain,
+                must_not_contain,
+                forbid_regex,
+                severity: "error".to_string(),
+                reason,
+            });
+            let saved = shared.save(ws_root)?;
+            println!(
+                "Saved declarative invariant `{id}` on `{anchor}` to {}",
+                saved.display()
+            );
+            Ok(0)
+        }
+
+        "human-fix" => {
+            let pos: Vec<&str> = args
+                .iter()
+                .skip(1)
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            ensure!(
+                pos.len() >= 2,
+                "Usage: muninn contract human-fix <REL_PATH> \"<CORRECTION_SUMMARY>\""
+            );
+            let r = repo.context("Recording a local human-fix antibody requires a Git worktree")?;
+            let graph = CausalWorkspaceGraph::build(ws_root);
+            let mut private = PrivateImmunityStore::load(&r.git_dir);
+            let ab = private.record_human_correction(&pos[0].replace('\\', "/"), &pos[1..].join(" "), &graph);
+            private.save(&r.git_dir)?;
+            println!("Recorded human-correction antibody [{}]: {}", ab.id, ab.summary);
+            Ok(0)
+        }
+
+        "export" => {
+            let r = repo.context("Exporting local antibodies requires a Git worktree")?;
+            let private = PrivateImmunityStore::load(&r.git_dir);
+            let mut shared = SharedContractManifest::load(ws_root)?;
+            let count = private.export_into_shared(&mut shared)?;
+            let saved = shared.save(ws_root)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "exported": count,
+                        "path": saved,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Exported {count} verified twin contract(s) to {} (0 timestamps, 0 shell commands, merge-safe).",
+                    saved.display()
+                );
+            }
+            Ok(0)
+        }
+
+        other => bail!(
+            "Unknown contract subcommand `{other}`. Use `list`, `check`, `twin`, `invariant`, `human-fix`, or `export`."
+        ),
+    }
+}
+
+pub fn handle_kernel(ws_root: &Path, repo: Option<&GitRepoPaths>, args: &[String]) -> Result<i32> {
+    if args.first().is_some_and(|a| a == "--serve") {
+        let mut srv_ws = ws_root.to_path_buf();
+        let mut srv_git = repo
+            .map(|r| r.git_dir.clone())
+            .unwrap_or_else(|| ws_root.join(".git"));
+        let mut idle_ms = configured_idle_ms();
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--ws-root" if i + 1 < args.len() => {
+                    srv_ws = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--git-dir" if i + 1 < args.len() => {
+                    srv_git = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--idle-ms" if i + 1 < args.len() => {
+                    idle_ms = args[i + 1].parse().unwrap_or(idle_ms);
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+        serve_forever_until_idle(&srv_ws, &srv_git, idle_ms)?;
+        return Ok(0);
+    }
+
+    let as_json = args.iter().any(|a| a == "--json");
+    let act = args
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.starts_with('-'))
+        .unwrap_or("status");
+
+    match act {
+        "status" => {
+            let info = inspect_kernel_status(ws_root, repo);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&info)?);
+            } else if info.active {
+                println!(
+                    "muninn kernel: WARM (pid {}, 127.0.0.1:{}, {} files / {} symbols indexed, uptime {}ms, auto-exits after {}s idle)",
+                    info.pid.unwrap_or(0),
+                    info.port.unwrap_or(0),
+                    info.indexed_files,
+                    info.indexed_symbols,
+                    info.uptime_ms,
+                    info.idle_timeout_ms / 1000
+                );
+            } else {
+                println!(
+                    "muninn kernel: SLEEPING (0 MB resident RAM; spawns on demand, auto-exits after {}s idle)",
+                    info.idle_timeout_ms / 1000
+                );
+            }
+            Ok(0)
+        }
+        "stop" => {
+            let was_running = stop_kernel(ws_root, repo);
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({ "stopped": was_running }))?
+                );
+            } else if was_running {
+                println!("muninn kernel stopped (0 MB resident RAM).");
+            } else {
+                println!("muninn kernel was already sleeping.");
+            }
+            Ok(0)
+        }
+        other => bail!("Unknown kernel subcommand `{other}`. Use `status` or `stop`."),
+    }
+}

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod autosense;
+pub mod causal;
 pub mod graph;
 pub mod index_cache;
 pub mod languages;
