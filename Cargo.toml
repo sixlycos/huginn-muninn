@@ -13,7 +13,7 @@ members = [
 version = "4.0.0"
 edition = "2021"
 license = "MIT"
-description = "Run parallel checks, compress noisy output and reuse verified fixes across projects. One local Rust CLI for coding agents."
+description = "Run up to 16 commands in one tool call, trim output and recall verified fixes across projects. A local Rust CLI for coding agents."
 
 [workspace.dependencies]
 anyhow = "1.0"
