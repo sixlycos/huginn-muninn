@@ -36,8 +36,12 @@ On the first scan, selection follows recognized file references through importer
 Both modes can emit `locale_reviews` for inspected files with uncommitted changes. Each item gives the edited file, field, change kind and peers to review. It does not change the exit code, add a dependency, or record a rule. A hint identifies a difference without deciding which version is correct.
 
 - For JSON under `messages`, `locales`, `lang`, `translations` or `i18n`, sibling language folders with the same relative path are compared by string key and simple named placeholders such as `{count}`. Values and translations are omitted. Arrays, complex message syntax and general translation quality are outside this check.
-- For HTML with a language declaration, a page and its language-prefixed siblings are compared by unique RFC 3339 timestamps in `data-*` attributes. Equivalent instants with different offsets agree. Display text and repeated attributes are excluded.
+- For HTML with a language declaration, a page and its language-prefixed siblings are compared by unique RFC 3339 instants in `data-*` attributes, alternate URLs for the same `hreflang`, and simple `?v=` revisions on the same root-relative script or stylesheet path. Equivalent instants with different offsets agree. Display text and ambiguous repeated fields are excluded.
 - A peer must still have the prior field shape from HEAD. The scan is best-effort and bounded to four families, 24 candidate files of up to 300 KiB each, and 12 grouped suggestions. It skips ignored, untracked, private and symlinked input. No hints do not establish full localization coverage.
+
+With a supported post-edit hook active, there is no extra command to run. The project Codex workflow looks for declared partners and changed locale fields. The full hook can include a locale hint alongside existing diagnostics. A partner saved or staged earlier counts. A translation difference must also be visible in this edit, using a pre-edit snapshot or a uniquely reversible patch. If that evidence is unavailable the hook can stay silent. Ordinary Codex code edits without matching pair rules skip locale discovery. A single complete translation line whose keys and placeholders stay the same can skip it too.
+
+The project hook returns at most one review per patch and limits repeated reminders about the same topic within a turn. Only hashes are kept for deduplication in the recent notice list. Review the paths in context, especially for intentional regional rollouts. A hint is advisory and conveys no evidence that tests have run. Standalone verification can still review the entire uncommitted change.
 
 ### Reviewing suggestions
 
