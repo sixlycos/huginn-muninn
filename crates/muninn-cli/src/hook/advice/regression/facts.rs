@@ -244,6 +244,15 @@ impl Review {
             }
         });
         if review.local.is_none() {
+            if let Some(issue) = analysis.mismatch {
+                let at = issue
+                    .lines
+                    .map(|(a, b)| format!(":{a} ↔ line {b}"))
+                    .unwrap_or_default();
+                review.local = Some(format!("? round trip · {file}{at} · {}", issue.reason));
+            }
+        }
+        if review.local.is_none() {
             match analysis.behavior {
                 Some(Behavior::BeforeReturn { write, exit }) => {
                     review.local=Some(format!("? failure path · {file}:{write} · new state write before early return at line {exit} · test whether rejected input keeps its value"));

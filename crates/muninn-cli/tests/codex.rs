@@ -1899,3 +1899,64 @@ fn behavior_witness_traces_a_new_state_write_before_an_existing_rejection() {
     );
     assert!(!text.contains("selection") && !text.contains("permissionDecision"));
 }
+
+#[test]
+fn round_trip_compares_both_ends_without_printing_the_payload() {
+    let p = Project::new();
+    let file = "src/journal.ts";
+    let old = "export const pack = (p: Row) => JSON.stringify({a:p.title,b:p.details});";
+    let new = "export const pack = (p: Row) => JSON.stringify({a:p.details,b:p.title});";
+    let reader =
+        "function unpack(s: string){const r=JSON.parse(s);return {title:r.a,details:r.b};}";
+    save(&p, file, &format!("{old}\n{reader}"));
+    baseline(&p);
+    save(&p, file, &format!("{new}\n{reader}"));
+    let s = p.workflow(saved(&p, file, old, new)).to_string();
+    assert!(
+        s.contains("round trip") && s.contains("journal.ts:1") && s.contains("line 2"),
+        "{s}"
+    );
+    assert!(!s.contains("details") && !s.contains("permissionDecision"));
+    save(
+        &p,
+        file,
+        &format!(
+            "{new}\n{}",
+            reader.replace("title:r.a,details:r.b", "title:r.b,details:r.a")
+        ),
+    );
+    let mut event = p.bash("git diff --check");
+    event["turn_id"] = json!("repair");
+    assert_eq!(p.workflow(event), json!({}));
+}
+
+#[test]
+fn round_trip_finds_mismatched_tables_in_staged_json() {
+    let p = Project::new();
+    let file = "src/units.json";
+    let old = r#"{"short":{"hour":"h","day":"d"},"long":{"h":"hour","d":"day"}}"#;
+    save(&p, file, old);
+    baseline(&p);
+    save(&p, file, &old.replace("\"hour\":\"h\"", "\"hour\":\"hr\""));
+    git(&p.root, &["add", file]);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    let text = p.workflow(p.bash("git commit -m update")).to_string();
+    assert!(
+        text.contains("round trip") && !text.contains("hour"),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trip_detects_a_text_format_change_without_loading_the_module() {
+    let p = Project::new();
+    let old = "const write = rows => rows.join('|');\nconst read = raw => raw.split('|');\n";
+    save(&p, "io.js", old);
+    baseline(&p);
+    save(&p, "io.js", &old.replacen("'|'", "'/'", 1));
+    let text = p.workflow(p.bash("git diff --check")).to_string();
+    assert!(
+        text.contains("round trip") && text.contains("delimiter"),
+        "{text}"
+    );
+}

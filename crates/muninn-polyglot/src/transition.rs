@@ -10,11 +10,14 @@ use tree_sitter::{Node, ParseOptions, Parser};
 
 mod behavior;
 mod registry;
+mod roundtrip;
 pub use behavior::{Behavior, Example};
+pub use roundtrip::Mismatch;
 #[derive(Default)]
 pub struct Analysis {
     pub lost: Option<LostReference>,
     pub behavior: Option<Behavior>,
+    pub mismatch: Option<Mismatch>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -45,11 +48,21 @@ pub fn analyze(file: &str, old: &str, new: &str) -> Option<Analysis> {
         return None;
     }
     if file.ends_with(".json") {
-        if !old.contains('[') || !new.contains('[') {
+        let lists = old.contains('[') && new.contains('[');
+        if !lists && old.matches('{').take(3).count() < 3 {
             return None;
         }
+        let (old, new) = (
+            serde_json::from_str(old).ok()?,
+            serde_json::from_str(new).ok()?,
+        );
         return Some(Analysis {
-            lost: registry::json(old, new),
+            lost: if lists {
+                registry::json(&old, &new)
+            } else {
+                None
+            },
+            mismatch: roundtrip::json(&old, &new),
             behavior: None,
         });
     }
@@ -65,7 +78,8 @@ pub fn analyze(file: &str, old: &str, new: &str) -> Option<Analysis> {
         .set_language(&BuiltinLang::from_path(Path::new(file))?.ts_language())
         .ok()?;
     let before = scan(&mut parser, old, None)?;
-    if before.behavior.is_empty()
+    if before.formats.empty()
+        && before.behavior.is_empty()
         && before.tables.is_empty()
         && !before
             .declared
@@ -97,12 +111,13 @@ pub fn analyze(file: &str, old: &str, new: &str) -> Option<Analysis> {
                 first_line: lost[0],
                 count: lost.len(),
             }),
-            behavior: None,
+            ..Analysis::default()
         });
     }
     Some(Analysis {
         lost: registry::compare(&before.tables, &after.tables),
         behavior: behavior::compare(&before.behavior, &after.behavior),
+        mismatch: roundtrip::compare(&before.formats, &after.formats),
     })
 }
 
@@ -177,6 +192,7 @@ struct Snapshot<'a> {
     reads: BTreeMap<&'a str, usize>,
     tables: registry::Tables,
     behavior: behavior::Inventory<'a>,
+    formats: roundtrip::Inventory<'a>,
 }
 
 fn scan<'a>(
@@ -195,6 +211,7 @@ fn scan<'a>(
     }
     let mut result = Snapshot {
         behavior: behavior::collect(root, src),
+        formats: roundtrip::collect(root, src),
         ..Snapshot::default()
     };
     let mut cursor = root.walk();
@@ -209,7 +226,10 @@ fn scan<'a>(
             "identifier"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
-                if tracked.is_none_or(|names| names.contains(&src[n.byte_range()])) =>
+                if tracked.is_none_or(|names| {
+                    let id = &src[n.byte_range()];
+                    id == "JSON" || names.contains(id)
+                }) =>
             {
                 result.identifier(n, src)
             }
@@ -221,6 +241,9 @@ fn scan<'a>(
         }
         while !cursor.goto_next_sibling() {
             if !cursor.goto_parent() {
+                if result.bound.contains("JSON") {
+                    result.formats.remove_json();
+                }
                 return Some(result);
             }
         }

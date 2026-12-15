@@ -118,6 +118,8 @@ Partial test runs are only useful if they don't hide breakage. `muninn verify` c
 
 **Check what ran.** A missing test link is advisory. A named test without a valid result returns `incomplete` (exit 4). A failing check takes priority (exit 1). Type checks and cached results are shown separately. Follow the project's own suite setup for any gaps. See [verification evidence](docs/CLI.md#reading-verification-evidence).
 
+**Check both ends of a format change.** When a writer and reader in one file previously agreed, a [round trip hint](docs/CLI.md#local-relationship-checks) can flag swapped fields or mismatched delimiters. The check runs locally without executing project code.
+
 **Review before sharing.** Related copy and co-edits appear as suggestions. Independent checks can strengthen or weaken a reminder. `muninn contract export` now reviews candidates without changing shared rules. Only use `muninn contract twin ... --shared` after the project owner approves that specific pair.
 
 ## Historical repository benchmarks

@@ -699,3 +699,21 @@ fn behavior_example_in_preview_is_not_a_test_receipt() {
         .as_array()
         .is_none_or(Vec::is_empty));
 }
+
+#[test]
+fn round_trip_drift_in_preview_is_advisory_and_private() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let file = root.join("codec.js");
+    let old = "const save = p => p.join('old_marker');\nconst read = p => p.split('old_marker');\n";
+    fs::write(&file, old).unwrap();
+    commit_fixture(root, "codec.js");
+    fs::write(file, old.replacen("old_marker", "new_marker", 1)).unwrap();
+    let v = check(root, &["codec.js", "--fast"], 0);
+    assert_eq!(v["status"], "preflight_only");
+    let note = v["transition_reviews"][0].as_str().unwrap();
+    assert!(
+        note.contains("round trip") && !note.contains("marker"),
+        "{note}"
+    );
+}

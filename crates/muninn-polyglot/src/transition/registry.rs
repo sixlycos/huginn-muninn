@@ -88,9 +88,9 @@ pub(super) fn collect(t: &mut Tables, n: Node<'_>, src: &str) {
         .collect();
     t.add(name, rows);
 }
-fn json_tables(text: &str) -> Option<Tables> {
+fn json_tables(text: &Value) -> Option<Tables> {
     let mut tables = Tables::default();
-    let Value::Object(obj) = serde_json::from_str(text).ok()? else {
+    let Value::Object(obj) = text else {
         return None;
     };
     for (k, v) in obj {
@@ -115,11 +115,11 @@ fn json_tables(text: &str) -> Option<Tables> {
                 Some(Row { fields, line: None })
             })
             .collect();
-        tables.add(&k, rows);
+        tables.add(k, rows);
     }
     Some(tables)
 }
-pub(super) fn json(old: &str, new: &str) -> Option<LostReference> {
+pub(super) fn json(old: &Value, new: &Value) -> Option<LostReference> {
     compare(&json_tables(old)?, &json_tables(new)?)
 }
 

@@ -78,7 +78,7 @@ pub(super) fn compare(old: &Inventory<'_>, new: &Inventory<'_>) -> Option<Behavi
     }
     None
 }
-fn function<'a, 's>(stmt: Node<'a>, s: &'s str) -> Option<(&'s str, Node<'a>)> {
+pub(super) fn function<'a, 's>(stmt: Node<'a>, s: &'s str) -> Option<(&'s str, Node<'a>)> {
     let (name, f) = match stmt.kind() {
         "function_declaration" => (stmt.child_by_field_name("name")?, stmt),
         "lexical_declaration" if stmt.named_child_count() == 1 => {
