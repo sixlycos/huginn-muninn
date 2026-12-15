@@ -20,7 +20,7 @@
 Coding agents burn turns in three predictable places: reading whole files to find one function's callers and types, running sequential shell commands one by one, and waiting on full test suites after a five-line edit. `muninn` cuts all three locally without an API key, cloud index, or resident daemon:
 
 - **Orient in one call (`muninn slice`)** — Pull a 5-layer edit-ready slice (focal code + coupled local helpers, cross-file AST boundary types, diversified call sites, co-change twins, and covering test commands) in `~1,400` tokens instead of grepping across ten files.
-- **Verify only what could break (`muninn verify`)** — Run only the test targets inside the modified causal cone (static Tree-sitter AST + runtime Python/Node dynamic file tracing), fail closed on broken callers or forgotten twin files, and cache green cones with BLAKE3 Merkle proofs across Git worktrees.
+- **Verify only what could break (`muninn verify`)** — Run only the test targets inside the modified causal cone (static Tree-sitter AST + runtime Python/Node dynamic file tracing), flag broken callers and enforce confirmed twin rules, and cache green cones with BLAKE3 Merkle proofs across Git worktrees.
 - **Batch commands and remember fixes (`muninn run` & `muninn recall`)** — Run independent reads in parallel with `:::`, pick failing assertions out of noisy logs with `--focus`, and surface compiler fixes already verified on your machine.
 
 `git diff` doesn't need to wait for `git status`. In one shell call, an agent checks the current branch, staged and unstaged changes, and the latest commit:
@@ -110,15 +110,19 @@ Partial test runs are only useful if they don't hide breakage. `muninn verify` c
 - **Fail-closed contract and deleted-export guards** — Diffs removed exports against `HEAD` so orphaned callers are caught immediately, blocks on violated `[[twins]]` rules or malformed `.muninn/contracts.toml` files, and shares BLAKE3 Merkle proofs safely across sibling Git worktrees.
 - **Green-baseline failure subtraction** — When a check fails, `muninn verify` subtracts passing baseline log templates rather than slicing blindly to 256 bytes, preserving string assertions, middle-of-log domain errors, and a 5-line source frame around the failure site.
 
-| Verification path on this checkout (Apple M4) | Median wall time | What ran |
+| Earlier verification benchmark (Apple M4) | Median wall time | What ran |
 | --- | ---: | --- |
 | Full workspace suite (`cargo test --workspace --offline --locked`) | 53,039.6 ms | All 25 test targets |
 | `muninn verify` on one affected integration target, uncached | 2,232.3 – 7,209.0 ms | 1 of 17 targets (`7.4x – 23.8x` faster) |
 | `muninn verify` when the causal cone's BLAKE3 Merkle proof matches | **42.4 ms** | 0 subprocesses (`1,252x` faster) |
 
-When editing one file repeatedly breaks a partner file's check until both change together, Muninn records a local `ForgottenTwin` antibody and lets you export confirmed, zero-shell twin obligations to `.muninn/contracts.toml` via `muninn contract export` for conflict-free team sharing.
+**Check what ran.** A missing test link is advisory. A named test without a valid result returns `incomplete` (exit 4). A failing check takes priority (exit 1). Type checks and cached results are shown separately. Follow the project's own suite setup for any gaps. See [verification evidence](docs/CLI.md#reading-verification-evidence).
 
-## Real-world repository benchmarks
+**Review before sharing.** Related copy and co-edits appear as suggestions. Independent checks can strengthen or weaken a reminder. `muninn contract export` now reviews candidates without changing shared rules. Only use `muninn contract twin ... --shared` after the project owner approves that specific pair.
+
+## Historical repository benchmarks
+
+These figures predate the changes to test discovery, verification evidence and slice ranking. Replay ratios and estimated slice sizes do not measure total agent token use or task time.
 
 Synthetic fixtures rarely look like production monorepos. Below are offline measurements from three real repositories on Apple Silicon (`muninn` 0.5.0, replaying the latest 12 non-merge commits per repo at the default `1,400`-token slice budget, `~4` UTF-8 bytes per token). Pure static-asset and doc-only commits are excluded from both ratios, and context reduction counts only files actually represented in each slice:
 

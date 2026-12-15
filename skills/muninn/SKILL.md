@@ -14,7 +14,8 @@ muninn impact --commits 10
 
 `slice` returns focal code, types, call sites, twins, and tests in ~1,400 tokens.
 `verify` runs only affected targets (including Python/Node dynamic file reads), reuses Merkle proofs, and diffs failures against green baselines.
-`contract` manages zero-shell twin rules (`.muninn/contracts.toml`).
+Read `verify --json` status and gaps. Exit 0 can mean preflight, checks only or no linked tests. Exit 4 marks a named test without evidence. Preserve project test setup and report missing checks. Exit 1 takes priority for actual failures.
+Treat inferred slice links as review suggestions. `contract export` only reviews candidates. Use `contract twin ... --shared` for a pair only after explicit owner confirmation.
 
 For parallel reads or checks (up to 16 non-interactive commands):
 

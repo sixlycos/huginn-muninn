@@ -9,9 +9,29 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 | `muninn slice [TARGET] [--budget TOKENS] [--json]` | Return a 5-layer causal slice (focal implementation, cross-file boundary types, proven call sites, coupled twins, and minimal verifiers) within the token budget (default 1400) |
 | `muninn verify [FILES...] [--fast] [--no-cache] [--json]` | Run in-memory contract/caller checks and execute only affected test targets (tracing Rust crates and Python/Node dynamic file reads), reusing BLAKE3 Merkle proofs and diffing failures against green baselines |
 | `muninn verify --log HANDLE [--lines START:END]` | Read lines from a saved local failure log without rerunning the test command |
-| `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local counterfactual antibodies |
+| `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local suggestions |
 | `muninn impact [--commits N] [--html NEW_FILE.html] [--json]` | Replay recent non-merge Git commits against the local causal graph and export an offline interactive HTML savings report |
 | `muninn kernel [status\|stop] [--json]` | Inspect or stop the per-repo on-demand micro-kernel (spawns automatically, exits to 0 MB after 10 minutes idle) |
+
+### Reading verification evidence
+
+| Result | Exit | Meaning |
+| --- | ---: | --- |
+| `passed` | 0 | Selected tests passed or had valid proofs. Check `cached_hits` and `executed_runs` for process counts. |
+| `no_tests`, `checks_only`, `preflight_only`, `not_applicable` | 0 | No test result is claimed. Review the project checks and the reported gaps. |
+| `failed` | 1 | A check failed, an explicit path was invalid or a preflight obligation was broken. Look for incomplete items too. |
+| Invalid invocation | 2 | Fix arguments or configuration. |
+| `incomplete` | 4 | A named test lacks a file-specific result. This includes skipped tests and explicitly requesting a test with `--fast`. |
+
+A directory or a changed production file requests impact analysis. A test file named directly requests evidence for that file. In JSON, `requested_tests` preserves that distinction. Read `incomplete_tests` for unfulfilled requests, `test_links` for file associations, `unmapped_files` for missing associations and `project_gaps` for unresolved project setup. `ok` reflects the exit status. Only a test result provides test evidence. `selected_verifiers` counts selected targets, which may share a process. `test_targets`, `typecheck_targets` and `other_checks` separate the kinds of results. A real failure takes priority over incomplete requests. Direct `muninn verify` children retain this distinction in batch JSON and receipts. Another program exiting 4 still counts as a failure.
+
+Where a Node project specifies test groups, loaders and ordering, Muninn narrows only understood file selection. An opaque setup, a separate database suite or a file outside those selectors may require the original project entry point. Review its prerequisites and authorization before running it. Keep your release checks. An exit of 0 alone does not establish business coverage.
+
+### Reviewing suggestions
+
+A slice can include a possible match in nearby copy, identified by a threshold and shared fields. Inspect the cited lines before editing. Hints never create verification obligations.
+
+A first local co-edit can produce a suggestion in a relevant slice. Independent observed recoveries can strengthen it. Counterexamples can lower its priority. Cached passes, repeated snapshots and changes in scope supply no additional support. `muninn contract export --json` reviews candidates and reports `exported: 0`. It no longer writes a manifest. After the owner explicitly approves a particular pair, use `muninn contract twin ANCHOR PARTNER "reason" --shared` for that pair. Omit `--shared` for a local manual reminder. Existing shared obligations stay in force.
 
 ## Run commands
 
@@ -24,7 +44,7 @@ muninn run --jobs 4 --limit 256 --json -- git status -sb ::: git diff --stat
 - Pass each argument separately. A standalone `:::` separates independent commands. With `--flow`, a standalone `:then:` starts a group only if its predecessor passed. Commands already running in a group finish. Without `--flow`, `:then:` is an ordinary argument.
 - One batch accepts 1–16 programs, with 1–16 workers and a default of 4. The CLI validates batch syntax before launch. Children inherit the caller's environment, permissions and working directory. No interactive stdin or built-in timeout. Authorize each command separately.
 - `--limit` accepts 1–65,536 UTF-8 bytes per program across both output streams. Metadata and JSON escaping cost extra. Normal previews keep the head and tail within 2,048 bytes by default. Use normal mode for data.
-- `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
+- `--json` returns `elapsed_ms` and ordered `results` with `index`, `exit`, `elapsed_ms`, original `bytes`, `truncated`, `stdout`, `stderr` and optional `inconclusive: true` or `incomplete: true`. A flow adds `skipped` with one-based indexes. A summary can set `truncated` even when it fits the budget.
 
 ### Reading Git previews
 
@@ -39,8 +59,8 @@ muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo
 ```
 
 - `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
-- `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
-- The first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
+- `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, incomplete, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
+- An actual failure takes precedence over incomplete verification. Within each category the first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
 
 ### Understanding assertions
 
@@ -106,7 +126,7 @@ The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at
 | JSON field | Evidence |
 | --- | --- |
 | `at_ms` | UTC time of the Stop snapshot in Unix milliseconds |
-| `checks.passed`, `failed`, `inconclusive` | Foreground checks completed by the runner. A zero exit with a recognized empty suite or error is inconclusive |
+| `checks.passed`, `failed`, `incomplete`, `inconclusive` | Foreground checks completed by the runner. A zero exit with a recognized empty suite or error is inconclusive |
 | `checks.hidden_bytes` | Sum of stdout and stderr bytes withheld from successful foreground checks. This measures output volume only |
 | `checks.hints` | History hints actually included with a diagnostic |
 | `auto` | Batch counters from the worktree receipt, restricted to the same session and turn. `queued` counts distinct commands waiting to start, `unfinished` counts started batches with no recorded outcome and `unverified` counts queued sources that could not proceed |
