@@ -140,13 +140,48 @@ pub(super) fn locale_hint(
         let old = ev.tool_args["old_string"].as_str()?;
         (!post.is_empty() && raw.matches(post).count() == 1).then(|| raw.replacen(post, old, 1))
     };
-    for item in locales::after_edit(repo, &candidates, &prior) {
+    first_hint(
+        repo,
+        home,
+        ev,
+        scope,
+        locales::after_edit(repo, &candidates, &prior),
+    )
+}
+
+pub(super) fn diff_hint(
+    repo: &GitRepoPaths,
+    home: &Path,
+    ev: &NormalizedEvent,
+    scope: &str,
+    cmd: &str,
+) -> Option<String> {
+    let head = match cmd.trim() {
+        "git diff --check" => false,
+        "git diff --check HEAD" => true,
+        _ => return None,
+    };
+    first_hint(repo, home, ev, scope, locales::checked_diff(repo, head))
+}
+
+fn first_hint(
+    repo: &GitRepoPaths,
+    home: &Path,
+    ev: &NormalizedEvent,
+    scope: &str,
+    reviews: Vec<locales::LocaleReview>,
+) -> Option<String> {
+    for item in reviews {
         let text = item.summary();
-        if text.len() <= 360
-            && !muninn_rules::local_safety::contains_secret(&text)
-            && remember(repo, home, scope, ev, &item.topic())
-        {
-            return Some(text.trim().to_owned());
+        if text.len() <= 360 && !muninn_rules::local_safety::contains_secret(&text) {
+            if remember(repo, home, scope, ev, &item.topic()) {
+                return Some(text.trim().to_owned());
+            }
+            // Rechecking the same diff must not cycle through the other half
+            // of a rename. A fresh patch can introduce another field.
+            if ev.tool_name == "Bash" {
+                return None;
+            }
         }
     }
     None
@@ -180,7 +215,7 @@ pub(super) fn partners(
             }
         }
     }
-    if names.is_empty() || names.len() > 128 {
+    if names.is_empty() || names.len() > 128 || !locales::status_without_filters(root) {
         return None;
     }
     let mut cmd = locales::local_git(root);

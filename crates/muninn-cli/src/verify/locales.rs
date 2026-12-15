@@ -213,12 +213,119 @@ pub(crate) fn local_git(root: &Path) -> Command {
 // A hook need only inspect the tracked siblings of this edit. Avoid a full
 // status scan and do not assume that peers changed in earlier tools are clean.
 type Prior<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
+enum Scope<'a> {
+    Verify,
+    Edit(&'a Prior<'a>),
+    Diff,
+}
+
 pub(crate) fn after_edit(
     repo: &GitRepoPaths,
     paths: &[String],
     prior: &Prior<'_>,
 ) -> Vec<LocaleReview> {
-    review_scoped(repo, paths, paths, Some(prior))
+    review_scoped(repo, paths, paths, Scope::Edit(prior))
+}
+
+// Even a read-only status can refresh content through a configured filter.
+// Query names only. Exit 1 is Git's "no matching keys" result.
+pub(crate) fn status_without_filters(root: &Path) -> bool {
+    local_git(root)
+        .args([
+            "config",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|process)$",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.code() == Some(1))
+}
+
+// A fresh checkout can require a slow stat refresh. Limit the optional
+// discovery process, never the user's own Git command. Treat a full pipe,
+// a slow repository or a large change as insufficient evidence.
+fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
+    if !status_without_filters(root) {
+        return None;
+    }
+    let start = Instant::now();
+    let mut child = local_git(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--no-renames",
+            "--untracked-files=no",
+            "--ignore-submodules=all",
+            "--",
+            "*.html",
+            "*.json",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_millis(50) => {
+                thread::sleep(Duration::from_millis(1));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= 64 * 1024).then_some(bytes)
+}
+
+// A whole-diff check can include changes by other tools. Only inspect groups
+// with at least two modified members, and never mix index and worktree bases.
+pub(crate) fn checked_diff(repo: &GitRepoPaths, head: bool) -> Vec<LocaleReview> {
+    let Some(bytes) = diff_candidates(&repo.repo_top) else {
+        return vec![];
+    };
+    let mut groups = BTreeMap::<_, Vec<String>>::new();
+    let mut excluded = BTreeSet::new();
+    for entry in bytes.split(|&b| b == 0).filter(|e| e.len() > 3) {
+        let Ok(path) = std::str::from_utf8(&entry[3..]) else {
+            continue;
+        };
+        let Some(group) = family(path) else { continue };
+        match &entry[..2] {
+            b" M" => (),
+            b"M " | b"MM" if head => (),
+            _ => {
+                excluded.insert(group);
+                continue;
+            }
+        }
+        groups.entry(group).or_default().push(path.to_owned());
+    }
+    let paths: Vec<_> = groups
+        .into_iter()
+        .filter(|(group, files)| files.len() >= 2 && !excluded.contains(group))
+        .flat_map(|(_, files)| files)
+        .take(MAX_FILES + 1)
+        .collect();
+    if paths.len() > MAX_FILES {
+        return vec![];
+    }
+    review_scoped(repo, &paths, &paths, Scope::Diff)
 }
 
 fn siblings(
@@ -335,14 +442,14 @@ pub(crate) fn review(
     inspected: &[String],
     dirty: &[String],
 ) -> Vec<LocaleReview> {
-    review_scoped(repo, inspected, dirty, None)
+    review_scoped(repo, inspected, dirty, Scope::Verify)
 }
 
 fn review_scoped(
     repo: &GitRepoPaths,
     inspected: &[String],
     dirty: &[String],
-    prior: Option<&Prior<'_>>,
+    scope: Scope<'_>,
 ) -> Vec<LocaleReview> {
     if dirty.is_empty() {
         return Vec::new();
@@ -366,7 +473,7 @@ fn review_scoped(
         let peers = siblings(repo, &base, &tail, &mut remaining);
         // Hook payloads do not enumerate earlier edits. Check the committed
         // versions of all eligible siblings, without running status or diff.
-        let needs_head = |path: &String| prior.is_some() || dirty.contains(path);
+        let needs_head = |path: &String| !matches!(scope, Scope::Verify) || dirty.contains(path);
         let paths: Vec<_> = peers
             .iter()
             .filter(|(p, _)| needs_head(p))
@@ -379,7 +486,7 @@ fn review_scoped(
             let Some(now) = fields(&raw, html) else {
                 continue;
             };
-            if let Some(prior) = prior {
+            if let Scope::Edit(prior) = scope {
                 if changed.contains(&path) {
                     if let Some(prev) = prior(&path, &raw).and_then(|before| fields(&before, html))
                     {
@@ -428,7 +535,7 @@ fn review_scoped(
                 let before = old.get(field);
                 let after = now.get(field);
                 if before == after
-                    || (prior.is_some()
+                    || (matches!(scope, Scope::Edit(_))
                         && previous_edits
                             .get(file)
                             .is_none_or(|prev| prev.get(field) == after))
@@ -458,7 +565,32 @@ fn review_scoped(
                     })
                     .map(|(p, _)| p.clone())
                     .collect();
-                if !peers.is_empty() && reported.insert((field, before, after, peers.clone())) {
+                if peers.is_empty() {
+                    continue;
+                }
+                if matches!(scope, Scope::Diff) {
+                    // Do not interrupt for a single region, a tie, or conflicting
+                    // target shapes. Count only files that used to agree.
+                    let mut moved = 0;
+                    let mut conflict = false;
+                    for (path, (prev, current)) in &snapshots {
+                        if prev.get(field) != before
+                            || current.get(field) == before
+                            || (before.is_none() && path != file && !related.contains(path))
+                        {
+                            continue;
+                        }
+                        if current.get(field) != after || !dirty.contains(path) {
+                            conflict = true;
+                            break;
+                        }
+                        moved += 1;
+                    }
+                    if conflict || moved <= peers.len() {
+                        continue;
+                    }
+                }
+                if reported.insert((field, before, after, peers.clone())) {
                     reviews.push(LocaleReview {
                         file: file.clone(),
                         field: field.clone(),

@@ -43,6 +43,10 @@ With a supported post-edit hook active, there is no extra command to run. The pr
 
 The project hook returns at most one review per patch and limits repeated reminders about the same topic within a turn. Only hashes are kept for deduplication in the recent notice list. Review the paths in context, especially for intentional regional rollouts. A hint is advisory and conveys no evidence that tests have run. Standalone verification can still review the entire uncommitted change.
 
+The project Codex workflow also recognizes an existing standalone `git diff --check` or `git diff --check HEAD` before it runs. This covers some scripted edits. No extra command is required. It checks the current diff, including work started earlier, for groups where at least two locale files made the same change and outnumber those retaining the old field. Ties and conflicting targets stay quiet. A group with staged changes is skipped unless the command names HEAD. Path-limited, cached and compound commands do not trigger this review. The original Git command, permissions and result are unchanged.
+
+The optional Git status query for this diff review has a 50 ms discovery budget. It may skip a cold or busy checkout. This budget excludes startup and the subsequent comparison of eligible files. The hook skips status-based reviews, including partner lookups, when Git reports a clean or process filter. This avoids running external content filters during discovery.
+
 ### Reviewing suggestions
 
 A slice can include a possible match in nearby copy, identified by a threshold and shared fields. Inspect the cited lines before editing. Hints never create verification obligations.

@@ -28,6 +28,11 @@ impl Project {
     fn cli(&self) -> Command {
         let mut cli = Command::new(BIN);
         cli.current_dir(&self.root)
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                self.temp.path().join("fixture.gitconfig"),
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("MUNINN_HOME", self.temp.path().join("home"))
             .env("MUNINN_TEST_HOME", self.temp.path())
             .env_remove("MUNINN_AUTO")
@@ -953,4 +958,182 @@ fn passive_multiline_alternate_detects_only_href_change() {
     save(&p, "a.html", &old.replace("/old", "/new"));
     let e = saved(&p, "a.html", " href='/old'>", " href='/new'>");
     assert!(p.workflow(e).to_string().contains("hreflang=de"));
+}
+
+#[test]
+fn workflow_diff_check_reviews_script_edits_without_wrapping_or_repeating() {
+    let p = Project::new();
+    let old = r#"{"card":"Hello {name}"}"#;
+    let new = r#"{"card":"Hello {user}"}"#;
+    let paths = [
+        "messages/en/card.json",
+        "messages/fr/card.json",
+        "messages/es/card.json",
+    ];
+    for path in paths {
+        save(&p, path, old);
+    }
+    baseline(&p);
+    save(&p, paths[0], new);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    save(&p, paths[1], new);
+    for cmd in [
+        "git status -sb",
+        "git diff",
+        "git diff --check -- src",
+        "git diff --check --cached",
+        "echo git diff --check",
+        "git diff --check && git status",
+    ] {
+        assert_eq!(p.workflow(p.bash(cmd)), json!({}), "{cmd}");
+    }
+    let mut remote = p.bash("git diff --check");
+    remote["tool_target_is_remote"] = json!(true);
+    assert_eq!(p.workflow(remote), json!({}));
+    let result = p.workflow(p.bash("git diff --check"));
+    let h = &result["hookSpecificOutput"];
+    assert_eq!(h["hookEventName"], "PreToolUse", "{result}");
+    let hint = h["additionalContext"].as_str().unwrap();
+    assert!(hint.contains(paths[2]) && hint.contains("/card") && !hint.contains("Hello"));
+    assert!(h.get("permissionDecision").is_none() && h.get("updatedInput").is_none());
+    let mut again = p.bash("git diff --check HEAD");
+    again["tool_use_id"] = json!("different");
+    assert_eq!(p.workflow(again), json!({}));
+    assert_eq!(p.stop("first-turn"), json!({}));
+}
+
+#[test]
+fn workflow_diff_check_respects_stage_and_declines_ties_or_conflicting_edits() {
+    let p = Project::new();
+    let old = r#"<html lang="en"><script src="/assets/site.js?v=one"></script></html>"#;
+    let new = old.replace("one", "two");
+    let paths = [
+        "public/index.html",
+        "public/ja/index.html",
+        "public/es/index.html",
+        "public/de/index.html",
+    ];
+    for path in paths {
+        save(&p, path, old);
+    }
+    baseline(&p);
+    let check = || p.workflow(p.bash("git diff --check HEAD"));
+    save(&p, paths[0], &new);
+    save(&p, paths[1], &new);
+    assert_eq!(check(), json!({}));
+    save(&p, paths[2], &old.replace("one", "three"));
+    assert_eq!(check(), json!({}));
+    save(&p, paths[2], &new);
+    git(&p.root, &["add", "public"]);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    let result = check();
+    assert!(result["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains(paths[3]));
+    save(&p, paths[3], &new);
+    let mut next = p.bash("git diff --check HEAD");
+    next["turn_id"] = json!("later");
+    assert_eq!(p.workflow(next), json!({}));
+}
+
+#[test]
+fn workflow_diff_check_does_not_repeat_the_other_half_of_a_key_rename() {
+    let p = Project::new();
+    let old = r#"{"old":"Hello","title":"Title"}"#;
+    let new = r#"{"new":"Hello","title":"Title"}"#;
+    let paths = [
+        "messages/en/note.json",
+        "messages/ja/note.json",
+        "messages/de/note.json",
+    ];
+    for rel in paths {
+        save(&p, rel, old);
+    }
+    baseline(&p);
+    for rel in &paths[..2] {
+        save(&p, rel, new);
+    }
+    let mut event = saved(&p, paths[0], old, new);
+    event["session_id"] = json!("private-session");
+    event["turn_id"] = json!("first-turn");
+    assert!(p.workflow(event)["hookSpecificOutput"]["additionalContext"].is_string());
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    let mut later = p.bash("git diff --check");
+    later["turn_id"] = json!("later");
+    assert!(p.workflow(later.clone())["hookSpecificOutput"]["additionalContext"].is_string());
+    later["tool_use_id"] = json!("again");
+    assert_eq!(p.workflow(later), json!({}));
+}
+
+#[test]
+fn workflow_diff_check_does_not_pool_unrelated_dictionaries() {
+    let p = Project::new();
+    for (language, key) in [
+        ("en", "title"),
+        ("es", "title"),
+        ("fr", "label"),
+        ("de", "label"),
+    ] {
+        save(
+            &p,
+            &format!("messages/{language}/home.json"),
+            &json!({(key): "Home"}).to_string(),
+        );
+    }
+    baseline(&p);
+    save(&p, "messages/en/home.json", r#"{"title":"Home","ok":"OK"}"#);
+    save(&p, "messages/fr/home.json", r#"{"label":"Home","ok":"OK"}"#);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+#[test]
+fn workflow_new_patch_can_still_report_a_second_field() {
+    let p = Project::new();
+    let en = "messages/en/two.json";
+    let initial = r#"{"a":"{first}","z":"{last}"}"#;
+    let once = r#"{"a":"{firstName}","z":"{last}"}"#;
+    let twice = r#"{"a":"{givenName}","z":"{familyName}"}"#;
+    for path in [en, "messages/es/two.json"] {
+        save(&p, path, initial);
+    }
+    baseline(&p);
+    save(&p, en, once);
+    assert!(
+        p.workflow(saved(&p, en, initial, once))["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("/a ")
+    );
+    save(&p, en, twice);
+    let mut next = saved(&p, en, once, twice);
+    next["tool_use_id"] = json!("another");
+    assert!(p.workflow(next)["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap()
+        .contains("/z "));
+}
+
+#[test]
+fn workflow_diff_check_skips_external_content_filters() {
+    let p = Project::new();
+    let paths = [
+        "messages/en/n.json",
+        "messages/de/n.json",
+        "messages/fr/n.json",
+    ];
+    for rel in paths {
+        save(&p, rel, r#"{"note":"{old}"}"#);
+    }
+    baseline(&p);
+    for rel in &paths[..2] {
+        save(&p, rel, r#"{"note":"{new}"}"#);
+    }
+    git(
+        &p.root,
+        &["config", "filter.audit.clean", "cat > filter-invoked"],
+    );
+    save(&p, ".gitattributes", "*.json filter=audit\n");
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    assert!(!p.root.join("filter-invoked").exists());
 }
