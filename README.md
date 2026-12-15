@@ -1,14 +1,15 @@
 <h1 align="center">Huginn &amp; Muninn</h1>
 
-<p align="center"><strong>More commands. One turn!<br>Less waiting. Fewer tokens.</strong></p>
+<p align="center"><strong>Edit-ready code slices. Parallel commands. Affected-cone verification.<br>One local Rust binary for Claude Code, Codex, and Antigravity — zero model calls.</strong></p>
 
 <p align="center">
   <a href="./README.zh-CN.md">简体中文</a> ·
   <a href="#try-it">Try it</a> ·
   <a href="#causal-slice-and-affected-cone-verify">Causal engine</a> ·
+  <a href="#real-world-repository-benchmarks">Real-world numbers</a> ·
   <a href="./docs/ADE_SETUP.md">Install</a> ·
   <a href="./docs/CLI.md">CLI reference</a> ·
-  <a href="./docs/BENCHMARKS.md#version-050">Benchmarks</a>
+  <a href="./docs/BENCHMARKS.md#version-050">Reproduce</a>
 </p>
 
 <picture>
@@ -16,21 +17,33 @@
   <img src="./assets/focus.svg" width="100%" alt="In one Apple M4 test run, 2,134 output tokens became 11. The agent saw exit=0 and 250 passed." />
 </picture>
 
-`git diff` doesn't need to wait for `git status`. With `muninn`, a coding agent can check the current branch, both staged and unstaged changes, and the latest commit in one shell call.
+Coding agents burn turns in three predictable places: reading whole files to find one function's callers and types, running sequential shell commands one by one, and waiting on full test suites after a five-line edit. `muninn` cuts all three locally without an API key, cloud index, or resident daemon:
+
+- **Orient in one call (`muninn slice`)** — Pull a 5-layer edit-ready slice (focal code + coupled local helpers, cross-file AST boundary types, diversified call sites, co-change twins, and covering test commands) in `~1,400` tokens instead of grepping across ten files.
+- **Verify only what could break (`muninn verify`)** — Run only the test targets inside the modified causal cone (static Tree-sitter AST + runtime Python/Node dynamic file tracing), fail closed on broken callers or forgotten twin files, and cache green cones with BLAKE3 Merkle proofs across Git worktrees.
+- **Batch commands and remember fixes (`muninn run` & `muninn recall`)** — Run independent reads in parallel with `:::`, pick failing assertions out of noisy logs with `--focus`, and surface compiler fixes already verified on your machine.
+
+`git diff` doesn't need to wait for `git status`. In one shell call, an agent checks the current branch, staged and unstaged changes, and the latest commit:
 
 ```bash
 muninn run -- git status -sb ::: git diff --stat ::: git diff --cached --stat ::: git log -1 --oneline
 ```
 
-That's **Huginn** at work. Separate independent commands with `:::` to run them in parallel. The results come back in the order you wrote them. [See how long these four queries took in Codex](./docs/BENCHMARKS.md#one-tool-call-in-codex).
+That's **Huginn** at work. Separate independent commands with `:::` to run them in parallel; results come back in the exact order you wrote them. [See how long these four queries took in Codex](./docs/BENCHMARKS.md#one-tool-call-in-codex).
 
-For tests, add `--focus` to pick the failures out of a long log. For a type mismatch, **Muninn** also checks your local history. If it finds a match, you can [see the edit that passed the last check](#how-muninn-remembers-a-fix) right below the error.
-
-Both ship in one local CLI. Run `muninn` in your terminal or have Codex, Claude Code, or Antigravity call it. In [Orca's read-only panel](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders), you can see which files changed and which checks failed.
+For tests and typechecks, add `--focus` to extract failing cases out of a long log. When a type mismatch repeats, **Muninn** checks local verification history and prints [the edit that passed the last check](#how-muninn-remembers-a-fix) right below the error. In [Orca's read-only panel](./docs/ADE_SETUP.md#3-orca-read-only-panel--multi-worktree-reminders), you can inspect changed files and failed checks across active worktrees.
 
 ## Try it
 
-If you have 0.5.0 installed, run `muninn demo`. With Git and Rust, you can also try it straight from source.
+Want to measure what Huginn & Muninn saves on **your own repository's commit history** before changing any workflow or installing hooks? Run one read-only replay at your Git root:
+
+```bash
+muninn impact --html impact.html
+```
+
+It replays recent non-merge commit diff hunks against your local AST and import graph, generating a standalone offline HTML report that compares full-file reads and full-suite runs against 5-layer causal slices and affected-cone verification (static-asset and doc-only commits are separated automatically so they never inflate the ratio).
+
+If you don't have `0.5.0` installed yet, you can run the interactive two-project memory demo straight from source with Git and Rust:
 
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
@@ -38,19 +51,11 @@ cd huginn-muninn
 cargo run --quiet --locked --bin muninn -- demo
 ```
 
-The demo creates two temporary projects. Watch a fix in the first project turn into a hint in the second. Your editor settings stay untouched.
+The demo creates two temporary projects so you can watch a verified fix in the first project turn into a one-line hint in the second. Your editor settings stay untouched.
 
-Once you've [installed the binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary), try this prompt in your own repo. You don't need hooks.
+Once you've [installed the `muninn` binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary), try this read-only prompt in any repo — no hooks required:
 
-> Read the output of `muninn guide`. Use `muninn slice` to inspect a symbol's callers and types in one turn, or use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.
-
-Want to see what Huginn & Muninn would save on **your own repository's real history** before changing any workflow? Run one read-only replay at your Git root:
-
-```bash
-muninn impact --html impact.html
-```
-
-It replays recent non-merge commits against your local AST and import graph, creating a stand-alone offline HTML report comparing full-file reads and full-suite runs against 5-layer causal slices and affected-cone verification.
+> Read the output of `muninn guide`. Use `muninn slice` to inspect a symbol's implementation, types, callers, and covering tests in one turn, or use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.
 
 <details>
 <summary>Downloads and upgrades from 4.x</summary>
@@ -61,19 +66,49 @@ Version numbers restarted after 4.0.0. This page describes **0.5.0**. Choose v0.
 
 ## Causal slice and affected-cone verify
 
-Before editing an unfamiliar function, agents often spend five to ten turns searching and reading whole files to find definitions, input types, call sites, and tests. `muninn slice` pulls those five layers from the local AST, co-change history, and repo contracts in one call.
+Before editing an unfamiliar module, agents routinely spend five to ten turns searching and reading whole files to piece together definitions, parameter structs, callers, and test commands. `muninn slice` extracts all five layers from the local Tree-sitter AST, Git co-change history, and repo contracts in one call — accepting a function or type name, `Owner::method`, `path:start-end`, a file path, or uncommitted working-tree diff hunks:
 
 ```bash
 muninn slice discover_git_repo
 ```
 
-On this six-crate repository on an Apple M4, reading the ten involved files in full costs 77,790 tokens. The 5-layer slice returned the implementation, cross-crate types, call sites, and covering test commands in **931 tokens** (`83.6x` leaner under `o200k_base`, `42.8 ms` warm median via an on-demand micro-kernel that exits to `0 MB` after ten idle minutes). Across five cross-crate symbols, slices averaged **904 tokens** versus **44,789 tokens** (`49.6x` leaner).
+Here is the condensed output from this six-crate repository (`~1,673` tokens instead of reading 9 full files / `~70,068` tokens — `41.9x` leaner, served in `<50 ms` warm by an on-demand per-repo micro-kernel that exits to `0 MB` after ten idle minutes):
 
-After an edit, `muninn verify` runs only the test targets inside the modified causal cone (including Python `sys.audit` and Node.js `--import` dynamic JSON or fixture reads) without per-file setup:
+```text
+[Causal Slice · `discover_git_repo`] ~1673 tokens (replaces reading 9 files / ~70068 tokens · 41.9x leaner)
+
+[2/5 Focal Implementation]
+  fn `discover_git_repo` (crates/muninn-recorder/src/git_store.rs:28-67)
+  fn `resolve_common_git_dir` (crates/muninn-recorder/src/git_store.rs:69-80)   # coupled local helper
+  • Also in file: fn read_head_and_branch [L83-L102], fn compute_blob_oid [L142-L154], ...
+
+[3/5 Boundary Types]
+  struct `GitRepoPaths` (crates/muninn-recorder/src/git_store.rs:19) { repo_top, git_dir, common_git_dir }
+
+[4/5 Proven Call Sites · 40 sites across 9 files (21 prod in 8 files, 19 test in 4 files) — showing 8]
+  • By export: discover_git_repo (19 prod, 19 test), git_store (2 prod, 0 test)
+  crates/muninn-cli/src/handoff.rs:10 in `current_git_branch` -> uses `discover_git_repo`
+  crates/muninn-cli/src/hook.rs:142 in `extract_edited_file_paths` -> uses `discover_git_repo`
+  ...
+
+[5/5 Coupled Twins & Minimal Verifiers]
+  ✓ run: `muninn verify crates/muninn-recorder/src/git_store.rs`
+  ✓ run: `cargo test -p muninn-cli duplicate_hook_payloads_are_idempotent_across_writes_and_undo`
+```
+
+Notice what didn't require a second turn: private same-file helpers called by the target function are pulled automatically, production call sites are diversified across files and re-export hops instead of letting one noisy caller fill the budget, and Layer 5 stays under 80 tokens instead of dumping hundreds of test filenames.
+
+After an edit, `muninn verify` executes only the test and typecheck targets inside the modified causal cone:
 
 ```bash
 muninn verify
 ```
+
+Partial test runs are only useful if they don't hide breakage. `muninn verify` closes common false-green gaps out of the box:
+
+- **Polyglot static + runtime dependency cone** — Built-in Tree-sitter resolution across TypeScript, TSX, JavaScript, Astro/Vue/Svelte (frontmatter and `<script>` blocks), Python, Go (`go.work`), and Rust (`super`/`self`), including recursive `tsconfig` `extends`/`references`/`paths`, monorepo workspace packages, barrel re-exports, Next.js `fetch('/api/...')` route edges, plus runtime Python `sys.audit` and worker-thread-safe Node.js `--import` dynamic file tracing.
+- **Fail-closed contract and deleted-export guards** — Diffs removed exports against `HEAD` so orphaned callers are caught immediately, blocks on violated `[[twins]]` rules or malformed `.muninn/contracts.toml` files, and shares BLAKE3 Merkle proofs safely across sibling Git worktrees.
+- **Green-baseline failure subtraction** — When a check fails, `muninn verify` subtracts passing baseline log templates rather than slicing blindly to 256 bytes, preserving string assertions, middle-of-log domain errors, and a 5-line source frame around the failure site.
 
 | Verification path on this checkout (Apple M4) | Median wall time | What ran |
 | --- | ---: | --- |
@@ -81,11 +116,23 @@ muninn verify
 | `muninn verify` on one affected integration target, uncached | 2,232.3 – 7,209.0 ms | 1 of 17 targets (`7.4x – 23.8x` faster) |
 | `muninn verify` when the causal cone's BLAKE3 Merkle proof matches | **42.4 ms** | 0 subprocesses (`1,252x` faster) |
 
-When a check fails, `muninn verify` subtracts the passing green-baseline log templates instead of slicing to 256 bytes, preserving string assertions, custom middle-of-log domain errors, and a 5-line source frame around the failure site. When editing one file repeatedly breaks a partner file's check until both change together, Muninn records a local `ForgottenTwin` antibody and lets you export confirmed, zero-shell twin contracts to `.muninn/contracts.toml` with `muninn contract export` for conflict-free team sharing.
+When editing one file repeatedly breaks a partner file's check until both change together, Muninn records a local `ForgottenTwin` antibody and lets you export confirmed, zero-shell twin obligations to `.muninn/contracts.toml` via `muninn contract export` for conflict-free team sharing.
+
+## Real-world repository benchmarks
+
+Synthetic fixtures rarely look like production monorepos. Below are offline measurements from three real repositories on Apple Silicon (`muninn` 0.5.0, replaying the latest 12 non-merge commits per repo at the default `1,400`-token slice budget, `~4` UTF-8 bytes per token). Pure static-asset and doc-only commits are excluded from both ratios, and context reduction counts only files actually represented in each slice:
+
+| Repository profile (indexed scope) | Code commits in 12-commit window | Context reduction (represented files → slice) | Redundant test targets skipped | Verification & edit-readiness notes |
+| --- | --- | ---: | ---: | --- |
+| **Production Next.js + TypeScript web app**<br>`2,151` files · `15,751` symbols · `508` test files | 9 / 12<br>(3 static excluded) | **28.0x**<br>(`226,055 → 8,082` tokens) | **96.4%**<br>(`166 / 4,572` woken) | Single-module verify (`9 / 508` targets + TS check): **`11.5 s` cold → `2.4 s` warm** Merkle cache hit |
+| **Production Astro + TypeScript content site**<br>`833` files · `3,565` symbols · `262` twin rules | 5 / 12<br>(7 asset commits excluded) | **8.4x**<br>(`25,459 → 3,013` tokens) | **80.0%**<br>(`3 / 15` runs) | Parses `.astro` frontmatter & scripts while marking pure asset commits `Static` |
+| **This repository (6-crate Rust workspace)**<br>`73` files · `1,230` symbols · `52` twin rules | 7 / 12<br>(5 doc commits excluded) | **15.2x**<br>(`119,624 → 7,861` tokens) | **38.9%**<br>(`77 / 126` targets) | Cross-crate edits wake covering integration suites; warm proof hit in **`42.4 ms`** |
+
+**Zero-tool blindfolded agent edit check (`3/3` first-try patches passed).** On an isolated clone of the 2,151-file Next.js + TypeScript codebase above, three fresh agent sessions had every file-read and search tool disabled and received only a single `muninn slice` output (`1,400`-token budget) for three real tasks: preserving URL `#hash` fragments across a redirect helper, refactoring a cookie helper's security flags (where Layer 4 call sites exposed a browser `document.cookie` reader in another component that would have broken without backward-compatible options), and updating a shared configuration across 25 files and four locales. All three agents produced exact drop-in patches with zero extra reads, passing all `15/15` unit tests in `805 ms`.
 
 ## Choose how many commands run at once
 
-Skip the staged diff and you have three commands left. Pass `--jobs 2` to run at most two at a time. The third starts as soon as either of the first two finishes.
+Skip the staged diff from the opening example and you have three commands left. Pass `--jobs 2` to run at most two at a time. The third starts as soon as either of the first two finishes.
 
 ```bash
 muninn run --jobs 2 -- git status -sb ::: git diff --stat ::: git log -1 --oneline
@@ -107,7 +154,7 @@ With `--flow`, every command before `:then:` must pass before the next group sta
 
 ## Find the failing test
 
-Leave `--focus` off when reading a diff. A successful command might return just an exit code in that mode. For tests and type checks, add `--focus` to pick out failing tests and error locations. Here's what we got from four small projects on a Mac.
+Leave `--focus` off when reading a diff — a successful command might return just an exit code in that mode. For tests and type checks, add `--focus` to pick out failing tests and error locations. Here's what we got from four small projects on a Mac.
 
 | Project | Command | Diagnostic excerpt |
 | --- | --- | --- |
@@ -189,20 +236,20 @@ We put six kinds of errors at the beginning, middle, and end of a log. At 256 by
 | Test | What reached the agent |
 | --- | --- |
 | 18 synthetic failures, head and tail only | Enough information to locate 12 of 18 |
-| Same logs with `--focus` | 17 of 18. It missed a custom error in the middle of a log. |
+| Same logs with `--focus` | 17 of 18. It missed an unrecognized custom error in the middle of a log (which `muninn verify` recovers by diffing against a saved green baseline). |
 | Four Git queries | 19 of 265 complete lines. The function definition we wanted was missing. |
 
 ![Complete diagnoses out of 18 cases across nine byte limits. Both modes reach 18 at 8,192 bytes.](./assets/diagnostics.svg)
 
-For Git queries, `truncated 2/69 lines` means only two of 69 lines made it through in full. If a function seems to be missing, search for it by name. This experiment measured which clues survived. It can't tell us how often an agent will fix the bug.
+For Git queries, `truncated 2/69 lines` means only two of 69 lines made it through in full. If a function seems to be missing, slice it directly with `muninn slice` or search by name. This experiment measured which clues survived under strict byte caps; it does not predict how often a model will fix an arbitrary bug.
 
 [Git preview sizes](./assets/git-preview.svg) · [Reproduce the benchmarks](./docs/BENCHMARKS.md#version-050)
 
 ## What stays on disk
 
-`muninn` makes no model calls. Automatic records can include relative paths, error locations, and check commands. They exclude source text, patches, and raw logs. Automatic records shared across local projects also omit project paths.
+The workspace compiles under `#![forbid(unsafe_code)]` and makes zero model or telemetry calls. Causal indexes and shared Merkle proof caches live under `<common-git-dir>/muninn/`. Automatic records can include relative paths, error locations, and check commands; they exclude source text, patches, and raw logs. Automatic records shared across local projects omit project paths.
 
-Commands inherit your permissions. There's no built-in sandbox or timeout. Even a short summary can contain sensitive text. [Security and privacy](./SECURITY.md)
+Commands inherit your permissions. Plain `muninn run` has no built-in sandbox or timeout. Even a short summary can contain sensitive text. [Security and privacy](./SECURITY.md)
 
 If `--focus` missed the line you needed, [show us a small example](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml) with made-up data. Keep real logs private.
 
