@@ -17,10 +17,10 @@
   <img src="./assets/focus.svg" width="100%" alt="In one Apple M4 test run, 2,134 output tokens became 11. The agent saw exit=0 and 250 passed." />
 </picture>
 
-Coding agents burn turns in three predictable places: reading whole files to find one function's callers and types, running sequential shell commands one by one, and waiting on full test suites after a five-line edit. `muninn` cuts all three locally without an API key, cloud index, or resident daemon:
+When you already know the edit and its test, use the project's own command. Use Muninn when the scope is uncertain, tests are hard to select, or related files are easy to miss. These tools run locally.
 
-- **Orient in one call (`muninn slice`)** — Pull a 5-layer edit-ready slice (focal code + coupled local helpers, cross-file AST boundary types, diversified call sites, co-change twins, and covering test commands) in `~1,400` tokens instead of grepping across ten files.
-- **Verify only what could break (`muninn verify`)** — Run only the test targets inside the modified causal cone (static Tree-sitter AST + runtime Python/Node dynamic file tracing), flag broken callers and enforce confirmed twin rules, and cache green cones with BLAKE3 Merkle proofs across Git worktrees.
+- **Trace an unfamiliar change (`muninn slice`)** — Inspect code, types, callers, co-changes and checks within a default budget of about 1,400 tokens. Follow up where evidence is missing.
+- **Check affected work (`muninn verify`)** — Run affected tests and type checks or reuse valid proofs. Use `muninn verify --fast` for a preview without running tests. Both modes can flag new differences between locale files for review.
 - **Batch commands and remember fixes (`muninn run` & `muninn recall`)** — Run independent reads in parallel with `:::`, pick failing assertions out of noisy logs with `--focus`, and surface compiler fixes already verified on your machine.
 
 `git diff` doesn't need to wait for `git status`. In one shell call, an agent checks the current branch, staged and unstaged changes, and the latest commit:
@@ -66,7 +66,7 @@ Version numbers restarted after 4.0.0. This page describes **0.5.0**. Choose v0.
 
 ## Causal slice and affected-cone verify
 
-Before editing an unfamiliar module, agents routinely spend five to ten turns searching and reading whole files to piece together definitions, parameter structs, callers, and test commands. `muninn slice` extracts all five layers from the local Tree-sitter AST, Git co-change history, and repo contracts in one call — accepting a function or type name, `Owner::method`, `path:start-end`, a file path, or uncommitted working-tree diff hunks:
+To inspect an unfamiliar module, pass a symbol, `Owner::method`, `path:start-end`, a file path or no argument for uncommitted hunks. The slice combines syntax, Git history and repository contracts.
 
 ```bash
 muninn slice discover_git_repo

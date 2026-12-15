@@ -27,6 +27,18 @@ A directory or a changed production file requests impact analysis. A test file n
 
 Where a Node project specifies test groups, loaders and ordering, Muninn narrows only understood file selection. An opaque setup, a separate database suite or a file outside those selectors may require the original project entry point. Review its prerequisites and authorization before running it. Keep your release checks. An exit of 0 alone does not establish business coverage.
 
+### Previewing checks and reviewing locale changes
+
+When an edit already has a known project check, run that check directly. For uncertain scope, `muninn verify --fast` lists the planned tests, type checks and other checks under `preview` in JSON. It uses the same selection rules as full verification, including declared checks and separate project suites. It runs preflight checks only. Execution counts, selected execution units, proof hits and test evidence stay at zero. Explicitly naming a test still requires evidence and returns 4 on a preflight with no other failures. The terminal shows up to three test labels, prioritizing direct importers and then matching file stems. The plan preserves project order.
+
+On the first scan, selection follows recognized file references through importers. Only paths under inspection trigger general ancestor directory watches. For recognized dynamic module loaders, selection also follows indexed modules under the observed directory. Custom loaders can still require explicit tests. Cached dependencies can preserve links to deleted files. Recorded reads from a previous test group can add the whole group when an individual reader is unknown.
+
+Both modes can emit `locale_reviews` for inspected files with uncommitted changes. Each item gives the edited file, field, change kind and peers to review. It does not change the exit code, add a dependency, or record a rule. A hint identifies a difference without deciding which version is correct.
+
+- For JSON under `messages`, `locales`, `lang`, `translations` or `i18n`, sibling language folders with the same relative path are compared by string key and simple named placeholders such as `{count}`. Values and translations are omitted. Arrays, complex message syntax and general translation quality are outside this check.
+- For HTML with a language declaration, a page and its language-prefixed siblings are compared by unique RFC 3339 timestamps in `data-*` attributes. Equivalent instants with different offsets agree. Display text and repeated attributes are excluded.
+- A peer must still have the prior field shape from HEAD. The scan is best-effort and bounded to four families, 24 candidate files of up to 300 KiB each, and 12 grouped suggestions. It skips ignored, untracked, private and symlinked input. No hints do not establish full localization coverage.
+
 ### Reviewing suggestions
 
 A slice can include a possible match in nearby copy, identified by a threshold and shared fields. Inspect the cited lines before editing. Hints never create verification obligations.
