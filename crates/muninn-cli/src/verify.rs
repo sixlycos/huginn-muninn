@@ -34,7 +34,7 @@ use crate::trace_audit::{
 };
 
 mod evidence;
-mod locales;
+pub(crate) mod locales;
 use evidence::{Evidence, Status};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;

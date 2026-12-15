@@ -116,21 +116,26 @@ pub(super) fn count(parts: &mut Vec<String>, n: usize, label: &str) {
 pub(crate) fn notice(repo: &GitRepoPaths, home: &Path, session: &str) -> Option<String> {
     worker::next_warning(repo, home, |hint, at| {
         let token = blake3::hash(format!("{at}\0{session}\0{hint}").as_bytes()).to_hex();
-        let Ok(dir) = directory(repo, home) else {
-            return false;
-        };
-        change(&dir, |state| {
-            if state.notices.iter().any(|t| t == token.as_str()) {
-                return false;
-            }
-            state.notices.push_back(token.to_string());
-            while state.notices.len() > 32 {
-                state.notices.pop_front();
-            }
-            true
-        })
-        .unwrap_or(false)
+        remember_notice(repo, home, &[token.as_str()])
     })
+}
+
+// Persist only a bounded digest of the scope and topic, never source or prompts.
+pub(crate) fn remember_notice(repo: &GitRepoPaths, home: &Path, tokens: &[&str]) -> bool {
+    let Ok(dir) = directory(repo, home) else {
+        return false;
+    };
+    change(&dir, |state| {
+        if state.notices.iter().any(|t| tokens.contains(&t.as_str())) {
+            return false;
+        }
+        state.notices.extend(tokens.iter().map(|t| t.to_string()));
+        while state.notices.len() > 32 {
+            state.notices.pop_front();
+        }
+        true
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn take(repo: &GitRepoPaths, home: &Path, turn: &str) -> Option<String> {

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod advice;
 pub(crate) mod codex;
 pub(crate) mod eligibility;
 
@@ -33,7 +34,7 @@ use muninn_recorder::signals::{
     parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome, BLACKBOX_MAX_CHARS,
 };
 use muninn_rules::config::load_effective_rules;
-use muninn_rules::contract::{evaluate_contracts, AntibodyCategory, PrivateImmunityStore};
+use muninn_rules::contract::{evaluate_edit_contracts, AntibodyCategory, PrivateImmunityStore};
 use muninn_rules::local_safety::evaluate_local_safety;
 use muninn_rules::matcher::check_file;
 use serde::{Deserialize, Serialize};
@@ -657,6 +658,7 @@ pub fn handle_hook_command_full(
             let mut history = HashMap::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
+            let mut changed_by_root = HashMap::<_, Vec<String>>::new();
             let mut graphs: HashMap<PathBuf, EditCallerGraph> = HashMap::new();
 
             for (file_path, ws_root, rel_path, repo_opt) in &active_files {
@@ -704,15 +706,34 @@ pub fn handle_hook_command_full(
                     .map(|(_, _, rel, _)| rel.clone())
                     .collect();
                 let mut file_contract_notes = Vec::new();
+                // A partner may have been saved in another tool or already staged.
+                let all_touched = changed_by_root.entry(ws_root).or_insert_with(|| {
+                    let mut touched = batch_dirty.clone();
+                    if repo_opt.is_some() {
+                        if let Some(others) = advice::partners(
+                            ws_root,
+                            &shared_contracts,
+                            &private_immunity,
+                            &batch_dirty,
+                        ) {
+                            touched.extend(others);
+                        }
+                    }
+                    touched
+                });
                 if let Some(merr) = manifest_err {
                     let line = format!("  • Contract [ERROR · {}]: {}", merr.id, merr.message);
                     if !contract_notes.contains(&line) {
                         file_contract_notes.push(line);
                     }
                 }
-                for cf in
-                    evaluate_contracts(ws_root, &shared_contracts, &private_immunity, &batch_dirty)
-                {
+                for cf in evaluate_edit_contracts(
+                    ws_root,
+                    &shared_contracts,
+                    &private_immunity,
+                    &batch_dirty,
+                    all_touched,
+                ) {
                     if &cf.file == rel_path {
                         let line = format!(
                             "  • Contract [{} · {}]: {}",
@@ -794,6 +815,18 @@ pub fn handle_hook_command_full(
                 } else {
                     Vec::new()
                 };
+                if cochange_notes.is_empty() && eligibility::local_edit(&payload, &ev) {
+                    let scope = format!(
+                        "{}:{}",
+                        session_key,
+                        payload["turn_id"].as_str().unwrap_or_default()
+                    );
+                    if let Some(note) =
+                        advice::locale_hint(repo, cm_home, &ev, &scope, &paths, Some(&old_sources))
+                    {
+                        cochange_notes.push(note);
+                    }
+                }
                 for &rel in &paths {
                     if cochange_notes.is_empty() {
                         if let Some(note) =

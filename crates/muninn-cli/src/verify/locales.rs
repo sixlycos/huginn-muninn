@@ -20,6 +20,8 @@ enum Shape {
     NonText,
     Slots(BTreeSet<String>),
     Instant(chrono::DateTime<chrono::FixedOffset>),
+    Revision(String),
+    Alternate(String),
 }
 
 type Fields = BTreeMap<String, Shape>;
@@ -53,6 +55,28 @@ fn json_fields(value: &serde_json::Value, prefix: &str, fields: &mut Fields) {
     }
 }
 
+// A common patch replaces one complete translation line. Compare its
+// structure in memory before deciding whether to ask Git about siblings.
+pub(crate) fn prose_only(lines: &[&str]) -> bool {
+    let [before, after] = lines else {
+        return false;
+    };
+    let fragment = |s: &str| {
+        let text = s.trim().trim_end_matches(',');
+        if text.starts_with('{') {
+            fields(text, false)
+        } else {
+            fields(&format!("{{{text}}}"), false)
+        }
+    };
+    if let (Some(a), Some(b)) = (before.strip_prefix('-'), after.strip_prefix('+')) {
+        if let Some(old) = fragment(a) {
+            return fragment(b).is_some_and(|new| old == new);
+        }
+    }
+    false
+}
+
 fn fields(raw: &str, html: bool) -> Option<Fields> {
     let mut found = Fields::new();
     if !html {
@@ -62,10 +86,10 @@ fn fields(raw: &str, html: bool) -> Option<Fields> {
         return Some(found);
     }
 
-    // Unique, machine-readable instants only. Localized prose and display
-    // times can legitimately differ. Compare actual instants across offsets.
+    // Keep external script tags but skip their bodies, CSS and comments.
     static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>").unwrap()
+        Regex::new(r"(?is)<!--.*?-->|(<script\b[^>]*>).*?</script\s*>|<style\b.*?</style\s*>")
+            .unwrap()
     });
     static PAGE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"(?i)<html\s[^>]*?\blang\s*=\s*["'][a-z-]+["']"#).unwrap());
@@ -73,13 +97,53 @@ fn fields(raw: &str, html: bool) -> Option<Fields> {
     static DATA: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)\s(data-[a-z0-9_-]{1,64})\s*=\s*["']([^"']{1,48})["']"#).unwrap()
     });
-    let doc = OPAQUE.replace_all(raw, "");
+    static ASSET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\s(?:src|href)\s*=\s*["'](/[-a-z0-9_./]{1,128}\.(?:css|js|mjs))\?v=([-a-z0-9_.]{1,48})["']"#).unwrap()
+    });
+    static ALTERNATE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\srel\s*=\s*["']alternate["']"#).unwrap());
+    static LANG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)\shreflang\s*=\s*["']([a-z-]{2,20})["']"#).unwrap());
+    static HREF: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)\shref\s*=\s*["']((?:https?://|/)[-a-z0-9_./]{1,240})["']"#).unwrap()
+    });
+    let doc = OPAQUE.replace_all(raw, "$1");
     if !PAGE.is_match(&doc) {
         return None;
     }
     let mut seen = BTreeSet::new();
     for tag in TAG.find_iter(&doc) {
-        for attr in DATA.captures_iter(tag.as_str()) {
+        let text = tag.as_str();
+        if text
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("<link"))
+            || text
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case("<script"))
+        {
+            if ALTERNATE.is_match(text) {
+                if let (Some(lang), Some(url)) = (LANG.captures(text), HREF.captures(text)) {
+                    let key = format!("hreflang={}", lang[1].to_ascii_lowercase());
+                    if seen.insert(key.clone()) {
+                        found.insert(key, Shape::Alternate(url[1].to_owned()));
+                    } else {
+                        found.remove(&key);
+                    }
+                }
+            }
+            for attr in ASSET.captures_iter(text) {
+                let path = &attr[1];
+                if path.starts_with("//") || path.split('/').any(|p| p.starts_with('.')) {
+                    continue;
+                }
+                if seen.insert(path.to_string()) {
+                    found.insert(path.to_string(), Shape::Revision(attr[2].to_string()));
+                } else {
+                    found.remove(path);
+                }
+            }
+        }
+        for attr in DATA.captures_iter(text) {
             let name = attr[1].to_ascii_lowercase();
             if !seen.insert(name.clone()) {
                 found.remove(&name);
@@ -99,7 +163,7 @@ fn locale(s: &str) -> bool {
 
 // Limit the query to one exact relative path under sibling language folders.
 // The unprefixed HTML page may be the site's default locale.
-fn family(path: &str) -> Option<(String, String)> {
+pub(crate) fn family(path: &str) -> Option<(String, String)> {
     if !path
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
@@ -136,6 +200,27 @@ fn family(path: &str) -> Option<(String, String)> {
     ))
 }
 
+pub(crate) fn local_git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root)
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE");
+    cmd
+}
+
+// A hook need only inspect the tracked siblings of this edit. Avoid a full
+// status scan and do not assume that peers changed in earlier tools are clean.
+type Prior<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
+pub(crate) fn after_edit(
+    repo: &GitRepoPaths,
+    paths: &[String],
+    prior: &Prior<'_>,
+) -> Vec<LocaleReview> {
+    review_scoped(repo, paths, paths, Some(prior))
+}
+
 fn siblings(
     repo: &GitRepoPaths,
     base: &str,
@@ -143,9 +228,8 @@ fn siblings(
     remaining: &mut usize,
 ) -> Vec<(String, String)> {
     let root = &repo.repo_top;
-    let mut cmd = Command::new("git");
-    cmd.current_dir(root)
-        .args(["ls-files", "-z", "--"])
+    let mut cmd = local_git(root);
+    cmd.args(["ls-files", "-z", "--"])
         .arg(format!(":(top,glob){base}*/{tail}"));
     if tail.ends_with(".html") {
         cmd.arg(format!(":(top,literal){base}{tail}"));
@@ -181,37 +265,84 @@ fn siblings(
         .collect()
 }
 
-fn previous(root: &Path, rel: &str, html: bool) -> Option<Fields> {
-    let info = Command::new("git")
-        .current_dir(root)
-        .args(["ls-tree", "-l", "HEAD", "--", rel])
+// Only request already eligible files. Tree modes and sizes are checked
+// before reading any blob. Up to 24 OIDs fit in a single small stdin write.
+fn previous(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<u8>>> {
+    use std::io::Write;
+    if paths.is_empty() {
+        return Some(BTreeMap::new());
+    }
+    let info = local_git(root)
+        .args(["ls-tree", "-l", "-z", "HEAD", "--"])
+        .args(paths)
         .output()
         .ok()?;
-    let meta = std::str::from_utf8(&info.stdout).ok()?.split_once('\t')?.0;
-    let mut parts = meta.split_whitespace();
-    if !matches!(parts.next(), Some("100644" | "100755")) || parts.next()? != "blob" {
+    if !info.status.success() {
         return None;
     }
-    let oid = parts.next()?;
-    if parts.next()?.parse::<usize>().ok()? > 300 * 1024 {
-        return None;
+    let mut request = String::new();
+    let mut expected = Vec::new();
+    for entry in info.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+        let (meta, path) = std::str::from_utf8(entry).ok()?.split_once('\t')?;
+        let mut parts = meta.split_whitespace();
+        if !paths.contains(&path)
+            || !matches!(parts.next(), Some("100644" | "100755"))
+            || parts.next()? != "blob"
+        {
+            continue;
+        }
+        let id = parts.next()?;
+        let size = parts.next()?.parse::<usize>().ok()?;
+        if size > 300 * 1024 || expected.len() >= MAX_FILES {
+            continue;
+        }
+        request.push_str(id);
+        request.push('\n');
+        expected.push((path, id, size));
     }
-    let out = Command::new("git")
-        .current_dir(root)
-        .args(["cat-file", "blob", oid])
-        .output()
+    let mut result = BTreeMap::new();
+    if expected.is_empty() {
+        return Some(result);
+    }
+    let mut child = local_git(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    let raw = std::str::from_utf8(&out.stdout).ok()?;
-    if !out.status.success() || contains_secret(raw) {
+    let sent = child.stdin.take()?.write_all(request.as_bytes());
+    let out = child.wait_with_output().ok()?;
+    if sent.is_err() || !out.status.success() {
         return None;
     }
-    fields(raw, html)
+    let mut data = out.stdout.as_slice();
+    for (path, id, size) in expected {
+        data = data.strip_prefix(format!("{id} blob {size}\n").as_bytes())?;
+        let raw = data.get(..size)?;
+        data = data.get(size..)?.strip_prefix(b"\n")?;
+        if let Ok(text) = std::str::from_utf8(raw) {
+            if !text.contains('\0') && !contains_secret(text) {
+                result.insert(path.to_owned(), raw.to_vec());
+            }
+        }
+    }
+    data.is_empty().then_some(result)
 }
 
-pub(super) fn review(
+pub(crate) fn review(
     repo: &GitRepoPaths,
     inspected: &[String],
     dirty: &[String],
+) -> Vec<LocaleReview> {
+    review_scoped(repo, inspected, dirty, None)
+}
+
+fn review_scoped(
+    repo: &GitRepoPaths,
+    inspected: &[String],
+    dirty: &[String],
+    prior: Option<&Prior<'_>>,
 ) -> Vec<LocaleReview> {
     if dirty.is_empty() {
         return Vec::new();
@@ -231,15 +362,46 @@ pub(super) fn review(
             break;
         }
         let mut snapshots = BTreeMap::new();
-        for (path, raw) in siblings(repo, &base, &tail, &mut remaining) {
+        let mut previous_edits = BTreeMap::new();
+        let peers = siblings(repo, &base, &tail, &mut remaining);
+        // Hook payloads do not enumerate earlier edits. Check the committed
+        // versions of all eligible siblings, without running status or diff.
+        let needs_head = |path: &String| prior.is_some() || dirty.contains(path);
+        let paths: Vec<_> = peers
+            .iter()
+            .filter(|(p, _)| needs_head(p))
+            .map(|(p, _)| p.as_str())
+            .collect();
+        let Some(mut committed) = previous(&repo.repo_top, &paths) else {
+            continue;
+        };
+        for (path, raw) in peers {
             let Some(now) = fields(&raw, html) else {
                 continue;
             };
-            let old = if dirty.contains(&path) {
-                let Some(old) = previous(&repo.repo_top, &path, html) else {
+            if let Some(prior) = prior {
+                if changed.contains(&path) {
+                    if let Some(prev) = prior(&path, &raw).and_then(|before| fields(&before, html))
+                    {
+                        previous_edits.insert(path.clone(), prev);
+                    }
+                }
+            }
+            let old = if needs_head(&path) {
+                let Some(prev) = committed.remove(&path) else {
                     continue;
                 };
-                old
+                if prev == raw.as_bytes() {
+                    now.clone()
+                } else {
+                    let Some(old) = std::str::from_utf8(&prev)
+                        .ok()
+                        .and_then(|raw| fields(raw, html))
+                    else {
+                        continue;
+                    };
+                    old
+                }
             } else {
                 now.clone()
             };
@@ -265,11 +427,18 @@ pub(super) fn review(
             for field in old.keys().chain(now.keys()).collect::<BTreeSet<_>>() {
                 let before = old.get(field);
                 let after = now.get(field);
-                if before == after {
+                if before == after
+                    || (prior.is_some()
+                        && previous_edits
+                            .get(file)
+                            .is_none_or(|prev| prev.get(field) == after))
+                {
                     continue;
                 }
                 let kind = match (before, after) {
                     (Some(Shape::Instant(_)), Some(Shape::Instant(_))) => "timestamp",
+                    (Some(Shape::Revision(_)), Some(Shape::Revision(_))) => "asset_version",
+                    (Some(Shape::Alternate(_)), Some(Shape::Alternate(_))) => "alternate",
                     (Some(Shape::Slots(_)), Some(Shape::Slots(_))) => "placeholders",
                     (Some(Shape::Slots(_)), None) => "removed_key",
                     (None, Some(Shape::Slots(_))) => "added_key",
@@ -307,6 +476,11 @@ pub(super) fn review(
 }
 
 impl LocaleReview {
+    pub(crate) fn topic(&self) -> String {
+        let (base, tail) = family(&self.file).expect("reviewed locale path");
+        format!("{base}*/{tail} {} {}", self.kind, self.field)
+    }
+
     pub fn summary(&self) -> String {
         let more = self.peers.len().saturating_sub(2);
         let others = if more > 0 {

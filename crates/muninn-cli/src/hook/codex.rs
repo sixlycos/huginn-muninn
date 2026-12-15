@@ -94,12 +94,25 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
             {
                 return None;
             }
-            if queue(&repo, home, &ev, turn).is_err() {
+            let paths = edit_paths(&ev, &repo.repo_top);
+            if queue(&repo, home, &paths, turn).is_err() {
                 return Some(
                     json!({"systemMessage":"Huginn & Muninn · Could not schedule checks · muninn auto status"}),
                 );
             }
-            None
+            let rel: Vec<_> = paths
+                .iter()
+                .filter_map(|p| {
+                    p.strip_prefix(&repo.repo_top)
+                        .ok()?
+                        .to_str()
+                        .map(|s| s.replace('\\', "/"))
+                })
+                .collect();
+            let rel: Vec<_> = rel.iter().map(String::as_str).collect();
+            let note = advice::workflow_twins(&repo, home, turn, &paths, &ev)
+                .or_else(|| advice::locale_hint(&repo, home, &ev, turn, &rel, None))?;
+            Some(format_post_tool_context(ev.harness, Some(&note)))
         }
         "Stop" if payload["stop_hook_active"] != true => {
             turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
@@ -108,12 +121,12 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
     }
 }
 
-fn queue(repo: &GitRepoPaths, home: &Path, ev: &NormalizedEvent, turn: &str) -> anyhow::Result<()> {
+fn queue(repo: &GitRepoPaths, home: &Path, paths: &[PathBuf], turn: &str) -> anyhow::Result<()> {
     let watched = memory::auto::watched(repo, home)?;
     if watched.is_empty() {
         return Ok(());
     }
-    let mut paths = edit_paths(ev, &repo.repo_top);
+    let mut paths = paths.to_vec();
     let total = paths.len();
     paths.retain(|p| {
         p.starts_with(&repo.repo_top) && watched.contains(&repo_relative_path(repo, p))

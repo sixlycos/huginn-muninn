@@ -653,3 +653,304 @@ fn project_setup_cannot_write_through_a_linked_global_config() {
     assert_eq!(fs::read(&other).unwrap(), original);
     assert_eq!(fs::read(&local).unwrap(), original);
 }
+
+fn saved(p: &Project, file: &str, from: &str, to: &str) -> Value {
+    json!({"hook_event_name":"PostToolUse","tool_name":"apply_patch","cwd":p.root,
+           "session_id":"local","turn_id":"turn","tool_use_id":"change",
+           "tool_input":{"command":format!("*** Begin Patch\n*** Update File: {file}\n@@\n-{from}\n+{to}\n*** End Patch")},
+           "tool_response":"Exit code: 0\nOutput:\nSuccess."})
+}
+
+fn save(p: &Project, rel: &str, body: &str) {
+    let path = p.root.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+}
+
+fn baseline(p: &Project) {
+    git(&p.root, &["add", "."]);
+    git(
+        &p.root,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "baseline",
+        ],
+    );
+}
+
+#[test]
+fn passive_advice_on_both_edit_paths_is_scoped_quiet_and_nonblocking() {
+    for full in [false, true] {
+        let p = Project::new();
+        let en = "messages/en/note.json";
+        let fr = "messages/fr/note.json";
+        let old = r#"{"note":"Hello {name}"}"#;
+        let new = r#"{"note":"Hello {user}"}"#;
+        for file in [en, fr, "messages/es/note.json"] {
+            save(&p, file, old);
+        }
+        baseline(&p);
+        let emit = |body| if full { p.hook(body) } else { p.workflow(body) };
+        save(&p, en, new);
+        let event = saved(&p, en, old, new);
+        let result = emit(event.clone());
+        let h = &result["hookSpecificOutput"];
+        assert_eq!(h["hookEventName"], "PostToolUse", "{result}");
+        let note = h["additionalContext"].as_str().unwrap();
+        assert!(
+            note.contains("/note")
+                && note.contains(fr)
+                && !note.contains("Hello")
+                && note.len() <= 400,
+            "{note}"
+        );
+        assert!(h.get("permissionDecision").is_none() && result.get("decision").is_none());
+        assert_eq!(emit(event.clone()), json!({}));
+        let mut next = saved(&p, fr, old, new);
+        next["tool_use_id"] = json!("second");
+        save(&p, fr, new);
+        assert_eq!(emit(next), json!({}), "do not nag during a rollout");
+        let mut finished = event.clone();
+        finished["turn_id"] = json!("later");
+        finished["tool_use_id"] = json!("third");
+        save(&p, "messages/es/note.json", new);
+        assert_eq!(emit(finished), json!({}));
+        if !full {
+            assert!(!p.root.join(".git/muninn").exists());
+            assert_eq!(p.stop("turn"), json!({}));
+        }
+    }
+}
+
+#[test]
+fn passive_review_ignores_failed_remote_private_and_unrelated_changes() {
+    let p = Project::new();
+    let en = "messages/en/card.json";
+    let old = "{\n \"note\":\"{name}\",\n \"title\":\"Title\"\n}";
+    let changed = old.replace("{name}", "{user}");
+    for lang in ["en", "fr"] {
+        for file in ["card", "credentials"] {
+            save(&p, &format!("messages/{lang}/{file}.json"), old);
+        }
+    }
+    baseline(&p);
+    save(&p, en, &changed);
+    let event = saved(&p, en, old, &changed);
+    for (key, value) in [
+        ("tool_target_is_remote", json!(true)),
+        ("tool_response", json!("Exit code: 1")),
+        ("is_interrupt", json!(true)),
+    ] {
+        let mut failed = event.clone();
+        failed[key] = value;
+        assert_eq!(p.workflow(failed), json!({}));
+    }
+    assert_eq!(
+        p.send(p.cli().env("MUNINN_CODEX", "off").arg("codex-hook"), event),
+        json!({})
+    );
+    save(&p, en, &changed.replace("Title", "New"));
+    assert_eq!(
+        p.workflow(saved(&p, en, r#""title":"Title""#, r#""title":"New""#)),
+        json!({})
+    );
+    let private = "messages/en/credentials.json";
+    save(&p, private, &changed);
+    assert_eq!(p.workflow(saved(&p, private, old, &changed)), json!({}));
+    save(&p, "src/readme.md", "ok");
+    assert_eq!(
+        p.workflow(saved(&p, "src/readme.md", "hello", "ok")),
+        json!({})
+    );
+    assert!(!p.root.join(".git/muninn").exists());
+}
+
+#[test]
+fn passive_html_revision_is_confined_and_uses_the_real_peer_state() {
+    let p = Project::new();
+    let old = r#"<html lang="en"><script src="/assets/site.js?v=one"></script></html>"#;
+    let new = old.replace("one", "two");
+    for rel in [
+        "public/page.html",
+        "public/de/page.html",
+        "public/ja/page.html",
+    ] {
+        save(&p, rel, old);
+    }
+    baseline(&p);
+    save(&p, "public/page.html", &new);
+    save(&p, "public/ja/page.html", &new);
+    git(&p.root, &["add", "public/ja/page.html"]);
+    let result = p.workflow(saved(&p, "public/page.html", old, &new));
+    let hint = result["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hint.contains("site.js") && hint.contains("de/page.html") && !hint.contains("ja/page.html"),
+        "{hint}"
+    );
+    assert!(!hint.contains("one") && !hint.contains("two"));
+}
+
+#[test]
+fn passive_declared_partners_respect_separate_edits_and_do_not_run_commands() {
+    for full in [false, true] {
+        let p = Project::new();
+        save(
+            &p,
+            ".muninn/contracts.toml",
+            "[[twins]]\nanchor='src/a.txt'\nsync=['src/b.txt']\nreason='update both'\n",
+        );
+        for rel in ["src/a.txt", "src/b.txt"] {
+            save(&p, rel, "old");
+        }
+        baseline(&p);
+        let emit = |body| if full { p.hook(body) } else { p.workflow(body) };
+        save(&p, "src/a.txt", "new");
+        let notice = emit(saved(&p, "src/a.txt", "old", "new"));
+        assert!(notice.to_string().contains("src/b.txt"), "{notice}");
+        git(&p.root, &["add", "src/a.txt"]);
+        save(&p, "src/b.txt", "new");
+        let mut later = saved(&p, "src/b.txt", "old", "new");
+        later["tool_use_id"] = json!("later");
+        assert_eq!(emit(later), json!({}), "the partner is staged");
+    }
+}
+
+#[test]
+fn passive_alternate_review_names_only_the_language_and_the_stale_peer() {
+    let p = Project::new();
+    let old = r#"<html lang="de"><link rel="alternate" hreflang="de" href="https://example.org/old"></html>"#;
+    let new = old.replace("/old", "/next");
+    for rel in ["news.html", "es/news.html", "ja/news.html"] {
+        save(&p, rel, old);
+    }
+    save(&p, "fr/news.html", &old.replace("old", "exception"));
+    baseline(&p);
+    save(&p, "news.html", &new);
+    save(&p, "es/news.html", &new);
+    let e = saved(&p, "news.html", old, &new);
+    let output = p.workflow(e);
+    let hint = output["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hint.contains("hreflang=de") && hint.contains("ja/news.html"),
+        "{hint}"
+    );
+    assert!(
+        !hint.contains("example.org") && !hint.contains("fr/news.html"),
+        "{hint}"
+    );
+}
+
+#[test]
+fn passive_minified_prose_does_not_resurface_an_earlier_placeholders_edit() {
+    let p = Project::new();
+    let src = "translations/en/page.json";
+    let old = r#"{"title":"One","offer":"{price}"}"#;
+    let pending = old.replace("price", "total");
+    for rel in [src, "translations/ja/page.json"] {
+        save(&p, rel, old);
+    }
+    baseline(&p);
+    let new = pending.replace("One", "Two");
+    save(&p, src, &new);
+    assert_eq!(p.workflow(saved(&p, src, &pending, &new)), json!({}));
+}
+
+#[test]
+fn passive_glob_stays_attributed_to_the_edit_when_another_anchor_is_dirty() {
+    for full in [false, true] {
+        let p = Project::new();
+        save(
+            &p,
+            ".muninn/contracts.toml",
+            "[[twins]]\nanchor='src/*.txt'\nsync=['docs.txt']\nreason='keep aligned'\n",
+        );
+        for rel in ["src/a.txt", "src/b.txt", "docs.txt"] {
+            save(&p, rel, "old");
+        }
+        baseline(&p);
+        for rel in ["src/a.txt", "src/b.txt"] {
+            save(&p, rel, "new");
+        }
+        let event = saved(&p, "src/b.txt", "old", "new");
+        let out = if full {
+            p.hook(event)
+        } else {
+            p.workflow(event)
+        };
+        assert!(
+            out.to_string().contains("docs.txt") && out.to_string().contains("src/b.txt"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn passive_feedback_is_limited_to_the_changed_field_and_once_per_event() {
+    let p = Project::new();
+    let en = "lang/en/display.json";
+    let mut base =
+        json!({"account":{"title":"{price}"},"profile":{"title":"{price}"},"z":"{price}"});
+    for i in 0..14 {
+        base[format!("a{i}")] = json!("{price}");
+    }
+    for file in [en, "lang/de/display.json"] {
+        save(&p, file, &base.to_string());
+    }
+    baseline(&p);
+    let mut before = base;
+    for i in 0..14 {
+        before[format!("a{i}")] = json!("{net}");
+    }
+    before["account"]["title"] = json!("{fee}");
+    let mut after = before.clone();
+    after["profile"]["title"] = json!("{fee}");
+    after["z"] = json!("{net}");
+    save(&p, en, &after.to_string());
+    let event = saved(&p, en, &before.to_string(), &after.to_string());
+    let out = p.workflow(event.clone());
+    assert!(out.to_string().contains("/profile/title"), "{out}");
+    assert_eq!(p.workflow(event), json!({}));
+}
+
+#[test]
+fn passive_recursive_partner_globs_include_direct_files_and_nested_files() {
+    let p = Project::new();
+    save(
+        &p,
+        ".muninn/contracts.toml",
+        "[[twins]]\nanchor='src/**/*.txt'\nsync=['docs/**/*.md']\nreason='keep aligned'\n",
+    );
+    for rel in ["src/a.txt", "docs/page.md"] {
+        save(&p, rel, "old");
+    }
+    baseline(&p);
+    save(&p, "src/a.txt", "new");
+    let mut e = saved(&p, "src/a.txt", "old", "new");
+    assert!(p.workflow(e.clone()).to_string().contains("docs/**/*.md"));
+    save(&p, "docs/page.md", "new");
+    git(&p.root, &["add", "docs/page.md"]);
+    e["turn_id"] = json!("two");
+    assert_eq!(p.workflow(e), json!({}));
+}
+
+#[test]
+fn passive_multiline_alternate_detects_only_href_change() {
+    let p = Project::new();
+    let old = "<html lang='en'>\n<link rel='alternate' hreflang='de'\n href='/old'>\n</html>";
+    for rel in ["a.html", "de/a.html"] {
+        save(&p, rel, old);
+    }
+    baseline(&p);
+    save(&p, "a.html", &old.replace("/old", "/new"));
+    let e = saved(&p, "a.html", " href='/old'>", " href='/new'>");
+    assert!(p.workflow(e).to_string().contains("hreflang=de"));
+}

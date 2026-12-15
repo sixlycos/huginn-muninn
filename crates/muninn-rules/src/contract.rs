@@ -1020,11 +1020,57 @@ pub fn load_shared_contracts_checked(
     }
 }
 
+impl TwinContract {
+    /// Both the verifier and post-edit advice use the same direction and glob rules.
+    pub fn missing<'a>(
+        &'a self,
+        inspected: &'a BTreeSet<String>,
+        dirty: &BTreeSet<String>,
+    ) -> Option<(&'a str, Vec<&'a str>)> {
+        let matcher = build_single_glob(&self.anchor)?;
+        if let Some(file) = inspected
+            .iter()
+            .find(|f| dirty.contains(*f) && matcher.is_match(f))
+        {
+            let missing: Vec<_> = self
+                .sync
+                .iter()
+                .filter(|s| {
+                    !dirty.contains(*s)
+                        && !build_single_glob(s)
+                            .is_some_and(|g| dirty.iter().any(|p| g.is_match(p)))
+                })
+                .map(String::as_str)
+                .collect();
+            return (!missing.is_empty()).then_some((file, missing));
+        }
+        if self.anchor.contains(['*', '?']) || dirty.iter().any(|p| matcher.is_match(p)) {
+            return None;
+        }
+        self.sync
+            .iter()
+            .find(|s| !s.contains(['*', '?']) && inspected.contains(*s) && dirty.contains(*s))
+            .map(|s| (s.as_str(), vec![self.anchor.as_str()]))
+    }
+}
+
 /// Evaluate declarative shared contracts + active local twin antibodies against `dirty_files`.
 pub fn evaluate_contracts(
     ws_root: &Path,
     shared: &SharedContractManifest,
     private: &PrivateImmunityStore,
+    dirty_files: &[String],
+) -> Vec<ContractFinding> {
+    evaluate_edit_contracts(ws_root, shared, private, dirty_files, dirty_files)
+}
+
+/// Check content only for files in the tool event. Other edits can satisfy
+/// pairing rules without authorizing reads of their contents.
+pub fn evaluate_edit_contracts(
+    ws_root: &Path,
+    shared: &SharedContractManifest,
+    private: &PrivateImmunityStore,
+    inspected: &[String],
     dirty_files: &[String],
 ) -> Vec<ContractFinding> {
     let mut findings = Vec::new();
@@ -1034,59 +1080,29 @@ pub fn evaluate_contracts(
         .filter(|s| !s.is_empty())
         .collect();
 
+    let inspected_set: BTreeSet<_> = inspected
+        .iter()
+        .map(|f| clean_rel_norm(f))
+        .filter(|s| !s.is_empty())
+        .collect();
     // 1. Evaluate shared [[twins]] (require ALL sync partners + bidirectional check for exact paths!)
     for tw in &shared.twins {
-        let Some(matcher) = build_single_glob(&tw.anchor) else {
-            continue;
-        };
-        let triggered: Vec<&String> = dirty_set.iter().filter(|f| matcher.is_match(f)).collect();
-        let sev = if tw.severity.trim().is_empty() {
-            "error"
-        } else {
-            tw.severity.as_str()
-        };
-        if !triggered.is_empty() {
-            let missing_sync: Vec<&str> = tw
-                .sync
-                .iter()
-                .filter(|s| {
-                    !(dirty_set.contains(*s)
-                        || build_single_glob(s)
-                            .is_some_and(|gm| dirty_set.iter().any(|df| gm.is_match(df))))
-                })
-                .map(String::as_str)
-                .collect();
-            if !missing_sync.is_empty() {
-                findings.push(ContractFinding {
-                    kind: "twin_missing".to_string(),
-                    severity: sev.to_string(),
-                    id: format!("twin:{}", tw.anchor),
-                    file: triggered[0].clone(),
-                    message: format!(
-                        "Modified `{}` without twin [{}] — {}",
-                        triggered[0],
-                        missing_sync.join(", "),
-                        tw.reason
-                    ),
-                });
-            }
-        } else if !tw.anchor.contains('*') && !tw.anchor.contains('?') {
-            // Bidirectional check when a declared sync partner was edited without `tw.anchor`
-            for s in &tw.sync {
-                if !s.contains('*') && !s.contains('?') && dirty_set.contains(s) {
-                    findings.push(ContractFinding {
-                        kind: "twin_missing".to_string(),
-                        severity: sev.to_string(),
-                        id: format!("twin:{}", tw.anchor),
-                        file: s.clone(),
-                        message: format!(
-                            "Modified `{s}` without twin [{}] — {}",
-                            tw.anchor, tw.reason
-                        ),
-                    });
-                    break;
-                }
-            }
+        if let Some((file, missing)) = tw.missing(&inspected_set, &dirty_set) {
+            findings.push(ContractFinding {
+                kind: "twin_missing".to_string(),
+                severity: if tw.severity.trim().is_empty() {
+                    default_error_severity()
+                } else {
+                    tw.severity.clone()
+                },
+                id: format!("twin:{}", tw.anchor),
+                file: file.to_owned(),
+                message: format!(
+                    "Modified `{file}` without twin [{}] — {}",
+                    missing.join(", "),
+                    tw.reason
+                ),
+            });
         }
     }
 
@@ -1124,13 +1140,16 @@ pub fn evaluate_contracts(
         }
     }
 
+    if shared.invariants.is_empty() {
+        return findings;
+    }
     // 3. Evaluate shared [[invariants]] purely in-memory
     for inv in &shared.invariants {
         let Some(matcher) = build_single_glob(&inv.anchor) else {
             continue;
         };
         let compiled_rx = inv.forbid_regex.as_ref().and_then(|r| Regex::new(r).ok());
-        for df in &dirty_set {
+        for df in &inspected_set {
             if !matcher.is_match(df) {
                 continue;
             }
