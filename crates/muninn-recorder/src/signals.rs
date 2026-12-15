@@ -278,6 +278,17 @@ pub fn parse_agy_command_result(result_text: &str) -> Option<(i32, &str)> {
     Some((code, rest))
 }
 
+/// Reserved for an unfulfilled explicit test request (not a failing test).
+pub const VERIFY_INCOMPLETE: i32 = 4;
+pub fn is_incomplete_verify(program: &str, subcommand: &str, exit: i32) -> bool {
+    exit == VERIFY_INCOMPLETE
+        && subcommand == "verify"
+        && matches!(
+            program.rsplit(['/', '\\']).next(),
+            Some("muninn" | "muninn.exe" | "cm" | "cm.exe")
+        )
+}
+
 pub fn classify_check(command: &str) -> FailureKind {
     match command.trim() {
         "cargo check" => FailureKind::CargoCheck,
@@ -409,7 +420,15 @@ pub fn record_shell_failure(
     diagnostic: Option<(&str, &str, usize, usize)>,
     now_ts: i64,
 ) -> Option<String> {
-    if exit_code == 0 {
+    let mut words = command.split_whitespace();
+    if exit_code == 0
+        || (!command.contains([';', '|', '&', '\n'])
+            && is_incomplete_verify(
+                words.next().unwrap_or_default(),
+                words.next().unwrap_or_default(),
+                exit_code,
+            ))
+    {
         return None;
     }
 

@@ -33,6 +33,9 @@ use crate::trace_audit::{
     attach_runtime_file_auditors, harvest_confined_reads, DynamicFootprintStore,
 };
 
+mod evidence;
+use evidence::{Evidence, Status};
+
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
 const MAX_CACHED_PROOFS: usize = 128;
 const MAX_GREEN_TEMPLATES: usize = 512;
@@ -80,11 +83,16 @@ pub struct VerifierOutcome {
     pub failure_frame: Option<SourceFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw_log_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_run: Option<String>,
     pub raw_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReport {
+    pub status: Status,
+    #[serde(flatten)]
+    pub evidence: Evidence,
     pub ok: bool,
     pub elapsed_ms: u64,
     pub inspected_files: Vec<String>,
@@ -662,6 +670,9 @@ fn is_relevant_merkle_env_key(key: &str) -> bool {
         "RUSTFLAGS"
             | "CARGO_ENCODED_RUSTFLAGS"
             | "NODE_ENV"
+            | "NODE_OPTIONS"
+            | "DATABASE_URL"
+            | "TEST_DATABASE_URL"
             | "PYTHONPATH"
             | "GOFLAGS"
             | "CGO_ENABLED"
@@ -679,6 +690,8 @@ fn compute_cone_merkle(
     override_cone: Option<&[String]>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
+    // Older green records did not distinguish empty suites from real passes.
+    hasher.update(b"verify-evidence-v1\0");
     hasher.update(verifier.id.as_bytes());
     hasher.update(b"\0");
     hasher.update(verifier.program.as_bytes());
@@ -1172,19 +1185,6 @@ fn git_head_changed_files(ws_root: &Path) -> Vec<String> {
         .collect()
 }
 
-fn output_contradicts_zero_exit(v: &AffectedVerifier, raw_output: &str) -> bool {
-    if !matches!(
-        v.kind,
-        VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
-    ) {
-        return false;
-    }
-    let lower = strip_ansi(raw_output).to_ascii_lowercase();
-    lower.contains("no tests found")
-        || lower.contains("ran 0 tests")
-        || lower.contains("# tests 0\n")
-}
-
 fn sync_signals_ledger_for_outcome(
     repo: Option<&GitRepoPaths>,
     v: &AffectedVerifier,
@@ -1194,11 +1194,14 @@ fn sync_signals_ledger_for_outcome(
     let Some(r) = repo else {
         return;
     };
+    if crate::trace_audit::is_typecheck_verifier(v) && v.kind == VerifierKind::ZoneCommand {
+        return;
+    }
     let canonical_check = match v.kind {
         VerifierKind::CargoLibUnit | VerifierKind::CargoIntegrationTest => Some("cargo test"),
         VerifierKind::NodeTestFiles => Some("npm test"),
         VerifierKind::ZoneCommand if v.id.contains("rust") => Some("cargo check"),
-        VerifierKind::ZoneCommand if v.id.contains("node/ts") || v.id.contains("typescript") => {
+        VerifierKind::ZoneCommand if v.args.first().is_some_and(|a| a == "test") => {
             Some("npm test")
         }
         _ => None,
@@ -1237,6 +1240,7 @@ pub fn execute_verify(
 
     let canon_ws_opt = fs::canonicalize(ws_root).ok();
     let mut explicit_target_errors = Vec::new();
+    let mut evidence = Evidence::default();
     let raw_inspected: Vec<String> = if !explicit_targets.is_empty() {
         let mut expanded = BTreeSet::new();
         for raw_arg in explicit_targets {
@@ -1249,6 +1253,9 @@ pub fn execute_verify(
                 norm = ".".to_string();
             }
             if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, &norm) {
+                if evidence::named_test(&clean_rel) {
+                    evidence.requested_tests.insert(clean_rel.clone());
+                }
                 expanded.insert(clean_rel);
             } else if let Some((dir_rel, dir_full)) =
                 muninn_polyglot::causal::resolve_confined_workspace_dir(ws_root, &norm)
@@ -1282,6 +1289,9 @@ pub fn execute_verify(
                 && git_file_existed_in_head(ws_root, &norm)
             {
                 // Deleted tracked workspace file
+                if evidence::named_test(&norm) {
+                    evidence.requested_tests.insert(norm.clone());
+                }
                 expanded.insert(norm);
             } else {
                 explicit_target_errors.push(ContractFinding {
@@ -1460,8 +1470,12 @@ pub fn execute_verify(
 
     if fast_in_memory_only {
         let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
-        let ok = !has_blocking_contract && caller_breaks.is_empty();
+        evidence.finish(graph, &[], &[], true);
+        let status = evidence.status(has_blocking_contract || !caller_breaks.is_empty(), true);
+        let ok = status.exit() == 0;
         return Ok(VerifyReport {
+            status,
+            evidence,
             ok,
             elapsed_ms: start.elapsed().as_millis() as u64,
             inspected_files: inspected,
@@ -1482,6 +1496,7 @@ pub fn execute_verify(
         graph.affected_verifiers(ws_root, &verifier_seeds)
     };
 
+    let mut declared_links = BTreeMap::<String, BTreeSet<String>>::new();
     // Wire declarative `[[verifiers]]` from `.muninn/contracts.toml`!
     for vr in &shared_contracts.verifiers {
         if muninn_rules::contract::anchor_matches_any_path(&vr.anchor, &inspected) {
@@ -1499,6 +1514,17 @@ pub fn execute_verify(
                 });
             } else {
                 for rv in resolved {
+                    for path in &inspected {
+                        if muninn_rules::contract::anchor_matches_any_path(
+                            &vr.anchor,
+                            std::slice::from_ref(path),
+                        ) {
+                            declared_links
+                                .entry(path.clone())
+                                .or_default()
+                                .insert(rv.id.clone());
+                        }
+                    }
                     if !verifiers.iter().any(|existing| existing.id == rv.id) {
                         verifiers.push(rv);
                     }
@@ -1509,6 +1535,21 @@ pub fn execute_verify(
 
     let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
 
+    // Resolve per-file provenance before execution, using the *previous* traces.
+    evidence.project_gaps = graph.node_test_selection_gaps(ws_root, &verifier_seeds);
+    let verifiers = evidence::isolate_named(verifiers, &evidence.requested_tests);
+    let no_links = BTreeSet::new();
+    for path in &inspected {
+        let mut seeds = dynamic_footprints.seeds_for_dynamic_inputs(std::slice::from_ref(path));
+        seeds.push(path.clone());
+        evidence.link(
+            graph,
+            path,
+            &seeds,
+            &verifiers,
+            declared_links.get(path).unwrap_or(&no_links),
+        );
+    }
     let mut proof_cache = repo
         .map(|r| VerifyProofCache::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
@@ -1530,15 +1571,14 @@ pub fn execute_verify(
         let refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
         let merkle = compute_cone_merkle(ws_root, v, refined.as_deref());
 
-        if !no_cache {
+        // A database is mutable even if the source tree and connection string are unchanged.
+        let stateful = v.id.contains(".integration.test.")
+            || v.id.contains(":db:")
+            || v.args.iter().any(|a| a.ends_with(":db"));
+        if !no_cache && !stateful {
             if let Some(hit) = proof_cache.proofs.get(&v.id) {
                 if hit.merkle_hex == merkle {
                     cached_hits += 1;
-                    sync_signals_ledger_for_outcome(repo, v, true, 0);
-                    if let Some(ab) = private_immunity.record_recovery(&v.id, &inspected, graph) {
-                        learned_antibodies.push(ab.summary);
-                        immunity_dirty = true;
-                    }
                     outcomes.push(VerifierOutcome {
                         id: v.id.clone(),
                         command: cmd_display,
@@ -1550,6 +1590,7 @@ pub fn execute_verify(
                         anomaly_lines: Vec::new(),
                         failure_frame: None,
                         raw_log_id: None,
+                        not_run: None,
                         raw_bytes: 0,
                     });
                     continue;
@@ -1558,16 +1599,32 @@ pub fn execute_verify(
         }
 
         executed_runs += 1;
-        let (mut exit_code, run_ms, mut raw_output, traced_reads) =
+        let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
-        if exit_code == 0 && output_contradicts_zero_exit(v, &raw_output) {
-            exit_code = 1;
-            raw_output.push_str("\n[empty-test-guard] Verifier exited 0 but executed 0 tests.");
-        }
         let raw_bytes = raw_output.len();
+        if let Some(reason) = evidence::not_run(v, exit_code, &raw_output) {
+            proof_cache.proofs.remove(&v.id);
+            if exit_code != 0 || evidence.requested_tests.is_empty() {
+                all_verifiers_ok = false;
+            }
+            outcomes.push(VerifierOutcome {
+                id: v.id.clone(),
+                command: cmd_display,
+                passed: false,
+                cached: false,
+                exit_code,
+                elapsed_ms: run_ms,
+                merkle_proof: merkle,
+                anomaly_lines: vec![reason.clone()],
+                failure_frame: None,
+                raw_log_id: None,
+                not_run: Some(reason),
+                raw_bytes,
+            });
+            continue;
+        }
 
         if exit_code == 0 {
-            sync_signals_ledger_for_outcome(repo, v, true, 0);
             if dynamic_footprints.record_passing_trace(v, traced_reads, graph) {
                 footprints_dirty = true;
             }
@@ -1581,14 +1638,16 @@ pub fn execute_verify(
                     proof_cache.proofs.remove(&first_key);
                 }
             }
-            proof_cache.proofs.insert(
-                v.id.clone(),
-                ProofEntry {
-                    merkle_hex: post_merkle.clone(),
-                    verified_at_ms: Utc::now().timestamp_millis(),
-                    elapsed_ms: run_ms,
-                },
-            );
+            if !stateful {
+                proof_cache.proofs.insert(
+                    v.id.clone(),
+                    ProofEntry {
+                        merkle_hex: post_merkle.clone(),
+                        verified_at_ms: Utc::now().timestamp_millis(),
+                        elapsed_ms: run_ms,
+                    },
+                );
+            }
             if let Some(ab) = private_immunity.record_recovery(&v.id, &inspected, graph) {
                 learned_antibodies.push(ab.summary);
                 immunity_dirty = true;
@@ -1604,6 +1663,7 @@ pub fn execute_verify(
                 anomaly_lines: Vec::new(),
                 failure_frame: None,
                 raw_log_id: None,
+                not_run: None,
                 raw_bytes,
             });
         } else {
@@ -1654,6 +1714,7 @@ pub fn execute_verify(
                 anomaly_lines: anomalies,
                 failure_frame: frame,
                 raw_log_id: log_id,
+                not_run: None,
                 raw_bytes,
             });
         }
@@ -1671,9 +1732,23 @@ pub fn execute_verify(
         }
     }
 
+    evidence.finish(graph, &verifiers, &outcomes, false);
+    if all_verifiers_ok && evidence.incomplete_tests.is_empty() {
+        for (v, out) in verifiers.iter().zip(&outcomes) {
+            if out.passed && !out.cached {
+                sync_signals_ledger_for_outcome(repo, v, true, 0);
+            }
+        }
+    }
     let selected_units: usize = verifiers.iter().map(|v| v.target_unit_count()).sum();
-    let ok = !has_blocking_contract && caller_breaks.is_empty() && all_verifiers_ok;
+    let status = evidence.status(
+        has_blocking_contract || !caller_breaks.is_empty() || !all_verifiers_ok,
+        false,
+    );
+    let ok = status.exit() == 0;
     Ok(VerifyReport {
+        status,
+        evidence,
         ok,
         elapsed_ms: start.elapsed().as_millis() as u64,
         inspected_files: inspected,
@@ -1690,33 +1765,42 @@ pub fn execute_verify(
 
 pub fn format_verify_report_human(rep: &VerifyReport) -> String {
     let mut lines = Vec::new();
-    let skipped = rep
-        .total_workspace_verifiers_est
-        .saturating_sub(rep.selected_verifiers);
-
-    if rep.ok {
-        let proof_tag = rep
-            .outcomes
-            .first()
-            .map(|o| format!(" [proof: {}]", o.merkle_proof))
-            .unwrap_or_default();
+    let e = &rep.evidence;
+    let title = match rep.status {
+        Status::Failed => "FAIL verify",
+        Status::Incomplete => "INCOMPLETE verify",
+        Status::Passed => "PASS verify",
+        Status::PreflightOnly => "Preflight only",
+        Status::NotApplicable => "No applicable tests",
+        Status::NoTests => "No linked tests",
+        Status::ChecksOnly => "Checks only",
+    };
+    lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
+    for item in &e.incomplete_tests {
+        lines.push(format!("  ! incomplete: {} — {}", item.path, item.reason));
+    }
+    if !e.unmapped_files.is_empty() {
+        let shown = e.unmapped_files.len().min(6);
+        let rest = e.unmapped_files.len() - shown;
+        let more = if rest > 0 {
+            format!(" (+{rest} more)")
+        } else {
+            String::new()
+        };
         lines.push(format!(
-            "PASS verify · {}ms · {}/{} affected targets green ({} cached, {} ran, {} untouched skipped){proof_tag}",
-            rep.elapsed_ms,
-            rep.selected_verifiers,
-            rep.total_workspace_verifiers_est,
-            rep.cached_hits,
-            rep.executed_runs,
-            skipped
-        ));
-    } else {
-        lines.push(format!(
-            "FAIL verify · {}ms · {} file(s) in causal cone",
-            rep.elapsed_ms,
-            rep.inspected_files.len()
+            "  ? No test link: {}{more}. Review project checks or add a focused test.",
+            e.unmapped_files[..shown].join(", ")
         ));
     }
-
+    if e.project_gaps.len() > 6 {
+        lines.push(format!(
+            "  ? {} project gaps (first 6 below, use --json for all)",
+            e.project_gaps.len()
+        ));
+    }
+    for gap in e.project_gaps.iter().take(6) {
+        lines.push(format!("  ? {gap}"));
+    }
     for cf in &rep.contract_findings {
         lines.push(format!(
             "  ! [{} · {}] {}",
@@ -1737,6 +1821,10 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
 
     for out in &rep.outcomes {
         if out.passed {
+            continue;
+        }
+        if let Some(reason) = &out.not_run {
+            lines.push(format!("  ! {} — {}", out.id, reason));
             continue;
         }
         lines.push(format!(

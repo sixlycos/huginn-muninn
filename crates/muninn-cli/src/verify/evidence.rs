@@ -1,0 +1,338 @@
+//! Keep intent separate from the command plan. A successful type check or a
+//! neighbouring test cannot discharge a request to run a particular file.
+use super::*;
+use crate::trace_audit::is_typecheck_verifier;
+use muninn_polyglot::causal::is_test_rel_path;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Passed,
+    Failed,
+    Incomplete,
+    PreflightOnly,
+    NoTests,
+    ChecksOnly,
+    NotApplicable,
+}
+impl Status {
+    pub fn exit(self) -> i32 {
+        match self {
+            Self::Failed => 1,
+            Self::Incomplete => muninn_recorder::signals::VERIFY_INCOMPLETE,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingTest {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Evidence {
+    pub requested_tests: BTreeSet<String>,
+    pub incomplete_tests: Vec<MissingTest>,
+    pub unmapped_files: Vec<String>,
+    pub project_gaps: Vec<String>,
+    pub test_targets: usize,
+    pub typecheck_targets: usize,
+    pub other_checks: usize,
+    pub test_links: BTreeMap<String, BTreeSet<String>>,
+}
+
+pub fn named_test(path: &str) -> bool {
+    let p = Path::new(path);
+    (is_test_rel_path(path)
+        || matches!(
+            p.file_stem().and_then(|s| s.to_str()),
+            Some("test" | "spec")
+        ))
+        && BuiltinLang::from_path(p).is_some()
+}
+
+fn test_kind(v: &AffectedVerifier) -> bool {
+    match v.kind {
+        VerifierKind::CargoCheckPackage => false,
+        VerifierKind::ZoneCommand => {
+            v.id.contains(".test:") || v.args.first().is_some_and(|a| a == "test")
+        }
+        _ => true,
+    }
+}
+
+// Only split already file-addressable runners. Preserve loader/order/flags and
+// keep the full dependency set. Never infer success for one file from a batch.
+pub fn isolate_named(
+    verifiers: Vec<AffectedVerifier>,
+    named: &BTreeSet<String>,
+) -> Vec<AffectedVerifier> {
+    if named.is_empty() {
+        return verifiers;
+    }
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for v in verifiers {
+        let labels = v.display_target_labels();
+        let n = labels.len();
+        let split = matches!(
+            v.kind,
+            VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
+        ) && n > 1
+            && labels.iter().any(|f| named.contains(f))
+            && n <= v.args.len()
+            && labels
+                .iter()
+                .zip(&v.args[v.args.len() - n..])
+                .all(|(path, arg)| {
+                    let file = arg.strip_prefix("./").unwrap_or(arg);
+                    path == file || path == &format!("{}/{file}", v.cwd_rel)
+                });
+        if split {
+            let prefix = v.id.rsplit_once(':').unwrap().0;
+            for (path, arg) in labels.iter().zip(&v.args[v.args.len() - n..]) {
+                let mut single = v.clone();
+                single.id = format!("{prefix}:{path}");
+                single.args.truncate(v.args.len() - n);
+                single.args.push(arg.clone());
+                if seen.insert(single.id.clone()) {
+                    out.push(single);
+                }
+            }
+        } else if seen.insert(v.id.clone()) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn targets(v: &AffectedVerifier, graph: &CausalWorkspaceGraph) -> Vec<String> {
+    match v.kind {
+        VerifierKind::StandaloneScript => {
+            v.id.split_once(':')
+                .map(|(_, f)| vec![f.to_owned()])
+                .unwrap_or_default()
+        }
+        VerifierKind::NodeTestFiles | VerifierKind::PytestFiles => v.display_target_labels(),
+        // An opaque package script cannot prove individual files. A direct
+        // node entry point names exactly one file, even when invoked via npm.
+        VerifierKind::ZoneCommand if test_kind(v) => {
+            let wd = if v.cwd_rel == "." { "" } else { &v.cwd_rel };
+            let manifest = Path::new(&graph.report.workspace_root)
+                .join(wd)
+                .join("package.json");
+            let Some(json) = fs::read(manifest)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            else {
+                return Vec::new();
+            };
+            let parts = json["scripts"]["test"]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>();
+            match parts.as_slice() {
+                ["node", file]
+                    if !file.starts_with('-')
+                        && file
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || "./_-".contains(c)) =>
+                {
+                    vec![Path::new(wd)
+                        .join(file.trim_start_matches("./"))
+                        .to_string_lossy()
+                        .replace('\\', "/")]
+                }
+                _ => Vec::new(),
+            }
+        }
+        VerifierKind::CargoIntegrationTest => graph
+            .rust_packages
+            .iter()
+            .flat_map(|p| {
+                p.integration_tests.iter().filter_map(|(n, f)| {
+                    (v.id == format!("rust.test:{}:{n}", p.name)).then_some(f.clone())
+                })
+            })
+            .collect(),
+        VerifierKind::GoPackages => graph
+            .files
+            .keys()
+            .filter(|f| {
+                f.ends_with("_test.go")
+                    && v.args.iter().skip(1).any(|arg| {
+                        let wd = Path::new(v.cwd_rel.trim_start_matches("./"));
+                        Path::new(f).parent()
+                            == Some(
+                                wd.join(arg.trim_start_matches("./").trim_end_matches('.'))
+                                    .as_path(),
+                            )
+                    })
+            })
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+impl Evidence {
+    pub fn status(&self, failed: bool, fast: bool) -> Status {
+        if failed {
+            Status::Failed
+        } else if !self.incomplete_tests.is_empty() {
+            Status::Incomplete
+        } else if fast {
+            Status::PreflightOnly
+        } else if self.test_targets > 0 {
+            Status::Passed
+        } else if self.typecheck_targets + self.other_checks > 0 {
+            Status::ChecksOnly
+        } else if self.unmapped_files.is_empty() && self.project_gaps.is_empty() {
+            Status::NotApplicable
+        } else {
+            Status::NoTests
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        graph: &CausalWorkspaceGraph,
+        verifiers: &[AffectedVerifier],
+        outcomes: &[VerifierOutcome],
+        fast: bool,
+    ) {
+        let mut accounted = BTreeSet::new();
+        let mut missing = BTreeMap::new();
+        for (v, o) in verifiers.iter().zip(outcomes) {
+            if !test_kind(v) {
+                if is_typecheck_verifier(v) {
+                    self.typecheck_targets += 1;
+                } else {
+                    self.other_checks += 1;
+                }
+                continue;
+            }
+            let paths = targets(v, graph);
+            if o.not_run.is_none() {
+                self.test_targets += v.target_unit_count();
+            }
+            for path in &paths {
+                if !self.requested_tests.contains(path) {
+                    continue;
+                }
+                if let Some(reason) = &o.not_run {
+                    missing.insert(path.clone(), reason.clone());
+                } else if paths.len() == 1 || v.kind == VerifierKind::GoPackages {
+                    accounted.insert(path.clone());
+                }
+            }
+        }
+        for path in self.requested_tests.difference(&accounted) {
+            let reason = missing.remove(path).unwrap_or_else(|| {
+                if fast {
+                    "preflight only (--fast)".into()
+                } else {
+                    "no file-specific result or valid proof; check the project test entry point"
+                        .into()
+                }
+            });
+            self.incomplete_tests.push(MissingTest {
+                path: path.clone(),
+                reason,
+            });
+        }
+    }
+
+    pub fn link(
+        &mut self,
+        graph: &CausalWorkspaceGraph,
+        origin: &str,
+        seeds: &[String],
+        verifiers: &[AffectedVerifier],
+        declared: &BTreeSet<String>,
+    ) {
+        if BuiltinLang::from_path(Path::new(origin)).is_none() && seeds.is_empty() {
+            return;
+        }
+        let cone = graph.transitive_affected_files(seeds);
+        let mut links = BTreeSet::new();
+        for v in verifiers.iter().filter(|v| test_kind(v)) {
+            let paths = targets(v, graph);
+            for p in &paths {
+                if cone.contains(p) || declared.contains(&v.id) {
+                    links.insert(p.clone());
+                }
+            }
+            if paths.is_empty()
+                && (declared.contains(&v.id)
+                    || (v.kind == VerifierKind::CargoLibUnit
+                        && v.cone_files.iter().any(|f| f == origin))
+                    || (v.kind == VerifierKind::ZoneCommand
+                        && cone
+                            .iter()
+                            .any(|f| named_test(f) && v.cone_files.contains(f))))
+            {
+                links.insert(v.id.clone());
+            }
+        }
+        if !links.is_empty() {
+            self.test_links.insert(origin.to_owned(), links);
+        } else if BuiltinLang::from_path(Path::new(origin)).is_some()
+            && !self.requested_tests.contains(origin)
+        {
+            self.unmapped_files.push(origin.to_owned());
+        }
+    }
+}
+
+// Only use runner summaries. A standalone assertion script may pass silently.
+pub fn not_run(v: &AffectedVerifier, exit: i32, raw: &str) -> Option<String> {
+    if raw.starts_with("[spawn-error]") || raw.starts_with("[timeout]") {
+        return Some(raw.lines().next().unwrap_or_default().to_owned());
+    }
+    if !test_kind(v) {
+        return None;
+    }
+    let pytest = v.program.ends_with("pytest") || v.args.iter().any(|a| a == "pytest");
+    if exit != 0 && !(pytest && exit == 5) {
+        return None;
+    }
+    let clean = strip_ansi(raw).to_ascii_lowercase();
+    let lines = || clean.lines().map(str::trim);
+    let empty = (pytest && exit == 5)
+        || lines().any(|s| {
+            s.starts_with("no tests found")
+                || s.starts_with("ran 0 tests")
+                || s == "# tests 0"
+                || s == "# pass 0"
+                || s == "ℹ pass 0"
+                || s.starts_with("no tests ran")
+                || s == "1..0"
+                || s.starts_with("tests  no tests")
+                || s.starts_with("tests:       0 total")
+        });
+    static SKIP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?m)^(?:=+ )?\d+ skipped(?:, \d+ (?:deselected|warnings?))* in [\d.]+s(?: =+)?\s*$",
+        )
+        .unwrap()
+    });
+    let skipped = (pytest && SKIP.is_match(&clean))
+        || lines().any(|s| {
+            s.strip_prefix("ok (skipped=")
+                .and_then(|t| t.strip_suffix(')'))
+                .is_some_and(|n| lines().any(|l| l.starts_with(&format!("ran {n} test"))))
+        });
+    let empty_rust = matches!(
+        v.kind,
+        VerifierKind::CargoIntegrationTest | VerifierKind::CargoLibUnit
+    ) && lines().any(|s| s.starts_with("test result: ok. 0 passed"))
+        && !lines().any(|s| {
+            s.starts_with("test result: ok.") && !s.starts_with("test result: ok. 0 passed")
+        });
+    (empty || skipped || empty_rust)
+        .then(|| "runner reported zero active tests (empty, skipped or pending)".to_owned())
+}

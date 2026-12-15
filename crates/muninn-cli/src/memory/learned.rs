@@ -184,7 +184,7 @@ pub(crate) fn observe_batch(
         else {
             continue;
         };
-        if result.inconclusive {
+        if result.inconclusive || result.incomplete {
             reject(&repo, &recipe, None, 0, None);
         } else if result.exit == 0 {
             record(

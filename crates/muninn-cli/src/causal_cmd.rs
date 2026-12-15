@@ -241,7 +241,7 @@ pub fn handle_verify(
     } else {
         println!("{}", format_verify_report_human(&rep));
     }
-    Ok(if rep.ok { 0 } else { 1 })
+    Ok(rep.status.exit())
 }
 
 pub fn handle_contract(

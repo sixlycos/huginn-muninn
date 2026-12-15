@@ -40,6 +40,8 @@ pub(crate) struct Outcome {
     pub(crate) history_hint: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
 }
 
 impl Outcome {
@@ -274,6 +276,11 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
             Capture::drain(format!("spawn: {e}").as_bytes(), limit, false, false)?,
         ),
     };
+    let incomplete = muninn_recorder::signals::is_incomplete_verify(
+        &argv[0],
+        argv.get(1).map_or("", String::as_str),
+        exit,
+    );
     let inconclusive =
         exit == 0 && (out.report.contradicts_success() || err.report.contradicts_success());
     let issue = if out.report.error_count() + err.report.error_count() == 1 {
@@ -284,7 +291,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
     } else {
         None
     };
-    let selected = focus
+    let selected = (focus && !incomplete)
         .then(|| focused(&out.report, &err.report, exit, limit))
         .flatten();
     let total_lines = out.lines.zip(err.lines).map(|(a, b)| a + b);
@@ -322,6 +329,7 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         check,
         history_hint: false,
         inconclusive,
+        incomplete,
     })
 }
 
@@ -379,12 +387,20 @@ pub(crate) fn execute(
 }
 
 fn receipt(results: &[Outcome], total: usize) -> String {
-    let failed = results.iter().filter(|r| r.exit != 0).count();
+    let failed = results
+        .iter()
+        .filter(|r| r.exit != 0 && !r.incomplete)
+        .count();
+    let incomplete = results.iter().filter(|r| r.incomplete).count();
     let uncertain = results.iter().filter(|r| r.inconclusive).count();
     let hints = results.iter().filter(|r| r.history_hint).count();
-    let mut parts = vec![format!("{} succeeded", results.len() - failed - uncertain)];
+    let mut parts = vec![format!(
+        "{} succeeded",
+        results.len() - failed - uncertain - incomplete
+    )];
     for (count, label) in [
         (failed, "failed"),
+        (incomplete, "incomplete"),
         (uncertain, "inconclusive"),
         (total - results.len(), "skipped"),
         (
@@ -511,7 +527,11 @@ A missing match in truncated output does not prove absence."
         for row in &mut group {
             row.index += offset;
         }
-        exit = group.iter().find(|r| r.exit != 0).map_or(0, |r| r.exit);
+        exit = group
+            .iter()
+            .find(|r| r.exit != 0 && !r.incomplete)
+            .or_else(|| group.iter().find(|r| r.incomplete))
+            .map_or(0, |r| r.exit);
         if exit == 0 && flow && focus && group.iter().any(|r| r.inconclusive) {
             exit = 3;
         }
@@ -546,7 +566,9 @@ A missing match in truncated output does not prove absence."
     } else {
         for r in &results {
             if focus {
-                let note = if r.inconclusive {
+                let note = if r.incomplete {
+                    " incomplete"
+                } else if r.inconclusive {
                     " inconclusive"
                 } else if r.truncated {
                     " summary"

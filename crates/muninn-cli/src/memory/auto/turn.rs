@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 struct Checks {
     passed: usize,
     failed: usize,
+    #[serde(default)]
+    incomplete: usize,
     inconclusive: usize,
     hidden_bytes: usize,
     hints: usize,
@@ -35,6 +37,7 @@ impl TurnReceipt {
         let c = &self.checks;
         let mut parts = Vec::new();
         count(&mut parts, c.passed, "check(s) passed");
+        count(&mut parts, c.incomplete, "incomplete");
         count(&mut parts, c.failed, "check(s) failed");
         count(&mut parts, c.inconclusive, "inconclusive");
         count(&mut parts, c.hidden_bytes, "B of successful output hidden");
@@ -79,7 +82,9 @@ pub(crate) fn focused(repo: &GitRepoPaths, home: &Path, turn: &str, row: &Outcom
     change(&directory(repo, home)?, |state| {
         let turns = &mut state.active;
         let mut checks = remove(turns, turn).unwrap_or_default();
-        if row.exit != 0 {
+        if row.incomplete {
+            checks.incomplete = checks.incomplete.saturating_add(1);
+        } else if row.exit != 0 {
             checks.failed = checks.failed.saturating_add(1);
         } else if row.inconclusive {
             checks.inconclusive = checks.inconclusive.saturating_add(1);
