@@ -1346,3 +1346,129 @@ fn continuity_uses_cached_history_only_as_a_pointer_to_live_evidence() {
         .to_string()
         .contains("tests/sidebar.spec.ts:1"));
 }
+
+const DECISION_OLD: &str =
+    "export function route(x) {\n  if (!x.ready) return null;\n  return open(x);\n}\n";
+const DECISION_NEW: &str = "export function route(x) {\n  if (x.closed) return null;\n  if (x.ready) return open(x);\n  return defer(x);\n}\n";
+
+#[test]
+fn handoff_is_private_advisory_once_and_only_on_existing_delivery_checks() {
+    let p = Project::new();
+    let path = "src/router.ts";
+    save(&p, path, DECISION_OLD);
+    baseline(&p);
+    save(&p, path, DECISION_NEW);
+    assert_eq!(
+        p.workflow(saved(&p, path, DECISION_OLD, DECISION_NEW)),
+        json!({})
+    );
+    for cmd in [
+        "git status",
+        "git diff",
+        "git diff --check -- src",
+        "git diff --check && echo ok",
+    ] {
+        assert_eq!(p.workflow(p.bash(cmd)), json!({}));
+    }
+    let cmd = "git diff --check";
+    for field in [
+        "agent_id",
+        "agent_type",
+        "parent_thread_id",
+        "tool_target_is_remote",
+    ] {
+        let mut event = p.bash(cmd);
+        event[field] = json!(true);
+        assert_eq!(p.workflow(event), json!({}), "{field}");
+    }
+    let reply = p.workflow(p.bash(cmd));
+    let hook = &reply["hookSpecificOutput"];
+    let note = hook["additionalContext"]
+        .as_str()
+        .expect("one independent review");
+    assert!(note.starts_with("HM-REVIEW/1 ") && note.contains(path) && note.contains("read-only"));
+    assert!(
+        !note.contains("x.ready") && !note.contains("defer") && !note.contains("private-session")
+    );
+    assert!(hook.get("permissionDecision").is_none() && hook.get("updatedInput").is_none());
+    let mut again = p.bash("git diff --check HEAD");
+    again["turn_id"] = json!("new-turn");
+    again["tool_use_id"] = json!("different");
+    assert_eq!(p.workflow(again), json!({}));
+    assert_eq!(p.stop("first-turn"), json!({}));
+}
+
+#[test]
+fn handoff_skips_small_changes_companion_tests_and_mixed_staging() {
+    let p = Project::new();
+    save(&p, "src/router.ts", DECISION_OLD);
+    save(&p, "src/router.test.ts", "test('a', one);");
+    baseline(&p);
+    let check = || p.workflow(p.bash("git diff --check"));
+    save(&p, "src/router.ts", &DECISION_OLD.replace("open", "start"));
+    assert_eq!(check(), json!({}));
+    save(&p, "src/router.ts", DECISION_NEW);
+    save(&p, "src/router.test.ts", "test('b', two);");
+    assert_eq!(check(), json!({}));
+    save(&p, "src/router.test.ts", "test('a', one);");
+    git(&p.root, &["add", "src/router.ts"]);
+    assert_eq!(check(), json!({}));
+    save(&p, "src/router.ts", &DECISION_NEW.replace("open", "start"));
+    assert_eq!(check(), json!({}));
+    assert!(p
+        .workflow(p.bash("git diff --check HEAD"))
+        .to_string()
+        .contains("HM-REVIEW/1"));
+}
+
+#[test]
+fn handoff_full_hook_never_grants_permission_or_inherits_a_child_review() {
+    let p = Project::new();
+    save(&p, "src/router.ts", DECISION_OLD);
+    baseline(&p);
+    save(&p, "src/router.ts", DECISION_NEW);
+    let mut b = p.bash("git diff --check");
+    b["harness"] = json!("claude");
+    let call = |e| p.send(p.cli().args(["hook", "claude", "--event", "PreToolUse"]), e);
+    let mut child = b.clone();
+    child["agent_id"] = json!("subagent");
+    assert!(!call(child).to_string().contains("HM-REVIEW/1"));
+    let reply = call(b);
+    assert!(reply.to_string().contains("HM-REVIEW/1"), "{reply}");
+    assert!(reply["hookSpecificOutput"]
+        .get("permissionDecision")
+        .is_none());
+}
+
+#[test]
+fn handoff_does_not_repeat_on_comments_or_hide_a_later_risk() {
+    let p = Project::new();
+    for f in ["src/a.ts", "src/b.ts"] {
+        save(&p, f, DECISION_OLD);
+    }
+    baseline(&p);
+    let check = || p.workflow(p.bash("git diff --check HEAD"));
+    save(&p, "src/a.ts", DECISION_NEW);
+    assert!(check().to_string().contains("src/a.ts:"));
+    save(&p, "src/a.ts", &format!("// note\n{DECISION_NEW}"));
+    assert_eq!(check(), json!({}));
+    save(&p, "src/b.ts", DECISION_NEW);
+    assert!(check().to_string().contains("src/b.ts:"));
+    assert_eq!(check(), json!({}));
+}
+
+#[test]
+fn handoff_respects_newly_staged_tests_without_crediting_unrelated_tests() {
+    let p = Project::new();
+    for f in ["src/a.ts", "src/b.ts"] {
+        save(&p, f, DECISION_OLD);
+    }
+    baseline(&p);
+    save(&p, "src/a.ts", DECISION_NEW);
+    save(&p, "src/a.test.ts", "test('new branch', check);");
+    git(&p.root, &["add", "src"]);
+    let check = || p.workflow(p.bash("git diff --check HEAD"));
+    assert_eq!(check(), json!({}));
+    save(&p, "src/b.ts", DECISION_NEW);
+    assert!(check().to_string().contains("src/b.ts:"));
+}

@@ -258,3 +258,9 @@ muninn recall e0308
 如果 `--focus` 漏掉了你最需要的那一行，欢迎用几行虚构数据[帮我们复现](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml)。请别贴真实日志。
 
 [参与贡献](./CONTRIBUTING.md) · [提个使用场景](https://github.com/sixlycos/huginn-muninn/issues/new?template=use-case.yml) · [反馈安全问题](./SECURITY.md#reporting-a-security-issue) · [MIT](./LICENSE)
+
+### 交付前的独立复核
+
+已有的 Codex 项目工作流或 Claude、Codex 完整钩子在本地单独执行 `git diff --check` 或 `git diff --check HEAD` 时，可以根据改动中的分支、接口和页面关联信息请求一次独立复核。普通保存不触发这条链路。配套测试已经修改、已有获批自动检查或同一改动近期已请求过时，优先避免重复复核。修改测试本身不能证明测试已通过。
+
+复核由已获授权的宿主派给全新只读代理。宿主可接入[派工适配器](adapters/harnesses/independent-review.mjs)，在派出前检查项目已有证据，并在返回时核对工作区是否仍一致。只有提示、没有接单，或改动已过期时，都不算复核完成。原编程代理自行决定是否采纳并验证。详见[触发条件、限制与接入](docs/CLI.md#independent-review-at-an-existing-delivery-check)。

@@ -1,5 +1,6 @@
 //! Advisory feedback on successful edits. No project scan, graph builds,
 //! command execution from project configuration or changes to the exit code.
+pub(super) mod handoff;
 mod regression;
 use super::*;
 use crate::verify::locales;
@@ -174,6 +175,7 @@ pub(super) fn diff_hint(
     ev: &NormalizedEvent,
     scope: &str,
     cmd: &str,
+    independent: bool,
 ) -> Option<String> {
     let head = match cmd.trim() {
         "git diff --check" => false,
@@ -181,16 +183,15 @@ pub(super) fn diff_hint(
         _ => return None,
     };
     let status = locales::diff_candidates(&repo.repo_top)?;
-    if let Some(note) = regression::checked(repo, head, &status) {
+    let check = regression::checked(repo, head, &status, independent).unwrap_or_default();
+    if let Some(note) = check.hint {
         return deliver(repo, home, ev, scope, note);
     }
-    first_hint(
-        repo,
-        home,
-        ev,
-        scope,
-        locales::checked_diff(repo, head, &status),
-    )
+    let reviews = locales::checked_diff(repo, head, &status);
+    if !reviews.is_empty() {
+        return first_hint(repo, home, ev, scope, reviews);
+    }
+    handoff::Request::issue(check.requests, repo, home)
 }
 
 fn first_hint(

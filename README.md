@@ -258,3 +258,7 @@ Commands inherit your permissions. Plain `muninn run` has no built-in sandbox or
 If `--focus` missed the line you needed, [show us a small example](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml) with made-up data. Keep real logs private.
 
 [Contributing](./CONTRIBUTING.md) · [Suggest a use case](https://github.com/sixlycos/huginn-muninn/issues/new?template=use-case.yml) · [Report a security issue](./SECURITY.md#reporting-a-security-issue) · [MIT](./LICENSE)
+
+### Independent review before delivery
+
+An existing standalone diff check can request one authorized, read-only independent review of changes to decisions, interfaces or parallel page content. Ordinary saves add no review work. The host owns delegation and may skip it when checks or prior review already cover the change. See [host integration, evidence and limits](docs/CLI.md#independent-review-at-an-existing-delivery-check).

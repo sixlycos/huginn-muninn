@@ -281,24 +281,43 @@ pub(super) fn edited(
     review(&related, repo, &rules, &changes)
 }
 
-pub(super) fn checked(repo: &GitRepoPaths, head: bool, status: &[u8]) -> Option<String> {
-    let files: Vec<_> = status
-        .split(|b| *b == 0)
-        .filter(|e| e.len() > 3)
-        .filter(|e| &e[..2] == b" M" || (head && matches!(&e[..2], b"M " | b"MM")))
-        .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
-        .filter(|f| candidate(f))
-        .take(LIMIT + 1)
-        .collect();
-    if files.is_empty() || files.len() > LIMIT {
+#[derive(Default)]
+pub(super) struct Check {
+    pub(super) hint: Option<String>,
+    pub(super) requests: Vec<handoff::Request>,
+}
+
+pub(super) fn checked(
+    repo: &GitRepoPaths,
+    head: bool,
+    status: &[u8],
+    independent: bool,
+) -> Option<Check> {
+    let entries = || {
+        status
+            .split(|b| *b == 0)
+            .filter(|e| e.len() > 3)
+            .filter(|e| &e[..2] == b" M" || (head && matches!(&e[..2], b"M " | b"MM")))
+            .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
+    };
+    let mut files: Vec<_> = entries().filter(|f| candidate(f)).collect();
+    let broad = files.len() > LIMIT;
+    if files.is_empty() || (broad && !independent) {
         return None;
+    }
+    if broad {
+        // Do not sample across arbitrary large diffs. Prefer an entry file
+        // for each repeated basename, then stop at the normal file budget.
+        files.sort_by_key(|s| (s.matches('/').count(), s.len()));
+        let mut seen = BTreeSet::new();
+        files.retain(|s| seen.insert(s.rsplit('/').next().unwrap_or(s).to_owned()));
+        files.truncate(LIMIT);
     }
     let related = Related::default();
     let rules = rules(repo);
-    let files = files
-        .into_iter()
-        .filter(|f| related.relevant(repo, &rules, f))
-        .collect();
+    if !independent {
+        files.retain(|f| related.relevant(repo, &rules, f));
+    }
     let texts = read(repo, files);
     let mut previous = locales::previous(
         &repo.repo_top,
@@ -308,8 +327,34 @@ pub(super) fn checked(repo: &GitRepoPaths, head: bool, status: &[u8]) -> Option<
         .into_iter()
         .filter_map(|(file, after)| {
             let old = String::from_utf8(previous.remove(&file)?).ok()?;
-            (old != after).then_some((file, old, after))
+            (old != after && !old.contains('\0') && !contains_secret(&old))
+                .then_some((file, old, after))
         })
         .collect();
-    review(&related, repo, &rules, &changes)
+    let hint = if broad {
+        None
+    } else {
+        review(&related, repo, &rules, &changes)
+    };
+    let requests = if independent && hint.is_none() {
+        let changed_tests: BTreeSet<_> = status
+            .split(|b| *b == 0)
+            .filter(|e| e.len() > 3)
+            .filter(|e| {
+                &e[..2] == b" M" || (head && matches!(&e[..2], b"M " | b"MM" | b"A " | b"AM"))
+            })
+            .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
+            .filter(|s| is_test_rel_path(s))
+            .collect();
+        handoff::Request::select(&changes, |f| {
+            !changed_tests.is_empty()
+                && related
+                    .tests(repo, f)
+                    .iter()
+                    .any(|t| changed_tests.contains(t.as_str()))
+        })
+    } else {
+        vec![]
+    };
+    Some(Check { hint, requests })
 }
