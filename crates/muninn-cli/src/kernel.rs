@@ -525,6 +525,10 @@ pub fn compute_slice_in_memory(
     for bt in &mut rep.boundary_types {
         bt.definition = redact_secrets(&bt.definition);
     }
+    for loc in &mut rep.related {
+        loc.excerpt = redact_secrets(&loc.excerpt);
+        loc.reason = redact_secrets(&loc.reason);
+    }
     for cs in &mut rep.call_sites {
         cs.excerpt = redact_secrets(&cs.excerpt);
     }

@@ -11,6 +11,9 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tree_sitter::{Node, Parser};
 
+mod related;
+pub use related::RelatedLocation;
+
 use crate::autosense::scan_workspace_topology;
 use crate::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
 use crate::resolver::{
@@ -280,6 +283,8 @@ pub struct CausalSliceReport {
     pub symbol_caller_counts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unshown_prod_caller_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedLocation>,
     pub coupled_twins: Vec<ExternalTwinNote>,
     pub verifiers: Vec<VerifierHint>,
     pub antibodies: Vec<ExternalAntibodyNote>,
@@ -2872,6 +2877,15 @@ impl CausalWorkspaceGraph {
             .map(|s| s.name.clone())
             .collect();
 
+        related::rank_tests(ws_root, &mut test_candidates, &target_symbol_names);
+        let related = if let Some(first) = focal.first().filter(|_| target_files.len() == 1) {
+            related::find(self, ws_root, first, &prod_file_set, twins, budget)
+        } else {
+            Vec::new()
+        };
+        for loc in &related {
+            naive_files.insert(loc.file.clone());
+        }
         let call_sites = select_ranked_call_sites(
             prod_candidates,
             barrel_reexports,
@@ -2946,13 +2960,23 @@ impl CausalWorkspaceGraph {
                 }
                 continue;
             }
-            for sym in &fnode.symbols {
+            let mut test_symbols = fnode
+                .symbols
+                .iter()
+                .filter(|s| s.is_test)
+                .collect::<Vec<_>>();
+            test_symbols
+                .sort_by_key(|sym| !sym.callees.iter().any(|c| target_symbol_names.contains(c)));
+            for sym in test_symbols {
                 if !sym.is_test {
                     continue;
                 }
                 let calls_target = target_symbol_names.is_empty()
                     || sym.callees.iter().any(|c| target_symbol_names.contains(c))
-                    || fnode.is_test_file;
+                    || (fnode.is_test_file
+                        && !call_sites.iter().any(|site| {
+                            site.file == *rel && target_symbol_names.contains(&site.callee)
+                        }));
                 if calls_target {
                     naive_files.insert(rel.clone());
                     let cmd = self.suggest_single_test_command(rel, &sym.name);
@@ -3020,10 +3044,20 @@ impl CausalWorkspaceGraph {
             test_caller_files,
             symbol_caller_counts,
             unshown_prod_caller_files,
+            related,
             coupled_twins: twins.iter().take(5).cloned().collect(),
             verifiers,
             antibodies: antibodies.iter().take(5).cloned().collect(),
         };
+        if !report.related.is_empty() && format_causal_slice_human(&report).len() > char_budget {
+            report.also_in_file.clear();
+            report.verifiers.truncate(2);
+            if format_causal_slice_human(&report).len() > char_budget {
+                for loc in &mut report.related {
+                    loc.excerpt.clear();
+                }
+            }
+        }
         let rendered = format_causal_slice_human(&report);
         report.slice_tokens_est = estimate_tokens(&rendered);
         if report.slice_tokens_est > 0 && naive_tokens > 0 {
@@ -4005,17 +4039,7 @@ fn select_ranked_call_sites(
             out.push(cs);
         }
     }
-    // Pass 3: Barrel re-exports (`export * from './env'`)
-    for cs in barrels {
-        if out.len() >= max_items || used_chars + cs.excerpt.len() > caller_cap {
-            break;
-        }
-        if seen_file_line.insert((cs.file.clone(), cs.line)) {
-            used_chars += cs.excerpt.len();
-            out.push(cs);
-        }
-    }
-    // Pass 4: Representative test call sites (at most 2 if prod callers exist, otherwise up to max_items; 1 per test file first!)
+    // Pass 3: Representative test call sites (at most 2 if prod callers exist, otherwise up to max_items; 1 per test file first!)
     let test_cap_items = if out.is_empty() {
         max_items
     } else {
@@ -4029,6 +4053,16 @@ fn select_ranked_call_sites(
         if seen_test_files.insert(cs.file.clone())
             && seen_file_line.insert((cs.file.clone(), cs.line))
         {
+            used_chars += cs.excerpt.len();
+            out.push(cs);
+        }
+    }
+    // Pass 4: Barrel re-exports (`export * from './env'`)
+    for cs in barrels {
+        if out.len() >= max_items || used_chars + cs.excerpt.len() > caller_cap {
+            break;
+        }
+        if seen_file_line.insert((cs.file.clone(), cs.line)) {
             used_chars += cs.excerpt.len();
             out.push(cs);
         }
@@ -4204,6 +4238,15 @@ pub fn format_causal_slice_human(rep: &CausalSliceReport) -> String {
         }
     }
 
+    if !rep.related.is_empty() {
+        out.push("\n[Review suggestions · inferred, not dependencies]".to_string());
+        for loc in &rep.related {
+            out.push(format!("  ? {}:{} — {}", loc.file, loc.line, loc.reason));
+            if !loc.excerpt.is_empty() {
+                out.push(format!("    {}", loc.excerpt));
+            }
+        }
+    }
     if !rep.coupled_twins.is_empty() || !rep.verifiers.is_empty() {
         out.push("\n[5/5 Coupled Twins & Minimal Verifiers]".to_string());
         for tw in &rep.coupled_twins {
