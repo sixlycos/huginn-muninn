@@ -63,6 +63,51 @@ pub(super) fn test_kind(v: &AffectedVerifier) -> bool {
     }
 }
 
+/// Keep ordered Node groups sequential, including a short circuit after the
+/// first failed or unexecuted group. Only unpack the internally generated
+/// argument list when individual results were explicitly requested.
+fn named_groups(v: &AffectedVerifier, labels: &[String]) -> Option<Vec<AffectedVerifier>> {
+    let runs: Vec<(String, Vec<String>)> = serde_json::from_str(v.args.get(2)?).ok()?;
+    let mut pending = labels.iter().peekable();
+    let mut result = Vec::new();
+    let prefix = if v.cwd_rel == "." {
+        String::new()
+    } else {
+        format!("{}/", v.cwd_rel)
+    };
+    let key = blake3::hash(v.id.as_bytes()).to_hex();
+    for (program, args) in runs {
+        let target = pending.peek()?;
+        let start = args
+            .iter()
+            .position(|a| format!("{prefix}{}", a.trim_start_matches("./")) == **target)?;
+        for arg in &args[start..] {
+            let file = pending.next()?;
+            if format!("{prefix}{}", arg.trim_start_matches("./")) != *file {
+                return None;
+            }
+            let mut item = v.clone();
+            item.program = program.clone();
+            item.args = args[..start].to_vec();
+            item.args.push(arg.clone());
+            item.id = format!(
+                "node.ordered.{}.{}:{}:{file}",
+                &key[..16],
+                result.len(),
+                v.cwd_rel
+            );
+            result.push(item);
+        }
+    }
+    pending.next().is_none().then_some(result)
+}
+
+pub(super) fn chain(v: &AffectedVerifier) -> Option<&str> {
+    v.id.strip_prefix("node.ordered.")?
+        .split_once('.')
+        .map(|(k, _)| k)
+}
+
 // Only split already file-addressable runners. Preserve loader/order/flags and
 // keep the full dependency set. Never infer success for one file from a batch.
 pub fn isolate_named(
@@ -76,6 +121,12 @@ pub fn isolate_named(
     let mut seen = BTreeSet::new();
     for v in verifiers {
         let labels = v.display_target_labels();
+        if v.is_grouped_node_test() && labels.iter().any(|f| named.contains(f)) {
+            if let Some(chain) = named_groups(&v, &labels) {
+                out.extend(chain);
+                continue;
+            }
+        }
         let n = labels.len();
         let split = matches!(
             v.kind,
@@ -289,7 +340,7 @@ impl Evidence {
 }
 
 // Only use runner summaries. A standalone assertion script may pass silently.
-pub fn not_run(v: &AffectedVerifier, exit: i32, raw: &str) -> Option<String> {
+pub fn not_run(root: &Path, v: &AffectedVerifier, exit: i32, raw: &str) -> Option<String> {
     if raw.starts_with("[spawn-error]") || raw.starts_with("[timeout]") {
         return Some(raw.lines().next().unwrap_or_default().to_owned());
     }
@@ -302,7 +353,24 @@ pub fn not_run(v: &AffectedVerifier, exit: i32, raw: &str) -> Option<String> {
     }
     let clean = strip_ansi(raw).to_ascii_lowercase();
     let lines = || clean.lines().map(str::trim);
-    let empty = (pytest && exit == 5)
+    // Node --test may report one passing *file* for an empty suite.
+    // A plain assertion script has no registered cases and may still be valid.
+    let file_only = v.kind == VerifierKind::NodeTestFiles
+        && v.target_unit_count() == 1
+        && lines().any(|l| l == "# tests 1")
+        && v.args.last().is_some_and(|arg| {
+            let name = arg.trim_start_matches("./").to_ascii_lowercase();
+            lines().any(|l| l == format!("# subtest: {name}"))
+        })
+        && v.display_target_labels()
+            .first()
+            .and_then(|rel| resolve_confined_workspace_file(root, rel))
+            .is_some_and(|(_, p)| {
+                fs::read_to_string(&p)
+                    .is_ok_and(|src| muninn_polyglot::causal::inert_node_test_module(&p, &src))
+            });
+    let empty = file_only
+        || (pytest && exit == 5)
         || lines().any(|s| {
             s.starts_with("no tests found")
                 || s.starts_with("ran 0 tests")

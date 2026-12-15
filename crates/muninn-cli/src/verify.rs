@@ -691,7 +691,7 @@ fn compute_cone_merkle(
 ) -> String {
     let mut hasher = blake3::Hasher::new();
     // Older green records did not distinguish empty suites from real passes.
-    hasher.update(b"verify-evidence-v1\0");
+    hasher.update(b"verify-evidence-v2\0");
     hasher.update(verifier.id.as_bytes());
     hasher.update(b"\0");
     hasher.update(verifier.program.as_bytes());
@@ -1613,8 +1613,26 @@ pub fn execute_verify(
         syntax_valid && learning_scope_matches && !has_blocking_contract && caller_breaks.is_empty()
     });
 
+    let mut stopped_groups = BTreeSet::new();
     for v in &verifiers {
         let cmd_display = muninn_polyglot::causal::format_verifier_command_display(v);
+        if evidence::chain(v).is_some_and(|key| stopped_groups.contains(key)) {
+            outcomes.push(VerifierOutcome {
+                id: v.id.clone(),
+                command: cmd_display,
+                passed: false,
+                cached: false,
+                exit_code: 0,
+                elapsed_ms: 0,
+                merkle_proof: String::new(),
+                anomaly_lines: Vec::new(),
+                failure_frame: None,
+                raw_log_id: None,
+                not_run: Some("earlier project test group did not pass".to_string()),
+                raw_bytes: 0,
+            });
+            continue;
+        }
         let refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
         let merkle = compute_cone_merkle(ws_root, v, refined.as_deref());
 
@@ -1651,9 +1669,18 @@ pub fn execute_verify(
         let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
         let raw_bytes = raw_output.len();
-        if let Some(reason) = evidence::not_run(v, exit_code, &raw_output) {
+        let missing = evidence::not_run(ws_root, v, exit_code, &raw_output);
+        if exit_code != 0 || missing.is_some() {
+            if let Some(key) = evidence::chain(v) {
+                stopped_groups.insert(key);
+            }
+        }
+        if let Some(reason) = missing {
             proof_cache.proofs.remove(&v.id);
-            if exit_code != 0 || evidence.requested_tests.is_empty() {
+            if reason.starts_with("[spawn-error]")
+                || reason.starts_with("[timeout]")
+                || evidence.requested_tests.is_empty()
+            {
                 all_verifiers_ok = false;
             }
             outcomes.push(VerifierOutcome {

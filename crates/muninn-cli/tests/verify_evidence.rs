@@ -252,3 +252,87 @@ fn timeout_is_reported_without_creating_recovery_evidence() {
     let j = check(root, &["slow-test.mjs", "other.js"], 0);
     assert_eq!(j["learned_antibodies"], serde_json::json!([]));
 }
+
+#[test]
+fn grouped_named_tests_identify_the_stopped_group_and_prove_success_on_recovery() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(root.join("package.json"),r#"{"scripts":{"test":"pnpm test:a && pnpm test:b","test:a":"node --test a.test.mjs","test:b":"node --test b.test.mjs"}}"#).unwrap();
+    let pair = ["a.test.mjs", "b.test.mjs"];
+    fs::write(
+        root.join(pair[0]),
+        "import test from 'node:test';test('a',()=>{throw Error('fail')});",
+    )
+    .unwrap();
+    fs::write(
+        root.join(pair[1]),
+        "import test from 'node:test';test('b',()=>{});",
+    )
+    .unwrap();
+    let red = check(root, &pair, 1);
+    assert_eq!(
+        red["incomplete_tests"].as_array().unwrap().len(),
+        1,
+        "{red}"
+    );
+    assert_eq!(red["incomplete_tests"][0]["path"], pair[1]);
+    fs::write(
+        root.join(pair[0]),
+        "import test from 'node:test';test('a',()=>{});",
+    )
+    .unwrap();
+    let green = check(root, &pair, 0);
+    assert_eq!(green["status"], "passed");
+    assert_eq!(check(root, &pair, 0)["cached_hits"], 2);
+    fs::write(
+        root.join(pair[1]),
+        "import test from 'node:test';test.skip('b',()=>{});",
+    )
+    .unwrap();
+    let partial = check(root, &pair, 4);
+    assert_eq!(
+        partial["incomplete_tests"].as_array().unwrap().len(),
+        1,
+        "{partial}"
+    );
+    assert_eq!(partial["incomplete_tests"][0]["path"], pair[1]);
+}
+
+#[test]
+fn an_empty_runner_file_is_not_a_silent_assertion_script() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("blank.test.mjs"),
+        "import test from 'node:test';\n// no test registration yet\n",
+    )
+    .unwrap();
+    let j = check(root, &["blank.test.mjs"], 4);
+    assert_eq!(j["status"], "incomplete");
+    assert_eq!(check(root, &["blank.test.mjs"], 4)["cached_hits"], 0);
+    for src in [
+        "// assert.equal(2, 2)\n",
+        "import test from 'node:test'; import assert from 'node:assert';",
+        "import t from 'node:test'; const message = 'assert(true)';",
+    ] {
+        fs::write(root.join("blank.test.mjs"), src).unwrap();
+        assert_eq!(check(root, &["blank.test.mjs"], 4)["status"], "incomplete");
+    }
+    fs::write(
+        root.join("blank.test.mjs"),
+        "import assert from 'node:assert/strict';assert.equal(2,2);",
+    )
+    .unwrap();
+    assert_eq!(check(root, &["blank.test.mjs"], 0)["status"], "passed");
+}

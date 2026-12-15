@@ -1,23 +1,23 @@
 ---
 name: muninn
-description: Causal code slices, affected-cone verify, batch commands, and twin contracts.
+description: Code slices, affected tests, batch commands and twin contracts.
 ---
 
-At the Git root, orient in one turn before reading full files:
+Start at the Git root:
 
 ```sh
 muninn slice SYMBOL_OR_PATH
-muninn verify
+muninn verify --json
 muninn contract check
 muninn impact --commits 10
 ```
 
-`slice` returns focal code, types, call sites, twins, and tests in ~1,400 tokens.
-`verify` runs only affected targets (including Python/Node dynamic file reads), reuses Merkle proofs, and diffs failures against green baselines.
-Read `verify --json` status and gaps. Exit 0 can mean preflight, checks only or no linked tests. Exit 4 marks a named test without evidence. Preserve project test setup and report missing checks. Exit 1 takes priority for actual failures.
-Treat inferred slice links as review suggestions. `contract export` only reviews candidates. Use `contract twin ... --shared` for a pair only after explicit owner confirmation.
+Slice shows code, types, callers and tests. Inferred links are hints.
+Verify runs affected checks or reuses proofs. Preserve project setup and report gaps.
+Exit 0 includes preflight, checks only or no linked tests. Exit 4 means a named test lacks evidence. Failures take priority (1).
+`contract export` lists candidates. Only use `contract twin ... --shared` with explicit owner approval.
 
-For parallel reads or checks (up to 16 non-interactive commands):
+Batch up to 16 non-interactive commands:
 
 ```sh
 muninn run --limit 256 -- git status -sb ::: git diff --stat

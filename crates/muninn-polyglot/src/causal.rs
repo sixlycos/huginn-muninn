@@ -604,6 +604,48 @@ fn test_syntax_signals(
     (browser_test, standalone_test)
 }
 
+/// Node's TAP file fallback counts modules with no registered tests as a pass.
+/// Only reject an inert module. A standalone script is allowed to perform its
+/// own checks without registering a test or printing a summary.
+pub fn inert_node_test_module(path: &Path, code: &str) -> bool {
+    let Some(lang) = BuiltinLang::from_path(path) else {
+        return false;
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang.ts_language()).is_err() {
+        return false;
+    }
+    let Some(tree) = parser.parse(code, None) else {
+        return false;
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return false;
+    }
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "call_expression"
+                if node
+                    .child_by_field_name("function")
+                    .is_some_and(|n| matches!(&code[n.byte_range()], "require" | "import")) => {}
+            "call_expression"
+            | "throw_statement"
+            | "new_expression"
+            | "assignment_expression"
+            | "augmented_assignment_expression"
+            | "await_expression" => return false,
+            "function_declaration"
+            | "function_expression"
+            | "arrow_function"
+            | "method_definition" => continue,
+            _ => {}
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    true
+}
+
 fn js_string_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     if node.kind() != "string" || node.has_error() {
         return None;
