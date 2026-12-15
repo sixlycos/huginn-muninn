@@ -12,7 +12,7 @@ muninn contract check
 muninn impact --commits 10
 ```
 
-`slice` returns focal code, types, call sites, twins, and tests in ~650 tokens.
+`slice` returns focal code, types, call sites, twins, and tests in ~1,400 tokens.
 `verify` runs only affected targets (including Python/Node dynamic file reads), reuses Merkle proofs, and diffs failures against green baselines.
 `contract` manages zero-shell twin rules (`.muninn/contracts.toml`).
 

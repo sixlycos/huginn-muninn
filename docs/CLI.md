@@ -6,7 +6,7 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 
 | Command | Result |
 | --- | --- |
-| `muninn slice [TARGET] [--budget TOKENS] [--json]` | Return a 5-layer causal slice (focal implementation, cross-file boundary types, proven call sites, coupled twins, and minimal verifiers) within the token budget (default 650) |
+| `muninn slice [TARGET] [--budget TOKENS] [--json]` | Return a 5-layer causal slice (focal implementation, cross-file boundary types, proven call sites, coupled twins, and minimal verifiers) within the token budget (default 1400) |
 | `muninn verify [FILES...] [--fast] [--no-cache] [--json]` | Run in-memory contract/caller checks and execute only affected test targets (tracing Rust crates and Python/Node dynamic file reads), reusing BLAKE3 Merkle proofs and diffing failures against green baselines |
 | `muninn verify --log HANDLE [--lines START:END]` | Read lines from a saved local failure log without rerunning the test command |
 | `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local counterfactual antibodies |
