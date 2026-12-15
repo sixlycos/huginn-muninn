@@ -2,6 +2,7 @@ pub(crate) mod auto;
 mod book;
 mod discovery;
 mod learned;
+pub(crate) mod patterns;
 mod recipe;
 mod repair;
 mod replay;

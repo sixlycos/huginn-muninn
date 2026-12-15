@@ -14,13 +14,13 @@ use super::repair::{self, Attempt, Recovery, Repair, Verification};
 use super::{topic_matches, Hit, Memory};
 
 #[derive(PartialEq)]
-enum Mode {
+pub(super) enum Mode {
     Off,
     Project,
     Shared,
 }
 
-fn mode() -> Mode {
+pub(super) fn mode() -> Mode {
     match std::env::var("MUNINN_LEARN").as_deref() {
         Err(std::env::VarError::NotPresent) | Ok("shared" | "1") => Mode::Shared,
         Ok(s) if s.eq_ignore_ascii_case("project") => Mode::Project,

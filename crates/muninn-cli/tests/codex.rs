@@ -1352,7 +1352,7 @@ const DECISION_OLD: &str =
 const DECISION_NEW: &str = "export function route(x) {\n  if (x.closed) return null;\n  if (x.ready) return open(x);\n  return defer(x);\n}\n";
 
 #[test]
-fn handoff_is_private_advisory_once_and_only_on_existing_delivery_checks() {
+fn branch_count_alone_never_delegates_or_changes_permissions() {
     let p = Project::new();
     let path = "src/router.ts";
     save(&p, path, DECISION_OLD);
@@ -1382,15 +1382,7 @@ fn handoff_is_private_advisory_once_and_only_on_existing_delivery_checks() {
         assert_eq!(p.workflow(event), json!({}), "{field}");
     }
     let reply = p.workflow(p.bash(cmd));
-    let hook = &reply["hookSpecificOutput"];
-    let note = hook["additionalContext"]
-        .as_str()
-        .expect("one independent review");
-    assert!(note.starts_with("HM-REVIEW/1 ") && note.contains(path) && note.contains("read-only"));
-    assert!(
-        !note.contains("x.ready") && !note.contains("defer") && !note.contains("private-session")
-    );
-    assert!(hook.get("permissionDecision").is_none() && hook.get("updatedInput").is_none());
+    assert_eq!(reply, json!({}));
     let mut again = p.bash("git diff --check HEAD");
     again["turn_id"] = json!("new-turn");
     again["tool_use_id"] = json!("different");
@@ -1399,7 +1391,7 @@ fn handoff_is_private_advisory_once_and_only_on_existing_delivery_checks() {
 }
 
 #[test]
-fn handoff_skips_small_changes_companion_tests_and_mixed_staging() {
+fn complexity_is_silent_with_or_without_companion_tests() {
     let p = Project::new();
     save(&p, "src/router.ts", DECISION_OLD);
     save(&p, "src/router.test.ts", "test('a', one);");
@@ -1415,14 +1407,11 @@ fn handoff_skips_small_changes_companion_tests_and_mixed_staging() {
     assert_eq!(check(), json!({}));
     save(&p, "src/router.ts", &DECISION_NEW.replace("open", "start"));
     assert_eq!(check(), json!({}));
-    assert!(p
-        .workflow(p.bash("git diff --check HEAD"))
-        .to_string()
-        .contains("HM-REVIEW/1"));
+    assert_eq!(p.workflow(p.bash("git diff --check HEAD")), json!({}));
 }
 
 #[test]
-fn handoff_full_hook_never_grants_permission_or_inherits_a_child_review() {
+fn full_hook_never_grants_permission_or_calls_a_reviewer() {
     let p = Project::new();
     save(&p, "src/router.ts", DECISION_OLD);
     baseline(&p);
@@ -1434,14 +1423,14 @@ fn handoff_full_hook_never_grants_permission_or_inherits_a_child_review() {
     child["agent_id"] = json!("subagent");
     assert!(!call(child).to_string().contains("HM-REVIEW/1"));
     let reply = call(b);
-    assert!(reply.to_string().contains("HM-REVIEW/1"), "{reply}");
+    assert!(!reply.to_string().contains("HM-REVIEW/1"), "{reply}");
     assert!(reply["hookSpecificOutput"]
         .get("permissionDecision")
         .is_none());
 }
 
 #[test]
-fn handoff_does_not_repeat_on_comments_or_hide_a_later_risk() {
+fn complexity_and_comments_stay_quiet_across_multiple_files() {
     let p = Project::new();
     for f in ["src/a.ts", "src/b.ts"] {
         save(&p, f, DECISION_OLD);
@@ -1449,16 +1438,16 @@ fn handoff_does_not_repeat_on_comments_or_hide_a_later_risk() {
     baseline(&p);
     let check = || p.workflow(p.bash("git diff --check HEAD"));
     save(&p, "src/a.ts", DECISION_NEW);
-    assert!(check().to_string().contains("src/a.ts:"));
+    assert_eq!(check(), json!({}));
     save(&p, "src/a.ts", &format!("// note\n{DECISION_NEW}"));
     assert_eq!(check(), json!({}));
     save(&p, "src/b.ts", DECISION_NEW);
-    assert!(check().to_string().contains("src/b.ts:"));
+    assert_eq!(check(), json!({}));
     assert_eq!(check(), json!({}));
 }
 
 #[test]
-fn handoff_respects_newly_staged_tests_without_crediting_unrelated_tests() {
+fn unrelated_staged_tests_never_trigger_speculative_reviews() {
     let p = Project::new();
     for f in ["src/a.ts", "src/b.ts"] {
         save(&p, f, DECISION_OLD);
@@ -1470,5 +1459,266 @@ fn handoff_respects_newly_staged_tests_without_crediting_unrelated_tests() {
     let check = || p.workflow(p.bash("git diff --check HEAD"));
     assert_eq!(check(), json!({}));
     save(&p, "src/b.ts", DECISION_NEW);
-    assert!(check().to_string().contains("src/b.ts:"));
+    assert_eq!(check(), json!({}));
+}
+
+#[test]
+fn local_delivery_requires_a_concrete_regression_without_delegating() {
+    let p = Project::new();
+    save(&p, "src/router.ts", DECISION_OLD);
+    let old = "<p><a href='/docs/terms'>Service conditions</a></p>";
+    let new = "<p>Service conditions</p>";
+    save(&p, "help.html", old);
+    baseline(&p);
+    save(&p, "src/router.ts", DECISION_NEW);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    save(&p, "help.html", new);
+    let note = p.workflow(saved(&p, "help.html", old, new));
+    assert!(note.to_string().contains("link label"), "{note}");
+    git(&p.root, &["add", "help.html"]);
+    let check = || p.workflow(p.bash("git commit -m 'update guide'"));
+    let reply = check();
+    assert!(reply.to_string().contains("link label"), "{reply}");
+    assert!(reply["hookSpecificOutput"]
+        .get("permissionDecision")
+        .is_none());
+    assert_eq!(check(), json!({}));
+    assert_eq!(
+        p.workflow(p.bash("git commit -m done && echo ok")),
+        json!({})
+    );
+}
+
+#[test]
+fn local_delivery_compares_item_identity_and_ignores_synchronized_changes() {
+    let p = Project::new();
+    let old = "<div data-sku='other' data-price='39'></div><b data-sku='private-name' data-price='19'></b><aside data-sku='private-name' data-price='19'></aside>";
+    let new = old.replacen("'19'", "'29'", 1);
+    save(&p, "shop.html", old);
+    baseline(&p);
+    save(&p, "shop.html", &new);
+    let reply = p.workflow(saved(&p, "shop.html", old, &new)).to_string();
+    assert!(
+        reply.contains("disagree") && !reply.contains("private-name"),
+        "{reply}"
+    );
+    save(&p, "shop.html", &old.replace("'19'", "'29'"));
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+fn learned_edit(
+    p: &Project,
+    path: &str,
+    before: &str,
+    after: &str,
+    id: &str,
+    home: &Path,
+    mode: &str,
+) -> Value {
+    save(p, path, after);
+    let mut ev = saved(p, path, before, after);
+    ev["turn_id"] = json!(id);
+    ev["tool_use_id"] = json!(id);
+    p.send(
+        p.cli()
+            .env("MUNINN_LEARN", mode)
+            .env("MUNINN_HOME", home)
+            .arg("codex-hook"),
+        ev,
+    )
+}
+
+#[test]
+fn relationships_revalidate_peers_and_respect_privacy_and_learning_scope() {
+    let p = Project::new();
+    let home = p.temp.path().join("learn");
+    let a = r#"{"sku":"private-sku","price":20,"currency":"USD"}"#;
+    let b = r#"{"sku":"private-sku","price":25,"currency":"USD"}"#;
+    let peer = "<b data-currency='USD' data-price='20' data-sku='private-sku'></b>";
+    assert_eq!(
+        learned_edit(&p, "cart.html", "<b>Old</b>", peer, "a", &home, "project"),
+        json!({})
+    );
+    let hint = learned_edit(&p, "plans.json", a, b, "b", &home, "project").to_string();
+    assert!(
+        hint.contains("cart.html")
+            && hint.contains("previous value")
+            && !hint.contains("private-sku"),
+        "{hint}"
+    );
+    assert_eq!(
+        learned_edit(&p, "plans.json", a, b, "c", &home, "off"),
+        json!({})
+    );
+    save(&p, "cart.html", &peer.replace("20", "25"));
+    assert_eq!(
+        learned_edit(&p, "plans.json", a, b, "d", &home, "project"),
+        json!({})
+    );
+    save(&p, "cart.html", peer);
+    save(&p, ".gitignore", "cart.html\n");
+    assert_eq!(
+        learned_edit(&p, "plans.json", a, b, "e", &home, "project"),
+        json!({})
+    );
+    assert!(!home.join("auto-v2/repairs-v1.json").exists());
+    assert!(!p.root.join(".git/muninn").exists());
+}
+
+#[test]
+fn repair_priority_needs_two_distinct_recoveries_and_never_creates_a_rule() {
+    let p = Project::new();
+    let q = Project::new();
+    let home = p.temp.path().join("learn");
+    let old = "<p><a href='/catalog/inventory'>Private Label</a></p>";
+    let new = "<p>Private Label</p>";
+    let sample = |id: &str, mode: &str| {
+        learned_edit(&q, "other.html", old, new, id, &home, mode).to_string()
+    };
+    for (i, name) in ["a.html", "a.html", "b.html"].into_iter().enumerate() {
+        assert!(!sample(&format!("probe{i}"), "shared").contains("recurring"));
+        let answer = learned_edit(&p, name, old, new, &format!("break{i}"), &home, "shared");
+        assert!(answer.to_string().contains("link label"));
+        assert_eq!(
+            learned_edit(&p, name, new, old, &format!("fix{i}"), &home, "shared"),
+            json!({})
+        );
+    }
+    assert!(sample("last", "shared").contains("recurring repair"));
+    assert!(!sample("private", "project").contains("recurring"));
+    assert!(!sample("off", "off").contains("recurring"));
+    assert_eq!(
+        learned_edit(
+            &q,
+            "other.html",
+            old,
+            &old.replace("inventory", "updated"),
+            "ok",
+            &home,
+            "shared"
+        ),
+        json!({})
+    );
+    let counts = fs::read_to_string(home.join("auto-v2/repairs-v1.json")).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&counts)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!counts.contains("html") && !counts.contains("catalog") && !counts.contains("Private"));
+    assert!(!q.root.join(".muninn/contracts.toml").exists());
+}
+
+#[test]
+fn verification_maps_an_unconventional_test_and_never_treats_a_preview_as_proof() {
+    if !Command::new("node")
+        .arg("-v")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let p = Project::new();
+    let home = p.temp.path().join("learn");
+    let old = "export const caption = 'Stored label';";
+    let new = "export const caption = 'Revised label';";
+    save(&p, "lib/title.mjs", old);
+    save(&p,"tests/composition.test.mjs","import { caption } from '../lib/title.mjs';\nimport assert from 'node:assert';\nassert.equal(caption, 'Stored label');");
+    baseline(&p);
+    let verify = |fast: bool| {
+        let mut cmd = p.cli();
+        cmd.env("MUNINN_HOME", &home)
+            .env("MUNINN_LEARN", "project")
+            .args(["verify", "--json", "lib/title.mjs"]);
+        if fast {
+            cmd.arg("--fast");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let fast = verify(true);
+    assert_eq!(fast["executed_runs"], 0);
+    assert!(!home.join("auto-v2").exists());
+    let result = verify(false);
+    assert_eq!(
+        result["test_evidence"]["tests/composition.test.mjs"], "passed",
+        "{result}"
+    );
+    let msg = learned_edit(&p, "lib/title.mjs", old, new, "use", &home, "project").to_string();
+    assert!(
+        msg.contains("composition.test.mjs:3") && !msg.contains("Stored label"),
+        "{msg}"
+    );
+    save(&p, "lib/title.mjs", old);
+    verify(false);
+    save(
+        &p,
+        "tests/composition.test.mjs",
+        "// moved\nassert.equal(caption, 'Stored label');",
+    );
+    assert_eq!(
+        learned_edit(&p, "lib/title.mjs", old, new, "skip", &home, "project"),
+        json!({})
+    );
+}
+
+#[test]
+fn commit_scope_excludes_unstaged_mixed_and_shell_commands_and_preserves_git_state() {
+    let p = Project::new();
+    let old = "<p><a href='/plans'>Discover options</a></p>";
+    let new = "<p>Discover options</p>";
+    save(&p, "page.html", old);
+    baseline(&p);
+    save(&p, "page.html", new);
+    let commit = || p.workflow(p.bash("git commit -m update"));
+    assert_eq!(commit(), json!({}));
+    git(&p.root, &["add", "page.html"]);
+    save(&p, "page.html", &format!("{new}\n<p>Additional note</p>"));
+    assert_eq!(commit(), json!({}));
+    git(&p.root, &["add", "page.html"]);
+    for cmd in [
+        "git commit -m x && echo ok",
+        "git commit -m update -- page.html",
+        "git commit -am update",
+        "git commit -m \"$(echo update)\"",
+    ] {
+        assert_eq!(p.workflow(p.bash(cmd)), json!({}));
+    }
+    let head = git(&p.root, &["rev-parse", "HEAD"]);
+    let diff = git(&p.root, &["diff", "--cached"]);
+    let note = commit();
+    assert!(note.to_string().contains("link label"), "{note}");
+    assert_eq!(git(&p.root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&p.root, &["diff", "--cached"]), diff);
+}
+
+#[test]
+fn verify_previews_and_hooks_agree_even_when_git_packed_the_baseline() {
+    let p = Project::new();
+    let a = "<h2 id='intro'>Guide</h2><p>Welcome</p>";
+    let b = a.replace("><p>", r">\n<p>");
+    save(&p, "index.html", a);
+    baseline(&p);
+    git(&p.root, &["repack", "-ad"]);
+    save(&p, "index.html", &b);
+    let hinted = p.workflow(p.bash("git diff --check"));
+    assert!(
+        hinted.to_string().contains("literal whitespace"),
+        "{hinted}"
+    );
+    let response = p
+        .cli()
+        .args(["verify", "--fast", "--json", "index.html"])
+        .output()
+        .unwrap();
+    let value: Value = serde_json::from_slice(&response.stdout).unwrap();
+    assert_eq!(value["executed_runs"], 0);
+    assert_eq!(
+        value["transition_reviews"][0],
+        hinted["hookSpecificOutput"]["additionalContext"]
+    );
 }

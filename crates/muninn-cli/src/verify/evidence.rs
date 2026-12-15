@@ -31,6 +31,19 @@ pub struct MissingTest {
     pub reason: String,
 }
 
+// Each state describes the linked target, never coverage of every branch.
+// When a target appears in overlapping runners retain the least certain result.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Receipt {
+    Planned,
+    Cached,
+    Passed,
+    GroupOnly,
+    NotRun,
+    Failed,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Evidence {
     /// An execution plan, never a result. Counts and proofs stay untouched.
@@ -38,6 +51,10 @@ pub struct Evidence {
     pub preview: Option<PreflightPreview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub locale_reviews: Vec<locales::LocaleReview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transition_reviews: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub test_evidence: BTreeMap<String, Receipt>,
     pub requested_tests: BTreeSet<String>,
     pub incomplete_tests: Vec<MissingTest>,
     pub unmapped_files: Vec<String>,
@@ -361,6 +378,14 @@ impl Evidence {
         outcomes: &[VerifierOutcome],
         fast: bool,
     ) {
+        for link in self
+            .test_links
+            .values()
+            .flatten()
+            .chain(self.requested_tests.iter())
+        {
+            self.test_evidence.insert(link.clone(), Receipt::Planned);
+        }
         let mut accounted = BTreeSet::new();
         let mut missing = BTreeMap::new();
         for (v, o) in verifiers.iter().zip(outcomes) {
@@ -373,6 +398,22 @@ impl Evidence {
                 continue;
             }
             let paths = targets(v, graph);
+            let receipt = if o.not_run.is_some() {
+                Receipt::NotRun
+            } else if paths.len() > 1 || (paths.is_empty() && v.kind == VerifierKind::ZoneCommand) {
+                Receipt::GroupOnly
+            } else if !o.passed {
+                Receipt::Failed
+            } else if o.cached {
+                Receipt::Cached
+            } else {
+                Receipt::Passed
+            };
+            for name in paths.iter().chain(std::iter::once(&v.id)) {
+                if let Some(state) = self.test_evidence.get_mut(name) {
+                    *state = (*state).max(receipt);
+                }
+            }
             if o.not_run.is_none() {
                 self.test_targets += v.target_unit_count();
             }
@@ -384,6 +425,13 @@ impl Evidence {
                     missing.insert(path.clone(), reason.clone());
                 } else if paths.len() == 1 || v.kind == VerifierKind::GoPackages {
                     accounted.insert(path.clone());
+                }
+            }
+        }
+        if !fast {
+            for state in self.test_evidence.values_mut() {
+                if *state == Receipt::Planned {
+                    *state = Receipt::NotRun;
                 }
             }
         }

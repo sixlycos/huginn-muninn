@@ -56,6 +56,10 @@ fn explicit_tests_require_evidence_but_unmapped_code_is_advisory() {
     fs::write(root.join("notes.md"), "release").unwrap();
     let gap = check(root, &["report.js"], 0);
     assert_eq!(gap["status"], "no_tests");
+    assert_eq!(
+        check(root, &["ui.test.js", "--fast"], 4)["test_evidence"]["ui.test.js"],
+        "planned"
+    );
     assert_eq!(gap["unmapped_files"][0], "report.js");
     assert_eq!(check(root, &["notes.md"], 0)["status"], "not_applicable");
     assert_eq!(
@@ -125,6 +129,8 @@ fn proof_reuse_is_targeted_and_an_actual_failure_takes_priority() {
     fs::write(root.join("report.js"), "export const line = 'review';").unwrap();
     let j = check(root, &["a-test.mjs", "b-test.mjs", "report.js"], 4);
     assert_eq!(j["executed_runs"], 1);
+    assert_eq!(j["test_evidence"]["a-test.mjs"], "passed");
+    assert_eq!(j["test_evidence"]["b-test.mjs"], "not_run");
     assert_eq!(j["incomplete_tests"].as_array().unwrap().len(), 1);
     assert_eq!(j["incomplete_tests"][0]["path"], "b-test.mjs");
     assert!(j["unmapped_files"]
@@ -134,6 +140,7 @@ fn proof_reuse_is_targeted_and_an_actual_failure_takes_priority() {
         .any(|p| p == "report.js"));
     let j = check(root, &["a-test.mjs", "b-test.mjs"], 4);
     assert_eq!(j["cached_hits"], 1);
+    assert_eq!(j["test_evidence"]["a-test.mjs"], "cached");
     assert_eq!(j["incomplete_tests"][0]["path"], "b-test.mjs");
     fs::write(root.join("b-test.mjs"), "process.exit(0);").unwrap();
     let j = check(root, &["a-test.mjs", "b-test.mjs"], 0);
@@ -144,6 +151,7 @@ fn proof_reuse_is_targeted_and_an_actual_failure_takes_priority() {
     fs::write(root.join("b-test.mjs"), "describe('external',()=>{});").unwrap();
     let j = check(root, &["a-test.mjs", "b-test.mjs"], 1);
     assert_eq!(j["status"], "failed");
+    assert_eq!(j["test_evidence"]["a-test.mjs"], "failed");
     assert_eq!(j["incomplete_tests"][0]["path"], "b-test.mjs");
 }
 

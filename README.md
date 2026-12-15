@@ -249,6 +249,12 @@ For Git queries, `truncated 2/69 lines` means only two of 69 lines made it throu
 
 [Git preview sizes](./assets/git-preview.svg) · [Reproduce the benchmarks](./docs/BENCHMARKS.md#version-050)
 
+## Local checks for lost relationships
+
+On supported edits and delivery checks, Muninn compares the previous and current file. It can flag a link reduced to plain text, a missing fragment target, a newly visible escape or two prices for the same item that used to agree. It gives the current agent a short local hint. The hooks never request another model or grant permission to run a command.
+
+`muninn verify --json` separates test links from execution evidence. A changed test alone cannot prove a pass. Repeated repairs can raise a hint’s priority without creating a rule. [See examples, privacy and limits](docs/CLI.md#local-relationship-checks).
+
 ## What stays on disk
 
 The workspace compiles under `#![forbid(unsafe_code)]` and makes zero model or telemetry calls. Causal indexes and shared Merkle proof caches live under `<common-git-dir>/muninn/`. Automatic records can include relative paths, error locations, and check commands; they exclude source text, patches, and raw logs. Automatic records shared across local projects omit project paths.
@@ -258,7 +264,3 @@ Commands inherit your permissions. Plain `muninn run` has no built-in sandbox or
 If `--focus` missed the line you needed, [show us a small example](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml) with made-up data. Keep real logs private.
 
 [Contributing](./CONTRIBUTING.md) · [Suggest a use case](https://github.com/sixlycos/huginn-muninn/issues/new?template=use-case.yml) · [Report a security issue](./SECURITY.md#reporting-a-security-issue) · [MIT](./LICENSE)
-
-### Independent review before delivery
-
-An existing standalone diff check can request one authorized, read-only independent review of changes to decisions, interfaces or parallel page content. Ordinary saves add no review work. The host owns delegation and may skip it when checks or prior review already cover the change. See [host integration, evidence and limits](docs/CLI.md#independent-review-at-an-existing-delivery-check).

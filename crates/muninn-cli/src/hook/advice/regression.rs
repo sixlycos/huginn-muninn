@@ -7,7 +7,9 @@ use muninn_rules::local_safety::contains_secret;
 use regex::Regex;
 use std::sync::{LazyLock, OnceLock};
 
+mod facts;
 mod signals;
+use crate::memory::patterns::{digest, Index};
 const LIMIT: usize = 8;
 const MAX_BYTES: usize = 300 * 1024;
 
@@ -129,11 +131,17 @@ fn test_paths(file: &str, cache: Option<&CochangeCache>) -> Vec<String> {
     paths
 }
 
-#[derive(Default)]
 struct Related {
+    index: Index,
     cache: OnceLock<Option<CochangeCache>>,
 }
 impl Related {
+    fn new(repo: &GitRepoPaths, home: &Path) -> Self {
+        Self {
+            index: Index::open(repo, home),
+            cache: OnceLock::new(),
+        }
+    }
     fn tests(&self, repo: &GitRepoPaths, file: &str) -> Vec<String> {
         let known = self.cache.get_or_init(|| history(repo));
         let mut seen = BTreeSet::new();
@@ -153,10 +161,14 @@ impl Related {
         matches!(
             file.rsplit('.').next(),
             Some("htm" | "html" | "jsx" | "tsx" | "json")
-        ) || rules
-            .invariants
-            .iter()
-            .any(|r| anchor_matches_any_path(&r.anchor, &[file.to_owned()]))
+        ) || self
+            .index
+            .files()
+            .any(|e| e.path == file && !e.tests.is_empty())
+            || rules
+                .invariants
+                .iter()
+                .any(|r| anchor_matches_any_path(&r.anchor, &[file.to_owned()]))
             || !self.tests(repo, file).is_empty()
     }
 }
@@ -167,19 +179,44 @@ fn review(
     rules: &SharedContractManifest,
     changes: &[(String, String, String)],
 ) -> Option<String> {
+    let mut comparisons: Vec<_> = changes
+        .iter()
+        .map(|(f, old, new)| facts::Review::inspect(f, old, new))
+        .collect();
+    facts::peers(repo, &related.index, &mut comparisons);
+    related
+        .index
+        .observe(comparisons.iter().map(facts::Review::observation));
     for (file, old, new) in changes {
         if let Some(note) = broken_rule(rules, file, old, new) {
             return Some(note);
         }
     }
-    for (file, old, new) in changes {
-        if let Some(note) = signals::structure(file, old, new) {
-            return Some(format!("? structure · {file} · {note}"));
-        }
+    let mut findings = comparisons.iter().filter_map(|v| v.message(&related.index));
+    if let Some((learned, first)) = findings.next() {
+        return Some(if learned {
+            first
+        } else {
+            findings.find(|v| v.0).map_or(first, |v| v.1)
+        });
     }
     let mut remaining = LIMIT;
     for (file, old, new) in changes {
-        let names = related.tests(repo, file);
+        let mut names = related.tests(repo, file);
+        // Add only previously mapped tests for this exact source revision.
+        let indexed = related.index.files().find(|e| {
+            e.path == *file
+                && !e.tests.is_empty()
+                && (e.hash == digest(old) || e.hash == digest(new))
+        });
+        let conventional = names.len();
+        if let Some(entry) = indexed {
+            for test in entry.tests.keys() {
+                if safe(test) && is_test_rel_path(test) && !names.contains(test) {
+                    names.push(test.clone());
+                }
+            }
+        }
         let paths: Vec<_> = names.iter().take(remaining).map(String::as_str).collect();
         if paths.is_empty() {
             continue;
@@ -190,7 +227,11 @@ fn review(
             continue;
         }
         remaining -= paths.len();
-        let texts = read(repo, paths);
+        let mut texts = read(repo, paths);
+        texts.retain(|name, text| {
+            names[..conventional].contains(name)
+                || indexed.is_some_and(|e| e.tests.get(name) == Some(&digest(text)))
+        });
         for (test, body) in &texts {
             if let Some(n) = signals::expectation(body, &literals) {
                 return Some(format!(
@@ -224,10 +265,44 @@ fn rules(repo: &GitRepoPaths) -> SharedContractManifest {
     SharedContractManifest::load(&repo.repo_top).unwrap_or_default()
 }
 
+// If the only edit is to a plain text node, no tag, attribute,
+// assertion literal, template expression or field relationship changed.
+// The independent locale pass below still evaluates its own criteria.
+fn text_only(file: &str, lines: &[&str]) -> bool {
+    if !matches!(
+        file.rsplit('.').next(),
+        Some("html" | "htm" | "jsx" | "tsx")
+    ) {
+        return false;
+    }
+    let mut delta = lines.iter().filter(|s| s.starts_with(['+', '-']));
+    let (Some(a), Some(b), None) = (delta.next(), delta.next(), delta.next()) else {
+        return false;
+    };
+    fn parts(line: &str) -> Option<(&str, &str)> {
+        let (start, end) = line.split_once('>')?;
+        let (text, close) = end.split_once('<')?;
+        if !close.starts_with('/')
+            || !start.contains('<')
+            || start.contains("data-")
+            || text.is_empty()
+            || !text.chars().all(|c| c.is_alphabetic() || c == ' ')
+        {
+            return None;
+        }
+        Some((start, close))
+    }
+    let Some(before) = a.strip_prefix('-').and_then(parts) else {
+        return false;
+    };
+    b.strip_prefix('+').and_then(parts) == Some(before)
+}
+
 type Prior<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 
 pub(super) fn edited(
     repo: &GitRepoPaths,
+    home: &Path,
     paths: &[&str],
     edits: Option<&BTreeMap<String, Vec<&str>>>,
     prior: &Prior<'_>,
@@ -239,7 +314,6 @@ pub(super) fn edited(
     } else {
         SharedContractManifest::default()
     };
-    let related = Related::default();
     let files: Vec<_> = paths
         .iter()
         .copied()
@@ -250,6 +324,11 @@ pub(super) fn edited(
                     lines.len() <= 4096
                         && lines.iter().any(|l| {
                             (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
+                                || (l.starts_with('+')
+                                    && (l.contains("\\n")
+                                        || l.contains("\\t")
+                                        || l.contains("data-")
+                                        || l.contains("sku")))
                                 || (l.starts_with('-')
                                     && (l.contains(['<', '>', '"', '\''])
                                         || l.contains("||")
@@ -258,13 +337,21 @@ pub(super) fn edited(
                 })
             })
         })
-        .take(LIMIT + 1)
+        .take(LIMIT)
         .collect();
-    if files.is_empty() || files.len() > LIMIT {
+    if files.is_empty() {
         return None;
     }
+    let related = Related::new(repo, home);
     let files = files
         .into_iter()
+        .filter(|f| {
+            !rules.invariants.is_empty()
+                || related.index.files().any(|e| e.path == *f)
+                || !edits
+                    .and_then(|m| m.get(*f))
+                    .is_some_and(|lines| text_only(f, lines))
+        })
         .filter(|f| related.relevant(repo, &rules, f))
         .collect();
     let changes: Vec<_> = read(repo, files)
@@ -281,80 +368,142 @@ pub(super) fn edited(
     review(&related, repo, &rules, &changes)
 }
 
-#[derive(Default)]
-pub(super) struct Check {
-    pub(super) hint: Option<String>,
-    pub(super) requests: Vec<handoff::Request>,
-}
-
 pub(super) fn checked(
     repo: &GitRepoPaths,
-    head: bool,
-    status: &[u8],
-    independent: bool,
-) -> Option<Check> {
-    let entries = || {
-        status
-            .split(|b| *b == 0)
-            .filter(|e| e.len() > 3)
-            .filter(|e| &e[..2] == b" M" || (head && matches!(&e[..2], b"M " | b"MM")))
-            .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
-    };
-    let mut files: Vec<_> = entries().filter(|f| candidate(f)).collect();
-    let broad = files.len() > LIMIT;
-    if files.is_empty() || (broad && !independent) {
+    home: &Path,
+    scope: Delivery,
+    status: &locales::DiffInputs,
+) -> Option<String> {
+    let mut files: Vec<_> = status
+        .entries
+        .split(|b| *b == 0)
+        .filter(|e| e.len() > 3)
+        .filter(|e| match scope {
+            Delivery::Working => &e[..2] == b" M",
+            Delivery::Head => matches!(&e[..2], b" M" | b"M " | b"MM"),
+            Delivery::Staged => &e[..2] == b"M ",
+        })
+        .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
+        .filter(|f| candidate(f))
+        .collect();
+    if files.is_empty() {
         return None;
     }
-    if broad {
-        // Do not sample across arbitrary large diffs. Prefer an entry file
-        // for each repeated basename, then stop at the normal file budget.
+    let related = Related::new(repo, home);
+    let rules = rules(repo);
+    if files.len() > LIMIT {
         files.sort_by_key(|s| (s.matches('/').count(), s.len()));
         let mut seen = BTreeSet::new();
         files.retain(|s| seen.insert(s.rsplit('/').next().unwrap_or(s).to_owned()));
         files.truncate(LIMIT);
     }
-    let related = Related::default();
-    let rules = rules(repo);
-    if !independent {
-        files.retain(|f| related.relevant(repo, &rules, f));
-    }
+    files.retain(|f| related.relevant(repo, &rules, f));
     let texts = read(repo, files);
-    let mut previous = locales::previous(
-        &repo.repo_top,
-        &texts.keys().map(String::as_str).collect::<Vec<_>>(),
-    )?;
-    let changes: Vec<_> = texts
+    let mut previous = BTreeMap::new();
+    let mut missing = Vec::new();
+    for file in texts.keys() {
+        let Some(oid) = status.blobs.get(file) else {
+            continue;
+        };
+        match muninn_recorder::git_store::bounded_loose_blob(repo, oid, MAX_BYTES) {
+            Some(raw) => {
+                if let Ok(text) = std::str::from_utf8(&raw) {
+                    if !text.contains('\0') && !contains_secret(text) {
+                        previous.insert(file.clone(), raw);
+                    }
+                }
+            }
+            None => missing.push(file.as_str()),
+        }
+    }
+    previous.extend(locales::previous(&repo.repo_top, &missing)?);
+    let changes = texts
         .into_iter()
         .filter_map(|(file, after)| {
             let old = String::from_utf8(previous.remove(&file)?).ok()?;
-            (old != after && !old.contains('\0') && !contains_secret(&old))
-                .then_some((file, old, after))
+            (old != after).then_some((file, old, after))
         })
-        .collect();
-    let hint = if broad {
-        None
-    } else {
-        review(&related, repo, &rules, &changes)
-    };
-    let requests = if independent && hint.is_none() {
-        let changed_tests: BTreeSet<_> = status
-            .split(|b| *b == 0)
-            .filter(|e| e.len() > 3)
-            .filter(|e| {
-                &e[..2] == b" M" || (head && matches!(&e[..2], b"M " | b"MM" | b"A " | b"AM"))
-            })
-            .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
-            .filter(|s| is_test_rel_path(s))
-            .collect();
-        handoff::Request::select(&changes, |f| {
-            !changed_tests.is_empty()
-                && related
-                    .tests(repo, f)
+        .collect::<Vec<_>>();
+    review(&related, repo, &rules, &changes)
+}
+
+// Reuse the verifier's existing per-file graph. A link helps find a test on
+// the next edit, but never substitutes for a current successful execution.
+pub(crate) fn verification(
+    repo: &GitRepoPaths,
+    inspected: &[String],
+    dirty: &[String],
+    links: &BTreeMap<String, BTreeSet<String>>,
+    preview: bool,
+) -> Vec<String> {
+    let dirty: BTreeSet<_> = dirty.iter().map(String::as_str).collect();
+    let roots = inspected
+        .iter()
+        .filter(|f| candidate(f))
+        .filter(|f| {
+            links.contains_key(*f)
+                || matches!(
+                    f.rsplit('.').next(),
+                    Some("htm" | "html" | "json" | "jsx" | "tsx")
+                )
+        })
+        .take(LIMIT)
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let home = muninn_protocol::resolve_muninn_home();
+    let index = Index::open(repo, &home);
+    if !index.enabled() && !roots.iter().any(|f| dirty.contains(f)) {
+        return vec![];
+    }
+    let mut paths = roots.clone();
+    if !preview && index.enabled() {
+        for f in &roots {
+            if let Some(tests) = links.get(*f) {
+                for t in tests
                     .iter()
-                    .any(|t| changed_tests.contains(t.as_str()))
-        })
-    } else {
-        vec![]
-    };
-    Some(Check { hint, requests })
+                    .filter(|s| safe(s) && is_test_rel_path(s))
+                    .take(3)
+                {
+                    if paths.len() < LIMIT * 2 && !paths.contains(&t.as_str()) {
+                        paths.push(t);
+                    }
+                }
+            }
+        }
+    }
+    let input = read(repo, paths);
+    let changed: Vec<_> = roots
+        .iter()
+        .copied()
+        .filter(|f| input.contains_key(*f) && dirty.contains(f))
+        .collect();
+    let previous = locales::previous(&repo.repo_top, &changed).unwrap_or_default();
+    let mut reviews = Vec::new();
+    for file in roots {
+        let Some(new) = input.get(file) else { continue };
+        let old = previous
+            .get(file)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .unwrap_or("");
+        let mut r = facts::Review::inspect(file, old, new);
+        if let Some(tests) = links.get(file) {
+            for t in tests {
+                if let Some(raw) = input.get(t).filter(|_| is_test_rel_path(t)) {
+                    r.entry.tests.insert(t.clone(), digest(raw));
+                }
+            }
+        }
+        reviews.push(r);
+    }
+    facts::peers(repo, &index, &mut reviews);
+    if !preview {
+        index.observe(reviews.iter().map(facts::Review::observation));
+    }
+    reviews
+        .iter()
+        .filter_map(|r| r.message(&index).map(|(_, note)| note))
+        .collect()
 }

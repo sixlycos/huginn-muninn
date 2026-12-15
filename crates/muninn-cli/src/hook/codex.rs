@@ -76,14 +76,7 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                 None
             };
             if let Some(hint) = turn::notice(&repo, home, session).or_else(|| {
-                advice::diff_hint(
-                    &repo,
-                    home,
-                    &ev,
-                    turn,
-                    cmd,
-                    advice::handoff::main_agent(payload),
-                )
+                advice::diff_hint(&repo, home, &ev, turn, cmd, advice::main_agent(payload))
             }) {
                 let value = output.get_or_insert_with(
                     || json!({"hookSpecificOutput":{"hookEventName":"PreToolUse"}}),

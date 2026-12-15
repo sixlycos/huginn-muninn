@@ -248,7 +248,7 @@ pub(crate) fn status_without_filters(root: &Path) -> bool {
 // A fresh checkout can require a slow stat refresh. Limit the optional
 // discovery process, never the user's own Git command. Treat a full pipe,
 // a slow repository or a large change as insufficient evidence.
-pub(crate) fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
+pub(crate) fn diff_candidates(root: &Path) -> Option<DiffInputs> {
     if !status_without_filters(root) {
         return None;
     }
@@ -256,7 +256,7 @@ pub(crate) fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
     let mut child = local_git(root)
         .args([
             "status",
-            "--porcelain=v1",
+            "--porcelain=v2",
             "-z",
             "--no-renames",
             "--untracked-files=no",
@@ -300,7 +300,47 @@ pub(crate) fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
         .take(64 * 1024 + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() <= 64 * 1024).then_some(bytes)
+    if bytes.len() > 64 * 1024 {
+        return None;
+    }
+    DiffInputs::parse(&bytes)
+}
+
+// Git already supplies HEAD blob identities in porcelain v2. Reuse them
+// without reading a second tree or changing the meaning of staged changes.
+#[derive(Default)]
+pub(crate) struct DiffInputs {
+    pub entries: Vec<u8>,
+    pub blobs: BTreeMap<String, String>,
+}
+impl DiffInputs {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let mut result = Self::default();
+        for row in raw.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let text = std::str::from_utf8(row).ok()?;
+            let mut fields = text.splitn(9, ' ');
+            if fields.next()? != "1" {
+                return None;
+            }
+            let xy = fields.next()?;
+            if xy.len() != 2 || !xy.is_ascii() {
+                return None;
+            }
+            let mode = fields.nth(1)?;
+            let oid = fields.nth(2)?;
+            let name = fields.nth(1)?;
+            result
+                .entries
+                .extend_from_slice(xy.replace('.', " ").as_bytes());
+            result.entries.push(b' ');
+            result.entries.extend_from_slice(name.as_bytes());
+            result.entries.push(0);
+            if matches!(mode, "100644" | "100755") {
+                result.blobs.insert(name.to_owned(), oid.into());
+            }
+        }
+        Some(result)
+    }
 }
 
 // A whole-diff check can include changes by other tools. Only inspect groups

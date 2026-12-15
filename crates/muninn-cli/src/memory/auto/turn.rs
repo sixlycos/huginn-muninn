@@ -138,26 +138,6 @@ pub(crate) fn remember_notice(repo: &GitRepoPaths, home: &Path, tokens: &[&str])
     .unwrap_or(false)
 }
 
-// One request covers the whole diff. Start at the first new risk, and
-// remember its peers atomically so repeated checks cannot rotate the focus.
-pub(crate) fn claim_review(repo: &GitRepoPaths, home: &Path, keys: &[String]) -> Option<usize> {
-    if keys.is_empty() {
-        return None;
-    }
-    let dir = directory(repo, home).ok()?;
-    change(&dir, |state| {
-        let first = keys.iter().position(|k| !state.notices.contains(k))?;
-        state.notices.retain(|k| !keys.contains(k));
-        state.notices.extend(keys.iter().cloned());
-        while state.notices.len() > 32 {
-            state.notices.pop_front();
-        }
-        Some(first)
-    })
-    .ok()
-    .flatten()
-}
-
 pub(crate) fn take(repo: &GitRepoPaths, home: &Path, turn: &str) -> Option<String> {
     let dir = directory(repo, home).ok()?;
     let has_auto = dir.join("tests.json").is_file();

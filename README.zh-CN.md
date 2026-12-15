@@ -249,6 +249,12 @@ muninn recall e0308
 
 [Git 预览曲线](./assets/git-preview.svg) · [实测数据和复现步骤](./docs/BENCHMARKS.md#version-050)
 
+## 本地检查改动中丢失的关联
+
+在支持的编辑和交付检查中，雾尼会比较文件改动前后的内容。原有链接只剩文字、页内跳转失去目标、转义字符露在页面上，或同一商品原来一致的价格出现分歧时，当前代理可以收到一条简短提示。钩子不会请求其他模型，也不会授予命令执行权限。
+
+`muninn verify --json` 会区分测试关联与实际执行证据。仅修改了测试不能证明测试通过。同类问题反复修复后可以优先提示，不会自动建立强制规则。[查看示例、隐私和限制](docs/CLI.md#local-relationship-checks)。
+
 ## 哪些数据会留在本机
 
 全仓开启 `#![forbid(unsafe_code)]` 编译校验，不做任何模型调用或远程遥测。因果索引与多工作树共享的默克尔证明缓存在 `<common-git-dir>/muninn/` 下；自动记忆里仅可能包含相对路径、报错位置和检查命令，不保存源码正文、补丁或原始日志。同机跨项目共享的自动记录不带项目路径。
@@ -258,9 +264,3 @@ muninn recall e0308
 如果 `--focus` 漏掉了你最需要的那一行，欢迎用几行虚构数据[帮我们复现](https://github.com/sixlycos/huginn-muninn/issues/new?template=bug.yml)。请别贴真实日志。
 
 [参与贡献](./CONTRIBUTING.md) · [提个使用场景](https://github.com/sixlycos/huginn-muninn/issues/new?template=use-case.yml) · [反馈安全问题](./SECURITY.md#reporting-a-security-issue) · [MIT](./LICENSE)
-
-### 交付前的独立复核
-
-已有的 Codex 项目工作流或 Claude、Codex 完整钩子在本地单独执行 `git diff --check` 或 `git diff --check HEAD` 时，可以根据改动中的分支、接口和页面关联信息请求一次独立复核。普通保存不触发这条链路。配套测试已经修改、已有获批自动检查或同一改动近期已请求过时，优先避免重复复核。修改测试本身不能证明测试已通过。
-
-复核由已获授权的宿主派给全新只读代理。宿主可接入[派工适配器](adapters/harnesses/independent-review.mjs)，在派出前检查项目已有证据，并在返回时核对工作区是否仍一致。只有提示、没有接单，或改动已过期时，都不算复核完成。原编程代理自行决定是否采纳并验证。详见[触发条件、限制与接入](docs/CLI.md#independent-review-at-an-existing-delivery-check)。

@@ -1568,6 +1568,15 @@ pub fn execute_verify(
             declared_links.get(path).unwrap_or(&no_links),
         );
     }
+    if let Some(repo) = repo {
+        evidence.transition_reviews = crate::hook::advice::regression::verification(
+            repo,
+            &inspected,
+            dirty_files,
+            &evidence.test_links,
+            fast_in_memory_only,
+        );
+    }
     // The two modes share splitting and deduplication. Only execution needs
     // proof inputs, which may be a whole workspace for each named test.
     if fast_in_memory_only && !evidence.requested_tests.is_empty() {
@@ -1882,6 +1891,12 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
     } else {
         lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
     }
+    for review in e.transition_reviews.iter().take(3) {
+        lines.push(format!("  {review}"));
+    }
+    if e.transition_reviews.len() > 3 {
+        lines.push("  ? More changed relationships in --json".into());
+    }
     for review in e.locale_reviews.iter().take(3) {
         lines.push(review.summary());
     }
@@ -1890,6 +1905,11 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
     }
     for item in &e.incomplete_tests {
         lines.push(format!("  ! incomplete: {} — {}", item.path, item.reason));
+    }
+    if let Some((name, _)) = e.test_evidence.iter().find(|(name, state)| {
+        **state == evidence::Receipt::NotRun && !e.requested_tests.contains(*name)
+    }) {
+        lines.push(format!("  ? Linked test lacks an execution result: {name}"));
     }
     if !e.unmapped_files.is_empty() {
         let shown = e.unmapped_files.len().min(6);

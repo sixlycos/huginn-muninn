@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-mod advice;
+pub(crate) mod advice;
 pub(crate) mod codex;
 pub(crate) mod eligibility;
 
@@ -420,13 +420,13 @@ pub fn handle_hook_command_full(
                     memory::observe_shell(&repo, cm_home, &ev, &cmd);
                     if matches!(ev.harness, HarnessKind::Claude | HarnessKind::Codex)
                         && ev.tool_name == "Bash"
-                        && matches!(cmd.trim(), "git diff --check" | "git diff --check HEAD")
+                        && advice::delivery(&cmd).is_some()
                         && ev.cwd.as_deref() == Some(cwd.as_path())
                         && ev.session_id.is_some()
                         && ev.tool_use_id.is_some()
                         && ev.tool_args.as_object().is_some_and(|a| a.len() == 1)
                         && eligibility::local_edit(&payload, &ev)
-                        && advice::handoff::main_agent(&payload)
+                        && advice::main_agent(&payload)
                     {
                         if let Some(note) = advice::diff_hint(
                             &repo,

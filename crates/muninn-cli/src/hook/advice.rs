@@ -1,7 +1,6 @@
 //! Advisory feedback on successful edits. No project scan, graph builds,
 //! command execution from project configuration or changes to the exit code.
-pub(super) mod handoff;
-mod regression;
+pub(crate) mod regression;
 use super::*;
 use crate::verify::locales;
 use muninn_rules::contract::{anchor_matches_any_path, SharedContractManifest};
@@ -106,8 +105,14 @@ pub(super) fn edit_hint(
         let old = ev.tool_args["old_string"].as_str()?;
         (!post.is_empty() && raw.matches(post).count() == 1).then(|| raw.replacen(post, old, 1))
     };
-    if let Some(note) = regression::edited(repo, paths, edits.as_ref(), &prior, original.is_none())
-    {
+    if let Some(note) = regression::edited(
+        repo,
+        home,
+        paths,
+        edits.as_ref(),
+        &prior,
+        original.is_none(),
+    ) {
         return deliver(repo, home, ev, scope, note);
     }
     let mut candidates: Vec<_> = paths
@@ -169,29 +174,60 @@ fn deliver(
     .then_some(note)
 }
 
+pub(super) fn main_agent(p: &Value) -> bool {
+    ["agent_id", "agent_type", "parent_thread_id", "subagent_id"]
+        .iter()
+        .all(|k| p[*k].is_null())
+        && p["is_subagent"] != true
+        && p["tool_target_is_remote"].as_bool() != Some(true)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Delivery {
+    Working,
+    Head,
+    Staged,
+}
+
+// A commit hook is an observation. Never rewrite, run or authorize the command.
+// Only handle plain whole-index commits, without pathspecs or shell composition.
+pub(super) fn delivery(cmd: &str) -> Option<Delivery> {
+    match cmd.trim() {
+        "git diff --check" => Some(Delivery::Working),
+        "git diff --check HEAD" => Some(Delivery::Head),
+        "git commit" => Some(Delivery::Staged),
+        plain if plain.starts_with("git commit ") => {
+            static COMMIT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+                regex::Regex::new(r#"^git commit (?:-q )?(?:-q?m |--message[= ])(?:'[^'\r\n]+'|"[^"$\x60\\\r\n]+"|[a-zA-Z0-9._-]+)$"#).unwrap()
+            });
+            COMMIT.is_match(plain).then_some(Delivery::Staged)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn diff_hint(
     repo: &GitRepoPaths,
     home: &Path,
     ev: &NormalizedEvent,
     scope: &str,
     cmd: &str,
-    independent: bool,
+    primary: bool,
 ) -> Option<String> {
-    let head = match cmd.trim() {
-        "git diff --check" => false,
-        "git diff --check HEAD" => true,
-        _ => return None,
-    };
+    let scope_kind = delivery(cmd)?;
+    if !primary && matches!(scope_kind, Delivery::Staged) {
+        return None;
+    }
     let status = locales::diff_candidates(&repo.repo_top)?;
-    let check = regression::checked(repo, head, &status, independent).unwrap_or_default();
-    if let Some(note) = check.hint {
+    if let Some(note) = regression::checked(repo, home, scope_kind, &status) {
         return deliver(repo, home, ev, scope, note);
     }
-    let reviews = locales::checked_diff(repo, head, &status);
-    if !reviews.is_empty() {
-        return first_hint(repo, home, ev, scope, reviews);
+    if matches!(scope_kind, Delivery::Staged) {
+        return None;
     }
-    handoff::Request::issue(check.requests, repo, home)
+    let reviews =
+        locales::checked_diff(repo, matches!(scope_kind, Delivery::Head), &status.entries);
+    first_hint(repo, home, ev, scope, reviews)
 }
 
 fn first_hint(

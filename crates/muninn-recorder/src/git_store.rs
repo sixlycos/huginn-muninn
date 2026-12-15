@@ -195,6 +195,41 @@ pub fn write_loose_blob(repo: &GitRepoPaths, content: &[u8]) -> Result<String> {
     Ok(oid)
 }
 
+/// Fast path for a regular-file OID supplied by Git itself. A packed,
+/// linked, oversized or malformed object is a cache miss. Do not run Git
+/// here or allocate based on an untrusted object header.
+pub fn bounded_loose_blob(repo: &GitRepoPaths, oid: &str, limit: usize) -> Option<Vec<u8>> {
+    if oid.len() != 40 || !is_hex_oid(oid) {
+        return None;
+    }
+    let objects = repo.common_git_dir.join("objects");
+    let fanout = objects.join(&oid[..2]);
+    let path = fanout.join(&oid[2..]);
+    if !objects.symlink_metadata().ok()?.is_dir()
+        || !fanout.symlink_metadata().ok()?.is_dir()
+        || !path.symlink_metadata().ok()?.is_file()
+    {
+        return None;
+    }
+    let input = fs::File::open(path)
+        .ok()?
+        .take(limit.checked_add(4096)? as u64);
+    let mut data = Vec::new();
+    ZlibDecoder::new(input)
+        .take(limit.checked_add(48)? as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    let nul = data.iter().position(|b| *b == 0)?;
+    let bytes = data.get(nul + 1..)?;
+    if bytes.len() > limit
+        || data[..nul] != *format!("blob {}", bytes.len()).as_bytes()
+        || compute_blob_oid(bytes) != oid
+    {
+        return None;
+    }
+    Some(bytes.to_vec())
+}
+
 /// Read a Git blob by OID directly from loose objects in pure Rust, falling back to `git cat-file`
 /// only when the object has been packed into a `.pack` file.
 pub fn read_blob(repo: &GitRepoPaths, oid: &str) -> Result<Option<Vec<u8>>> {
@@ -596,4 +631,26 @@ pub fn keep_blobs_alive(repo: &GitRepoPaths, blob_oids: &[String]) -> Result<Opt
         );
     }
     Ok(Some(commit_oid))
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::*;
+    #[test]
+    fn only_read_bounded_verified_loose_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = GitRepoPaths {
+            repo_top: dir.path().into(),
+            git_dir: dir.path().into(),
+            common_git_dir: dir.path().into(),
+        };
+        let oid = write_loose_blob(&repo, b"abcdef").unwrap();
+        assert_eq!(bounded_loose_blob(&repo, &oid, 6).unwrap(), b"abcdef");
+        assert!(bounded_loose_blob(&repo, &oid, 5).is_none());
+        assert!(bounded_loose_blob(&repo, "wrong", 6).is_none());
+        let bad = write_loose_blob(&repo, b"xyz").unwrap();
+        let path = |id: &str| dir.path().join("objects").join(&id[..2]).join(&id[2..]);
+        fs::copy(path(&bad), path(&oid)).unwrap();
+        assert!(bounded_loose_blob(&repo, &oid, 6).is_none());
+    }
 }

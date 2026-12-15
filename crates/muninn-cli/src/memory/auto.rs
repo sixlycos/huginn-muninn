@@ -89,7 +89,7 @@ struct Ledger {
     history: activity::History,
 }
 
-fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
+pub(crate) fn directory(repo: &GitRepoPaths, home: &Path) -> Result<PathBuf> {
     let root = repo.repo_top.canonicalize()?;
     let git = repo.git_dir.canonicalize()?;
     let id = blake3::hash(&serde_json::to_vec(&(&root, git))?);

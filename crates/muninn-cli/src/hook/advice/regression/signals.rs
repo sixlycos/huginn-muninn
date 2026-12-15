@@ -10,9 +10,9 @@ struct Page {
     labels: BTreeSet<String>,
     fields: BTreeSet<String>,
 }
-fn markup(src: &str) -> Page {
+fn markup(src: &str, out: &mut facts::Facts, html: bool) -> Page {
     static OPAQUE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?is)<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>").unwrap()
+        Regex::new(r"(?is)<!--.*?-->|<script\b.*?</script\s*>|<style\b.*?</style\s*>|<pre\b.*?</pre\s*>|<code\b.*?</code\s*>|<textarea\b[^>]*>.*?</textarea\s*>|<template\b.*?</template\s*>").unwrap()
     });
     static TAG: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"(?i)<([a-z][a-z0-9-]*)\s(?:[^<>{}"']|\{[^{}]*\}|"[^"]*"|'[^']*')*>"#).unwrap()
@@ -21,15 +21,38 @@ fn markup(src: &str) -> Page {
         Regex::new(r#"(?i)\s([a-z][-a-z0-9]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap()
     });
     let mut page = Page::default();
-    let doc = OPAQUE.replace_all(src, "");
+    let doc = OPAQUE.replace_all(src, |c: &regex::Captures| {
+        // Preserve line locations without treating code samples as rendered text.
+        let raw = &c[0];
+        let open = if raw
+            .get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("<textarea"))
+        {
+            raw.split_once('>').map_or("", |(s, _)| &raw[..=s.len()])
+        } else {
+            ""
+        };
+        format!(
+            "{}{}",
+            open,
+            "\n".repeat(raw[open.len()..].bytes().filter(|b| *b == b'\n').count())
+        )
+    });
+    if html {
+        out.text(&doc);
+    }
     for tag in TAG.captures_iter(&doc) {
         let kind = tag[1].to_ascii_lowercase();
+        let mut fields = BTreeMap::new();
         for attr in ATTR.captures_iter(&tag[0]) {
             let value = attr.get(2).or_else(|| attr.get(3)).unwrap().as_str();
             if value.is_empty() || value.len() > 180 || value.contains(['{', '}']) {
                 continue;
             }
             match attr[1].to_ascii_lowercase().as_str() {
+                key if key.starts_with("data-") => {
+                    fields.insert(key[5..].to_owned(), value.to_owned());
+                }
                 "id" => {
                     page.ids.insert(value.into());
                 }
@@ -48,6 +71,12 @@ fn markup(src: &str) -> Page {
                 _ => (),
             }
         }
+        if !fields.is_empty() {
+            out.item(|name| fields.get(name).cloned());
+        }
+    }
+    for id in page.targets.union(&page.labels) {
+        out.reference(id, page.ids.contains(id));
     }
     page
 }
@@ -62,7 +91,23 @@ fn key_loss(a: &Value, b: &Value) -> Option<(usize, usize)> {
     }
     a.iter().find_map(|(k, v)| key_loss(v, b.get(k)?))
 }
-pub(super) fn structure(file: &str, old: &str, new: &str) -> Option<String> {
+#[cfg(test)]
+fn structure(file: &str, old: &str, new: &str) -> Option<String> {
+    structure_with_facts(
+        file,
+        old,
+        new,
+        &mut facts::Facts::default(),
+        &mut facts::Facts::default(),
+    )
+}
+pub(super) fn structure_with_facts(
+    file: &str,
+    old: &str,
+    new: &str,
+    left: &mut facts::Facts,
+    right: &mut facts::Facts,
+) -> Option<String> {
     if file.ends_with(".json") {
         let (a, b) = key_loss(
             &serde_json::from_str(old).ok()?,
@@ -75,7 +120,7 @@ pub(super) fn structure(file: &str, old: &str, new: &str) -> Option<String> {
     if !matches!(
         file.rsplit('.').next(),
         Some("html" | "htm" | "jsx" | "tsx")
-    ) || !old.contains('<')
+    ) || (!old.contains('<') && !new.contains('<'))
     {
         return None;
     }
@@ -88,7 +133,8 @@ pub(super) fn structure(file: &str, old: &str, new: &str) -> Option<String> {
     {
         return None;
     }
-    let (a, b) = (markup(old), markup(new));
+    let html = file.ends_with(".html") || file.ends_with(".htm");
+    let (a, b) = (markup(old, left, html), markup(new, right, html));
     for (before, after, kind) in [
         (&a.targets, &b.targets, "fragment link"),
         (&a.labels, &b.labels, "control reference"),
