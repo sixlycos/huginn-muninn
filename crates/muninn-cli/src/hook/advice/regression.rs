@@ -375,6 +375,55 @@ fn literal_only(lines: &[&str]) -> bool {
     b.strip_prefix('+').and_then(declaration) == Some(old)
 }
 
+// Only inspect a replaced assertion in a test patch. Avoid a new read or
+// parser on ordinary edits, and preserve existing higher priority advice.
+fn weakened_test(
+    repo: &GitRepoPaths,
+    paths: &[&str],
+    edits: &BTreeMap<String, Vec<&str>>,
+    prior: &Prior<'_>,
+) -> Option<String> {
+    let files = paths
+        .iter()
+        .copied()
+        .filter(|file| {
+            let Some(lines) = edits.get(*file) else {
+                return false;
+            };
+            lines.len() <= 512
+                && script(file)
+                && is_test_rel_path(file)
+                && lines.iter().any(|s| {
+                    s.starts_with('-')
+                        && s.contains("assert")
+                        && (s.contains(".length") || s.contains("Equal(") || s.contains(".equal("))
+                })
+                && lines.iter().any(|s| {
+                    s.starts_with('+')
+                        && (s.contains(".every(")
+                            || s.contains("Array.isArray(")
+                            || s.contains("typeof ")
+                            || s.contains("assert.ok("))
+                })
+                && safe(file)
+        })
+        .take(2)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return None;
+    }
+    read(repo, files).into_iter().find_map(|(file, after)| {
+        let before = prior(&file, &after)?;
+        if before.len() > MAX_BYTES || before.contains('\0') || contains_secret(&before) {
+            return None;
+        }
+        let n = muninn_polyglot::flow::weakened_assertion(Path::new(&file), &before, &after)?;
+        Some(format!(
+            "? test gap · {file}:{n} · replacement check can pass with an empty result. Verify the expected contents."
+        ))
+    })
+}
+
 pub(super) fn edited(
     repo: &GitRepoPaths,
     home: &Path,
@@ -434,8 +483,9 @@ pub(super) fn edited(
         })
         .take(LIMIT)
         .collect();
+    let test_gap = || weakened_test(repo, paths, edits?, prior);
     if files.is_empty() {
-        return None;
+        return test_gap();
     }
     let related = Related::new(repo, home);
     let files = files
@@ -469,7 +519,7 @@ pub(super) fn edited(
             .then_some((file, old, after))
         })
         .collect();
-    review(&related, repo, &rules, &changes)
+    review(&related, repo, &rules, &changes).or_else(test_gap)
 }
 
 pub(super) fn checked(

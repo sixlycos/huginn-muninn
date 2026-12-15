@@ -1960,3 +1960,40 @@ fn round_trip_detects_a_text_format_change_without_loading_the_module() {
         "{text}"
     );
 }
+
+#[test]
+fn weaker_assertion_on_the_same_result_gets_one_passive_hint() {
+    let p = Project::new();
+    let path = "lib/flow.test.js";
+    let body = |x: &str| {
+        format!("import assert from 'node:assert/strict';\nimport test from 'node:test';\ntest('save',()=>{{\nconst rows=load(save(data));\n{x}\n}});\n")
+    };
+    let old = "assert.deepEqual(rows, [data]);";
+    let new = "assert.ok(rows.every(item => item === data));";
+    save(&p, path, &body(old));
+    baseline(&p);
+    save(&p, path, &body(new));
+    let event = saved(&p, path, old, new);
+    let text = p.workflow(event.clone()).to_string();
+    assert!(
+        text.contains("empty") && text.contains("flow.test.js:5"),
+        "{text}"
+    );
+    assert!(!text.contains("permissionDecision") && !text.contains("item"));
+    assert_eq!(p.workflow(event), json!({}));
+}
+
+#[test]
+fn retaining_a_nonempty_guard_suppresses_the_passive_hint() {
+    let p = Project::new();
+    let path = "test/items.test.ts";
+    let old = "assert.deepEqual(rows, [data]);";
+    let new = "assert.ok(Array.isArray(rows));";
+    let body = |x: &str| {
+        format!("import assert from 'node:assert/strict';\nconst rows=read(data);\nassert.ok(rows.length>0);\n{x}\n")
+    };
+    save(&p, path, &body(old));
+    baseline(&p);
+    save(&p, path, &body(new));
+    assert_eq!(p.workflow(saved(&p, path, old, new)), json!({}));
+}

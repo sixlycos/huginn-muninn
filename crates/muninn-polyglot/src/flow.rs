@@ -5,6 +5,11 @@ use crate::languages::BuiltinLang;
 use std::path::Path;
 use tree_sitter::{Node, Parser};
 
+mod checks;
+mod wiring;
+pub use checks::{observe_assertions, weakened_assertion};
+pub use wiring::Wiring;
+
 const LIMIT: usize = 256;
 const PROBE: &str = "__muninnFlow";
 const INPUT: &str = "__muninnInput";
@@ -49,6 +54,15 @@ pub fn runtime_source(path: &Path, src: String) -> String {
 /// Byte offsets are taken from the original tree. No newlines are added,
 /// so source line numbers remain meaningful in both diagnostic runs.
 pub fn instrument(path: &Path, src: &str, offset: usize) -> Option<(String, Vec<usize>)> {
+    instrument_module(path, src, offset, &mut Wiring::default())
+}
+
+pub fn instrument_module(
+    path: &Path,
+    src: &str,
+    offset: usize,
+    wiring: &mut Wiring,
+) -> Option<(String, Vec<usize>)> {
     let lang = BuiltinLang::from_path(path)?;
     if !matches!(
         lang,
@@ -68,6 +82,7 @@ pub fn instrument(path: &Path, src: &str, offset: usize) -> Option<(String, Vec<
     }
     let mut edits = Vec::new();
     let mut lines = Vec::new();
+    let mut positions = Vec::new();
     let mut cursor = root.walk();
     for stmt in root.named_children(&mut cursor).take(512) {
         let Some(f) = function(stmt, src) else {
@@ -115,6 +130,7 @@ pub fn instrument(path: &Path, src: &str, offset: usize) -> Option<(String, Vec<
             edits.push((body.start_byte(), format!("{{{enter}return {leave}")));
             edits.push((body.end_byte(), "))}".to_owned()));
         }
+        positions.push(f.start_byte());
         lines.push(f.start_position().row + 1);
     }
     if lines.is_empty() {
@@ -128,6 +144,7 @@ pub fn instrument(path: &Path, src: &str, offset: usize) -> Option<(String, Vec<
         last = at;
     }
     out.push_str(&src[last..]);
+    wiring.add(path, src, root, &positions, offset);
     Some((out, lines))
 }
 
@@ -227,6 +244,35 @@ fn returns(n: Node<'_>, slots: &mut Vec<std::ops::Range<usize>>, depth: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_advice_requires_a_known_empty_compatible_replacement() {
+        let path = Path::new("case.test.ts");
+        let js = |expr: &str| format!("import assert from 'node:assert/strict';\n{expr};");
+        let old = js("assert.ok(value.length > 0)");
+        assert_eq!(
+            weakened_assertion(path, &old, &js("assert.ok(value)")),
+            None
+        );
+        let new = js("assert.equal(typeof value, 'string')");
+        assert_eq!(weakened_assertion(path, &old, &new), Some(2));
+        assert_eq!(
+            weakened_assertion(path, &old, &new.replace("value", "other")),
+            None
+        );
+        let custom = |x: &str| x.replace("node:assert/strict", "./custom");
+        assert!(weakened_assertion(path, &custom(&old), &custom(&new)).is_none());
+        assert!(observe_assertions(path, &custom(&new)).is_none());
+    }
+
+    #[test]
+    fn connections_resolve_by_binding_even_on_one_line_and_ignore_shadowed_calls() {
+        let src = "export const a=x=>'wire'+x; export const b=x=>[x]; export const c=x=>b(a(x)); export const d=(x,b)=>b(a(x));";
+        let mut w = Wiring::default();
+        instrument_module(Path::new("unit.js"), src, 1, &mut w).unwrap();
+        let wrapper = "import {a as send, b as read} from '../unit.js'; export function transfer(x){const v=send(x);return read(v);}";
+        instrument_module(Path::new("app/io.js"), wrapper, 5, &mut w).unwrap();
+        assert_eq!(w.connections(), [[1, 2, 3], [1, 2, 5]]);
+    }
     #[test]
     fn edits_preserve_layout_directives_and_inner_scopes() {
         let src="export function f(x:string){'use strict';function g(){return x;}return /* edge */ [g()];}\nexport const z=(y:number)=>({y});\nexport async function a(x){return x;}\nexport function b({k}){return k;}";

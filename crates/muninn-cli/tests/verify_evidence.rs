@@ -922,3 +922,137 @@ fn mutation_is_never_a_preview_or_a_substitute_for_a_missing_test() {
     assert_eq!(v["status"], "incomplete");
     assert_eq!(v["mutation"]["replays"], 0);
 }
+
+#[test]
+fn challenge_targets_only_the_weak_subset_of_a_shared_connection() {
+    if !node() {
+        return;
+    }
+    let d=flow_project("if(key==='one'){assert.deepEqual(result,[key]);}else{assert.ok(result.every(row=>row===key));}");
+    let p = d.path();
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &a["mutation"];
+    assert_eq!(m["status"], "survived", "{m}");
+    assert_eq!(m["replays"], 2);
+    assert_eq!(m["distinct_inputs"], 3);
+    assert_eq!(m["changed_inputs"], 2);
+    assert_eq!(m["selection"], "empty_compatible");
+    assert!(m["assertion_line"].as_u64().is_some());
+    assert!(!m.to_string().contains("private-sample"));
+    let d = flow_project("assert.ok(result.every(row=>row===key));assert.ok(result.length>0);");
+    let a = check(d.path(), &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(a["mutation"]["status"], "caught");
+    assert_ne!(a["mutation"]["selection"], "empty_compatible");
+}
+
+#[test]
+fn challenge_prefers_evidence_of_a_gap_over_the_busiest_connection() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(Array.isArray(result));");
+    let p = d.path();
+    fs::write(p.join("top.js"),"export const open = id => 'popular-'+id;\nexport const restore = value => [value.slice(8)];").unwrap();
+    let f = p.join("pipe.test.js");
+    let src = fs::read_to_string(&f).unwrap();
+    fs::write(f,format!("import {{open,restore}} from './top.js';\n{src}\ntest('other',()=>{{for(const k of ['a','b','c','d','e','f']) assert.deepEqual(restore(open(k)),[k]);}});")).unwrap();
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &a["mutation"];
+    assert_eq!(m["consumer"], "reader.js:1", "{m}");
+    assert_eq!(m["status"], "survived");
+    assert_eq!(m["candidate_count"], 2);
+    assert_eq!(m["replays"], 2);
+}
+
+#[test]
+fn challenge_does_not_turn_a_mixed_use_or_ambiguous_result_into_a_weak_match() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(Array.isArray(result));assert.deepEqual(result, [key]);");
+    let m = check(d.path(), &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(m["mutation"]["status"], "caught");
+    assert_ne!(m["mutation"]["selection"], "empty_compatible");
+}
+
+#[test]
+fn challenge_does_not_prefer_an_opaque_helper_just_because_its_check_is_unknown() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.deepStrictEqual(result, [key]);");
+    let p = d.path();
+    fs::write(
+        p.join("helper.js"),
+        "export const wrap = x => 'side-' + x;\nexport const unwrap = s => [s.slice(5)];",
+    )
+    .unwrap();
+    let f = p.join("pipe.test.js");
+    let src = fs::read_to_string(&f).unwrap();
+    let helper = r#"import {wrap, unwrap} from './helper.js';
+test('helper', () => {
+  for (const x of ['a','b']) {
+    if (unwrap(wrap(x))[0] !== x) throw Error('unexpected');
+  }
+});"#;
+    fs::write(f, format!("{src}\n{helper}")).unwrap();
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &a["mutation"];
+    assert_eq!(m["candidate_count"], 2);
+    assert_eq!(m["consumer"], "reader.js:1", "{m}");
+    assert_eq!(m["status"], "caught");
+}
+
+#[test]
+fn challenge_finds_two_separately_exercised_ends_without_inventing_a_flow() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(result.length);");
+    let p = d.path();
+    fs::write(
+        p.join("workflow.js"),
+        r#"import {serialize as give} from './writer.js';
+import {decode as take} from './reader.js';
+export function submit(x){return take(give(x));}
+"#,
+    )
+    .unwrap();
+    let f = p.join("pipe.test.js");
+    let s = fs::read_to_string(&f).unwrap();
+    let separate = format!(
+        "import './workflow.js';\n{}",
+        s.replace("decode(wire)", "decode('other-' + key)")
+    );
+    fs::write(&f, &separate).unwrap();
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &a["mutation"];
+    assert_eq!(m["status"], "no_flow", "{m}");
+    assert_eq!(m["unobserved"]["connection"], "workflow.js:3", "{m}");
+    assert_eq!(m["unobserved"]["producer"], "writer.js:1");
+    assert_eq!(m["unobserved"]["consumer"], "reader.js:1");
+    assert_eq!(m["replays"], 1);
+    fs::write(
+        &f,
+        separate.replace("decode('other-' + key)", "decode(wire)"),
+    )
+    .unwrap();
+    let b = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert!(b["mutation"].get("unobserved").is_none());
+    // The same inputs did reach the consumer, even though it returned empty.
+    fs::write(p.join("reader.js"), "export const decode = text => [];").unwrap();
+    fs::write(
+        &f,
+        separate
+            .replace("decode('other-' + key)", "decode(wire)")
+            .replace(
+                "assert.ok(result.length);",
+                "assert.ok(Array.isArray(result));",
+            )
+            .replace("['example']", "[]"),
+    )
+    .unwrap();
+    let b = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(b["status"], "passed");
+    assert!(b["mutation"].get("unobserved").is_none());
+}

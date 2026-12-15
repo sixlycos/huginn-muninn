@@ -1,13 +1,33 @@
 'use strict';
 // Preloaded only in a disposable copy. Return values live in this process.
 // Strings match by value, objects by identity. Do not inspect object fields.
-const {writeFileSync} = require('node:fs');
+const {readFileSync, writeFileSync} = require('node:fs');
 const {isProxy} = require('node:util').types;
 const {threadId} = require('node:worker_threads');
 const {join} = require('node:path');
 const {createHmac} = require('node:crypto');
 const target = process.env.MUNINN_FLOW_TARGET;
 const sign = data => createHmac('sha256',process.env.MUNINN_FLOW_SESSION).update(data).digest('hex');
+// A per-session allowlist restricts the change to the same observed inputs.
+// It never contains original values or test expressions.
+const [subset, wiring] = JSON.parse(readFileSync(join(__dirname, 'selection.json'),'utf8'));
+const selected = new Set(subset);
+const producers = new Map(), consumers = new Map();
+for (const [from,to] of wiring) {
+  producers.set(from,new Map());
+  consumers.set(to,new Map());
+}
+// Keep at most two examples per kind. A single actual transfer (even
+// one producing an empty result) vetoes a missing-connection hint.
+const reached = new Set(), active = new Set();
+function record(groups,id,value) {
+  const kind = table(value);
+  if (!kind || !groups.has(id)) return;
+  const samples = groups.get(id);
+  if (!samples.has(kind)) samples.set(kind, new Set());
+  const set = samples.get(kind);
+  if (set.size < 2) set.add(value);
+}
 const trace = join(__dirname, 'observed', process.pid + '-' + threadId + '.json');
 const text = new Map();
 const objects = new WeakMap();
@@ -24,6 +44,12 @@ function table(value) {
 function enter(id, args) {
   if (++calls > 50000) overflow = true;
   if (overflow) return;
+  active.add(id);
+  if (consumers.has(id)) {
+    record(consumers,id,args[0]);
+    const origin = table(args[0])?.get(args[0]);
+    if (origin) reached.add(origin.owner + '/' + id);
+  }
   let match;
   for (const arg of args) {
     const slot = table(arg)?.get(arg);
@@ -37,6 +63,8 @@ function enter(id, args) {
 function leave(id, input, value) {
   if (overflow) return value;
   const index = table(value);
+  if (producers.has(id)) record(producers,id,value);
+  let output;
   if (index) {
     const prev = index.get(value);
     if (!prev) {
@@ -48,6 +76,7 @@ function leave(id, input, value) {
     } else if (prev.owner !== id) {
       prev.owner = -1;
     }
+    output = index.get(value);
   }
   if (!input || input.owner < 0) return value;
   let op;
@@ -59,27 +88,67 @@ function leave(id, input, value) {
   let edge = edges.get(key);
   if (!edge) {
     if (edges.size >= 128) { overflow = true; return value; }
-    edge = {from:input.owner, to:id, op, samples:new Set(), changes:0, calls:0};
+    edge = {from:input.owner, to:id, op, samples:new Map(), changes:0, calls:0};
     edges.set(key, edge);
   }
   edge.calls++;
-  edge.samples.add(input);
-  if (target !== key) return value;
+  let sample = edge.samples.get(input);
+  if (!sample) {
+    sample = {line:0, compared:false, op, changed:false};
+    edge.samples.set(input, sample);
+  }
+  // Do not attach the assertion of a shared return value to an arbitrary input.
+  if (output && output.owner === id) {
+    if (output.sample && output.sample !== sample) {
+      output.sample.compared = true;
+      sample.compared = true;
+    }
+    output.sample = sample;
+  }
+  if (target !== key || (selected.size && !selected.has(input.tag))) return value;
+  sample.changed = true;
   edge.changes++;
   return op === 'empty_array' ? [] : '';
 }
 
-Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave})});
+// Always return the original operand. Neither run changes the assertion.
+function check(value, line, kind) {
+  const slot = table(value)?.get(value);
+  if (slot && slot.owner >= 0 && slot.sample) {
+    const s = slot.sample;
+    if (kind === 'compared') s.compared = true;
+    if ((kind === 'array' && s.op === 'empty_array') ||
+        (kind === 'text' && s.op === 'empty_string')) s.line ||= line;
+  }
+  return value;
+}
+
+Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave, check})});
 process.once('exit', () => {
   if (!calls) return;
   const observed = [];
   for (const {from,to,op,samples,changes,calls} of edges.values()) {
-    const tags = Array.from(samples, x => x.tag).sort();
-    if (Array.from(samples).some(x => x.owner !== from)) continue;
-    const signature = sign(tags.join('/'));
-    observed.push({from,to,op,distinct:tags.length,changes,calls,signature});
+    const inputs = Array.from(samples.keys());
+    if (inputs.some(x => x.owner !== from)) continue;
+    const signature = sign(inputs.map(x => x.tag).sort().join('/'));
+    const weak = inputs.filter(x => samples.get(x).line && !samples.get(x).compared);
+    const line = weak.length ? samples.get(weak[0]).line : 0;
+    const compared = inputs.filter(x => samples.get(x).compared).length;
+    const changed = inputs.filter(x => samples.get(x).changed).length;
+    // Pure cohorts need no filter. Never emit a truncated selection.
+    const subset = weak.length !== inputs.length && weak.length <= 128 ? weak.map(x=>x.tag) : [];
+    observed.push({from,to,op,distinct:inputs.length,changes,calls,signature,
+        line,compared,changed,weak:weak.length,subset});
   }
+  const unobserved = wiring.filter(([from,to,site]) => {
+    if (active.has(site) || reached.has(from+'/'+to) || reached.has('-1/'+to)) return false;
+    for (const [kind,set] of producers.get(from)) {
+      if (set.size >= 2 && consumers.get(to).get(kind)?.size >= 2 &&
+          Array.from(set).every(v => kind.get(v)?.owner === from)) return true;
+    }
+    return false;
+  });
   try {
-    writeFileSync(trace, JSON.stringify({overflow,observed}), {flag:'wx',mode:0o600});
+    writeFileSync(trace, JSON.stringify({overflow,observed,unobserved}), {flag:'wx',mode:0o600});
   } catch { /* Missing observations are inconclusive. */ }
 });

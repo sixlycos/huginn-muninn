@@ -16,13 +16,24 @@ enum Outcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct Unobserved {
+    producer: String,
+    consumer: String,
+    connection: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unobserved: Option<Unobserved>,
     status: Outcome,
     reason: String,
     test: Option<String>,
     producer: Option<String>,
     consumer: Option<String>,
     operation: Option<Operation>,
+    selection: Option<Selection>,
+    candidate_count: usize,
+    assertion_line: Option<usize>,
     distinct_inputs: usize,
     changed_inputs: usize,
     replays: usize,
@@ -52,10 +63,19 @@ impl Report {
                 self.changed_inputs
             ));
         }
+        if let (Some(test), Some(n)) = (&self.test, self.assertion_line) {
+            line.push_str(&format!("empty-compatible check at {test}:{n} · "));
+        }
         line.push_str(&format!(
             "{} · {} extra run(s), {}ms",
             self.reason, self.replays, self.elapsed_ms
         ));
+        if let Some(gap) = &self.unobserved {
+            line.push_str(&format!(
+                "\n  ? {} · both functions ran, but no matching handoff was observed. Test them together.",
+                gap.connection
+            ));
+        }
         line
     }
 }
@@ -67,17 +87,33 @@ enum Operation {
     EmptyString,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Selection {
+    EmptyCompatible,
+    NoDirectComparison,
+    ObservedFlow,
+}
+
 #[derive(Debug, Deserialize)]
 struct Edge {
     from: usize,
     to: usize,
     op: Operation,
     distinct: usize,
+    changed: usize,
+    line: usize,
+    weak: usize,
+    compared: usize,
+    subset: Vec<String>,
     changes: usize,
     calls: usize,
     signature: String,
 }
 impl Edge {
+    fn challengeable(&self) -> bool {
+        self.weak > 0 && (self.weak == self.distinct || self.subset.len() == self.weak)
+    }
     fn key(&self) -> String {
         let op = match self.op {
             Operation::EmptyArray => "empty_array",
@@ -90,6 +126,7 @@ impl Edge {
 struct Trace {
     overflow: bool,
     observed: Vec<Edge>,
+    unobserved: Vec<[usize; 3]>,
 }
 
 /// Keep a digest of the ordered test labels, never the labels themselves.
@@ -185,12 +222,16 @@ impl<'a> Plan<'a> {
     pub fn run(self, root: &Path, inspected: &[String], status: Status, timeout: u64) -> Report {
         let start = Instant::now();
         let mut report = Report {
+            unobserved: None,
             status: Outcome::Skipped,
             reason: String::new(),
             test: None,
             producer: None,
             consumer: None,
             operation: None,
+            selection: None,
+            candidate_count: 0,
+            assertion_line: None,
             distinct_inputs: 0,
             changed_inputs: 0,
             replays: 0,
@@ -230,44 +271,80 @@ fn diagnose(
         r.finish(Outcome::NoFlow, "too few supported functions");
         return Ok(());
     }
-    let (status, control, trace) = snapshot.run(v, "observe", timeout, r)?;
+    let (status, control, trace) = snapshot.run(v, "observe", &[], timeout, r)?;
     if status != 0 || control != original {
         return Err("control did not reproduce the original passing tests");
     }
     let focus = |site: usize| inspected.contains(&snapshot.sites[site].0);
+    let at = |i: usize| {
+        let (path, line) = &snapshot.sites[i];
+        format!("{path}:{line}")
+    };
+    if let Some(&[from, to, site]) = trace
+        .unobserved
+        .iter()
+        .max_by_key(|[a, b, c]| focus(*a) || focus(*b) || focus(*c))
+    {
+        r.unobserved = Some(Unobserved {
+            producer: at(from),
+            consumer: at(to),
+            connection: at(site),
+        });
+    }
     let mut candidates = trace
         .observed
         .iter()
         .filter(|e| e.distinct >= 2 && e.changes == 0)
         .collect::<Vec<_>>();
-    candidates.sort_by_key(|e| std::cmp::Reverse((focus(e.from) || focus(e.to), e.distinct)));
+    r.candidate_count = candidates.len();
+    // A known weak operand can outrank a popular path. An unrecognized
+    // assertion can only break a tie, or incidental helpers win by default.
+    candidates.sort_by_key(|e| {
+        std::cmp::Reverse((
+            e.challengeable(),
+            focus(e.from) || focus(e.to),
+            if e.challengeable() { e.weak } else { 0 },
+            e.distinct,
+            e.compared == 0,
+        ))
+    });
     let Some(target) = candidates.first() else {
         r.finish(Outcome::NoFlow, "no matching flow with two distinct inputs");
         return Ok(());
-    };
-    let at = |i: usize| {
-        let (path, line) = &snapshot.sites[i];
-        format!("{path}:{line}")
     };
     r.producer = Some(at(target.from));
     r.consumer = Some(at(target.to));
     r.distinct_inputs = target.distinct;
     r.operation = Some(target.op);
+    r.selection = Some(if target.challengeable() {
+        r.assertion_line = Some(target.line);
+        Selection::EmptyCompatible
+    } else if target.compared == 0 {
+        Selection::NoDirectComparison
+    } else {
+        Selection::ObservedFlow
+    });
     let key = target.key();
-    let (exit, run, trial) = snapshot.run(v, &key, timeout, r)?;
+    let (exit, run, trial) = snapshot.run(v, &key, &target.subset, timeout, r)?;
     let changed = trial
         .observed
         .iter()
         .find(|e| e.key() == key && e.changes > 0 && e.distinct > 0)
         .ok_or("mutation did not activate")?;
-    r.changed_inputs = changed.distinct;
+    r.changed_inputs = changed.changed;
+    let expected = if target.subset.is_empty() {
+        target.distinct
+    } else {
+        target.weak
+    };
     if run.labels != original.labels {
         return Err("different tests ran in the replay");
     }
     if exit == 0
         && run.failed == 0
         && changed.distinct == target.distinct
-        && changed.calls == changed.changes
+        && changed.changed == expected
+        && (!target.subset.is_empty() || changed.calls == changed.changes)
         && changed.calls == target.calls
         && changed.signature == target.signature
     {

@@ -88,6 +88,7 @@ pub(super) struct Snapshot {
     files: BTreeMap<String, String>,
     deps: Vec<(PathBuf, PathBuf)>,
     pub sites: Vec<(String, usize)>,
+    pub connections: Vec<[usize; 3]>,
     session: tempfile::TempDir,
 }
 
@@ -99,6 +100,7 @@ impl Snapshot {
     ) -> Result<Self, &'static str> {
         let mut files = BTreeMap::new();
         let mut sites = Vec::new();
+        let mut wiring = flow::Wiring::default();
         let mut deps = Vec::new();
         let mut size = 0;
         if v.cone_files.len() > 256 || reads.len() > 256 {
@@ -157,8 +159,13 @@ impl Snapshot {
             let code = fs::read_to_string(&path).map_err(|_| "unreadable test dependency")?;
             let code = runtime_input(Path::new(&name), code)
                 .ok_or("sensitive or unsupported test dependency")?;
+            let code = if name == v.display_target_labels()[0] {
+                flow::observe_assertions(Path::new(&name), &code).unwrap_or(code)
+            } else {
+                code
+            };
             let modified = if !is_test_rel_path(&name) {
-                flow::instrument(Path::new(&name), &code, sites.len())
+                flow::instrument_module(Path::new(&name), &code, sites.len(), &mut wiring)
             } else {
                 None
             };
@@ -180,6 +187,7 @@ impl Snapshot {
         Ok(Self {
             files,
             sites,
+            connections: wiring.connections(),
             deps,
             session,
         })
@@ -210,6 +218,7 @@ impl Snapshot {
         &self,
         v: &AffectedVerifier,
         target: &str,
+        subset: &[String],
         timeout: u64,
         r: &mut Report,
     ) -> Result<(i32, Suite, Trace), &'static str> {
@@ -221,6 +230,10 @@ impl Snapshot {
             .map_err(|_| "temporary path unavailable")?;
         self.prepare(&dir)
             .map_err(|_| "cannot stage a fresh test copy")?;
+        let selection = serde_json::to_vec(&(subset, &self.connections))
+            .map_err(|_| "cannot encode replay selection")?;
+        fs::write(dir.join("selection.json"), selection)
+            .map_err(|_| "cannot stage replay selection")?;
         let mut cmd = node(&dir).ok_or("replay isolation unavailable")?;
         cmd.current_dir(dir.join("work").join(&v.cwd_rel))
             .arg("--require")
@@ -269,11 +282,16 @@ impl Snapshot {
             return None;
         }
         let meta = path.symlink_metadata().ok()?;
-        if !meta.is_file() || meta.len() > 32 * 1024 {
+        if !meta.is_file() || meta.len() > 128 * 1024 {
             return None;
         }
         let trace: Trace = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
         if trace.overflow
+            || trace.unobserved.len() > 64
+            || trace
+                .unobserved
+                .iter()
+                .any(|v| !self.connections.contains(v))
             || trace.observed.len() > 128
             || trace.observed.iter().any(|e| {
                 e.from >= self.sites.len()
@@ -284,6 +302,19 @@ impl Snapshot {
                     || e.distinct > e.calls
                     || e.changes > e.calls
                     || e.signature.len() != 64
+                    || e.changed > e.distinct
+                    || e.changed > e.changes
+                    || e.weak > e.distinct
+                    || e.compared > e.distinct - e.weak
+                    || (e.line == 0) != (e.weak == 0)
+                    || e.line > 300 * 1024
+                    || e.subset.len() > 128
+                    || (!e.subset.is_empty() && e.subset.len() != e.weak)
+                    || e.subset.iter().any(|v| {
+                        v.len() > 64
+                            || v.is_empty()
+                            || !v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'o')
+                    })
             })
         {
             return None;
