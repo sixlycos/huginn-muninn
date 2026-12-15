@@ -350,6 +350,18 @@ pub fn parse_and_mask(path: &Path, raw_source: &str) -> ParsedSource {
     };
 
     let root = tree.root_node();
+    let (comment_masked_code, first_err) = mask_tree_comments(root, &effective_code);
+
+    ParsedSource {
+        lang: Some(lang),
+        effective_code,
+        comment_masked_code,
+        syntax_ok: !root.has_error(),
+        syntax_error_line: first_err,
+    }
+}
+
+pub(crate) fn mask_tree_comments(root: Node<'_>, effective_code: &str) -> (String, Option<usize>) {
     let mut comments = Vec::new();
     let mut first_err = None;
     collect_comments_and_errors(root, &mut comments, &mut first_err);
@@ -364,11 +376,8 @@ pub fn parse_and_mask(path: &Path, raw_source: &str) -> ParsedSource {
         }
     }
 
-    ParsedSource {
-        lang: Some(lang),
-        effective_code,
-        comment_masked_code: String::from_utf8(masked).unwrap_or_else(|_| raw_source.to_string()),
-        syntax_ok: !root.has_error(),
-        syntax_error_line: first_err,
-    }
+    (
+        String::from_utf8(masked).unwrap_or_else(|_| effective_code.to_string()),
+        first_err,
+    )
 }

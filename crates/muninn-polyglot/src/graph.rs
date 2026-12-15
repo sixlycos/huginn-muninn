@@ -172,6 +172,47 @@ impl EditCallerGraph {
         Self(graph)
     }
 
+    /// Reuse the exact import resolver's candidate list from the refreshed
+    /// snapshot. Reparse every candidate with the normal caller checker.
+    pub fn from_snapshot<'a>(
+        root: &Path,
+        snapshot: &crate::causal::CausalWorkspaceGraph,
+        edited: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let mut targets = HashSet::new();
+        for path in edited {
+            targets.insert(package_tag(path));
+            targets.insert(path.to_owned());
+        }
+        let mut graph = PolyglotGraph {
+            report: snapshot.report.clone(),
+            ts_aliases: snapshot.ts_aliases.clone(),
+            files: HashMap::new(),
+            indexed: true,
+        };
+        for (rel, node) in &snapshot.files {
+            if !targets.contains(rel)
+                && node
+                    .caller_targets
+                    .as_ref()
+                    .is_some_and(|imports| !imports.iter().any(|file| targets.contains(file)))
+            {
+                continue;
+            }
+            let Some((_, file)) = crate::causal::resolve_confined_workspace_file(root, rel) else {
+                continue;
+            };
+            if let Ok(raw) = fs::read_to_string(&file) {
+                if let Some(index) =
+                    graph.index_matching_file(root, rel, &file, &raw, Some(&targets))
+                {
+                    graph.files.insert(rel.clone(), index);
+                }
+            }
+        }
+        Self(graph)
+    }
+
     /// Check a member of the batch supplied to `new`.
     pub fn check(
         &mut self,
@@ -897,7 +938,7 @@ fn extract_ast_exports_and_calls(
     }
 }
 
-fn extract_resolved_imports(
+pub(crate) fn extract_resolved_imports(
     ws_root: &Path,
     caller_rel_path: &str,
     lang: BuiltinLang,

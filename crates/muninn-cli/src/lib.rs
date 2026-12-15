@@ -113,6 +113,7 @@ fn collect_git_dirty_files_internal(repo_root: &Path, include_deleted: bool) -> 
             &repo_root.to_string_lossy(),
             "status",
             "--porcelain",
+            "-z",
             "-uall",
         ])
         .output()
@@ -122,32 +123,35 @@ fn collect_git_dirty_files_internal(repo_root: &Path, include_deleted: bool) -> 
     if !out.status.success() {
         return Vec::new();
     }
+    // Porcelain -z emits literal paths (including Unicode and " -> ") and
+    // puts the destination before the source in rename records.
     let mut files = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        if line.len() < 4 {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = out.stdout.split(|b| *b == 0);
+    while let Some(row) = entries.next() {
+        if row.len() < 4 {
             continue;
         }
-        let code = &line[..2];
-        if !include_deleted && code.contains('D') {
-            continue;
-        }
-        let raw_rel = line[3..].trim();
-        let candidates: Vec<&str> = if let Some((old_p, new_p)) = raw_rel.rsplit_once(" -> ") {
-            if include_deleted {
-                vec![old_p, new_p]
-            } else {
-                vec![new_p]
-            }
+        let code = &row[..2];
+        let old = if code.contains(&b'R') || code.contains(&b'C') {
+            entries.next()
         } else {
-            vec![raw_rel]
+            None
         };
-        for cand in candidates {
-            let rel = cand.trim_matches('"').replace('\\', "/");
+        if !include_deleted && code.contains(&b'D') {
+            continue;
+        }
+        for path in old
+            .filter(|_| include_deleted && code.contains(&b'R'))
+            .into_iter()
+            .chain(std::iter::once(&row[3..]))
+        {
+            let rel = String::from_utf8_lossy(path).replace('\\', "/");
             if !rel.starts_with(".muninn/")
                 && !rel.starts_with(".cm/")
                 && !rel.starts_with(".raven/")
                 && !rel.is_empty()
-                && !files.contains(&rel)
+                && seen.insert(rel.clone())
             {
                 files.push(rel);
             }

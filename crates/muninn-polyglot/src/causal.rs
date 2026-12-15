@@ -67,7 +67,8 @@ pub struct CausalSymbol {
     pub signature: String,
     /// 16-hex-char BLAKE3 digest of whitespace-normalized AST text for antibody lifecycle anchoring.
     pub ast_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Postcard is positional. Omitting None corrupts every following field.
+    #[serde(default)]
     pub owner_type: Option<String>,
     pub type_refs: Vec<String>,
     pub callees: Vec<String>,
@@ -108,6 +109,8 @@ pub struct CausalFileNode {
     pub imports: Vec<ResolvedImportEdge>,
     pub embedded_assets: Vec<String>,
     pub call_sites: Vec<CausalCallSite>,
+    /// None requires the full caller parser (e.g. SFC dialect selection).
+    pub(crate) caller_targets: Option<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -986,7 +989,7 @@ fn is_watched_manifest_name(file_name: &str) -> bool {
         || file_name.starts_with("jest.config.")
 }
 
-fn hash_manifests(mut manifests: Vec<(String, u64, u64)>) -> String {
+fn hash_manifests(ws_root: &Path, mut manifests: Vec<(String, u64, u64)>) -> String {
     manifests.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = blake3::Hasher::new();
     for (rel, mtime, size) in manifests {
@@ -994,33 +997,37 @@ fn hash_manifests(mut manifests: Vec<(String, u64, u64)>) -> String {
         hasher.update(&[0]);
         hasher.update(&mtime.to_le_bytes());
         hasher.update(&size.to_le_bytes());
+        if let Ok(content) = fs::read(ws_root.join(rel)) {
+            hasher.update(blake3::hash(&content).as_bytes());
+        }
     }
     hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
-pub const CAUSAL_RULES_VERSION: &str = "MUNCSL06";
+pub const CAUSAL_RULES_VERSION: &str = "MUNCSL07";
 
 impl CausalWorkspaceGraph {
+    /// Load without pruning. Verification needs the old reverse edges for
+    /// deleted/renamed inputs before it reconciles this snapshot with disk.
+    pub fn load_snapshot(ws_root: &Path, git_dir: Option<&Path>) -> Self {
+        let read = || {
+            let bytes = fs::read(git_dir?.join("muninn/causal.bin")).ok()?;
+            let body = bytes.strip_prefix(CAUSAL_RULES_VERSION.as_bytes())?;
+            let (graph, rest) = postcard::take_from_bytes::<Self>(body).ok()?;
+            (rest.is_empty() && graph.report.workspace_root == muninn_protocol::canon_path(ws_root))
+                .then_some(graph)
+        };
+        read().unwrap_or_else(|| Self::empty(ws_root))
+    }
+
     pub fn load_or_refresh(ws_root: &Path, git_dir: Option<&Path>) -> Self {
-        if let Some(gd) = git_dir {
-            let cache_path = gd.join("muninn").join("causal.bin");
-            if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.starts_with(CAUSAL_RULES_VERSION.as_bytes()) {
-                    if let Ok(mut cached) = postcard::from_bytes::<Self>(&bytes[8..]) {
-                        let changed = cached.refresh_incremental(ws_root);
-                        if changed > 0 {
-                            cached.save_cache(gd);
-                        }
-                        return cached;
-                    }
-                }
+        let mut graph = Self::load_snapshot(ws_root, git_dir);
+        if graph.refresh_incremental(ws_root) > 0 {
+            if let Some(dir) = git_dir {
+                graph.save_cache(dir);
             }
-            let fresh = Self::build(ws_root);
-            fresh.save_cache(gd);
-            fresh
-        } else {
-            Self::build(ws_root)
         }
+        graph
     }
 
     pub fn save_cache(&self, git_dir: &Path) {
@@ -1040,11 +1047,11 @@ impl CausalWorkspaceGraph {
         }
     }
 
-    pub fn build(ws_root: &Path) -> Self {
+    fn empty(ws_root: &Path) -> Self {
         let report = scan_workspace_topology(ws_root);
         let ts_aliases = load_tsconfig_aliases(ws_root, &report);
         let rust_packages = discover_rust_packages(ws_root);
-        let mut graph = Self {
+        Self {
             report,
             ts_aliases,
             rust_packages,
@@ -1052,8 +1059,12 @@ impl CausalWorkspaceGraph {
             files: BTreeMap::new(),
             reverse_importers: BTreeMap::new(),
             asset_embedders: BTreeMap::new(),
-        };
-        let _ = graph.refresh_incremental(ws_root);
+        }
+    }
+
+    pub fn build(ws_root: &Path) -> Self {
+        let mut graph = Self::empty(ws_root);
+        graph.refresh_incremental(ws_root);
         graph
     }
 
@@ -1064,112 +1075,93 @@ impl CausalWorkspaceGraph {
         let mut manifests = Vec::new();
         walk_workspace_sources(ws_root, ws_root, &mut disk, &mut manifests);
 
-        let new_manifest_fp = hash_manifests(manifests);
-        let mut manifest_reloaded = false;
-        let mut force_reparse_all = false;
-        if !self.manifest_fingerprint.is_empty() && self.manifest_fingerprint != new_manifest_fp {
+        let fingerprint = hash_manifests(ws_root, manifests);
+        let initial = self.manifest_fingerprint.is_empty();
+        let manifest_changed = !initial && self.manifest_fingerprint != fingerprint;
+        self.manifest_fingerprint = fingerprint;
+        let seen: BTreeSet<_> = disk.iter().map(|(rel, ..)| rel.as_str()).collect();
+        let previous = self.files.len();
+        self.files.retain(|rel, _| seen.contains(rel.as_str()));
+        let removed = previous - self.files.len();
+        // A new file can shadow an existing resolution (including aliases,
+        // index files and Go packages). Re-resolve all edges on topology changes.
+        let topology_changed = removed > 0 || self.files.len() != disk.len();
+        if !initial && (manifest_changed || topology_changed) {
             self.report = scan_workspace_topology(ws_root);
             self.ts_aliases = load_tsconfig_aliases(ws_root, &self.report);
             self.rust_packages = discover_rust_packages(ws_root);
-            manifest_reloaded = true;
-            force_reparse_all = true;
         }
-        self.manifest_fingerprint = new_manifest_fp;
-
-        let mut seen = BTreeSet::new();
-        let mut reparsed = usize::from(manifest_reloaded);
-        let mut topology_changed = manifest_reloaded;
-        let mut changed_stems: BTreeSet<String> = BTreeSet::new();
-        let mut unchanged_candidates: Vec<(String, PathBuf, u64, u64)> = Vec::new();
-
-        for (rel, full_path, mtime, size) in disk {
-            seen.insert(rel.clone());
-            let unchanged = !force_reparse_all
-                && self
-                    .files
-                    .get(&rel)
-                    .is_some_and(|n| n.mtime_nanos == mtime && n.size == size);
-            if unchanged {
-                unchanged_candidates.push((rel, full_path, mtime, size));
-                continue;
-            }
-            let Ok(raw_src) = fs::read_to_string(&full_path) else {
-                continue;
+        let rebuild = initial || manifest_changed || topology_changed;
+        // The same timestamp and size do not guarantee the same contents
+        // after a checkout, a file restore, or a fast editor save.
+        let parse = |(rel, path, mtime, size): &(String, PathBuf, u64, u64)| {
+            let Ok(raw) = fs::read_to_string(path) else {
+                return Some((rel.clone(), None));
             };
-            if !self.files.contains_key(&rel) {
-                topology_changed = true;
-                if let Some(stem) = Path::new(&rel).file_stem().and_then(|s| s.to_str()) {
-                    if !stem.is_empty() {
-                        changed_stems.insert(stem.to_string());
-                    }
-                }
+            if !rebuild
+                && self.files.get(rel).is_some_and(|n| {
+                    n.size == *size
+                        && n.blake3_hex == blake3::hash(raw.as_bytes()).to_hex().as_str()
+                })
+            {
+                return None;
             }
             let node = parse_causal_file(
                 ws_root,
-                &rel,
-                &full_path,
-                &raw_src,
-                mtime,
-                size,
+                rel,
+                path,
+                &raw,
+                *mtime,
+                *size,
                 &self.report,
                 &self.ts_aliases,
                 &self.rust_packages,
             );
-            self.files.insert(rel, node);
-            reparsed += 1;
-        }
-
-        let removed: Vec<String> = self
-            .files
-            .keys()
-            .filter(|k| !seen.contains(*k))
-            .cloned()
-            .collect();
-        if !removed.is_empty() {
-            topology_changed = true;
-            for k in removed {
-                if let Some(stem) = Path::new(&k).file_stem().and_then(|s| s.to_str()) {
-                    if !stem.is_empty() {
-                        changed_stems.insert(stem.to_string());
-                    }
-                }
-                self.files.remove(&k);
+            Some((rel.clone(), Some(node)))
+        };
+        // Keep parsing bounded and independent. Apply in BTreeMap order after
+        // all workers have stopped reading the previous graph.
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(disk.len().div_ceil(64));
+        let changes: Vec<_> = if workers < 2 {
+            disk.iter().filter_map(parse).collect()
+        } else {
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let pool: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            while let Some(file) =
+                                disk.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                if let Some(change) = parse(file) {
+                                    local.push(change);
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                pool.into_iter()
+                    .flat_map(|worker| worker.join().expect("causal parser worker"))
+                    .collect()
+            })
+        };
+        let count = changes.len() + removed + usize::from(manifest_changed);
+        for (rel, node) in changes {
+            if let Some(node) = node {
+                self.files.insert(rel, node);
+            } else {
+                self.files.remove(&rel);
             }
         }
-
-        if topology_changed && !manifest_reloaded {
-            self.rust_packages = discover_rust_packages(ws_root);
-        }
-
-        // When files were newly added or deleted (e.g. `B.ts` created after `A.ts` already wrote `import './B'`,
-        // or `git checkout` replaced `B.js` with `B.ts`), re-resolve unchanged files referencing those stems!
-        if !changed_stems.is_empty() && !force_reparse_all {
-            for (rel, full_path, mtime, size) in unchanged_candidates {
-                let Ok(raw_src) = fs::read_to_string(&full_path) else {
-                    continue;
-                };
-                if changed_stems.iter().any(|st| raw_src.contains(st.as_str())) {
-                    let node = parse_causal_file(
-                        ws_root,
-                        &rel,
-                        &full_path,
-                        &raw_src,
-                        mtime,
-                        size,
-                        &self.report,
-                        &self.ts_aliases,
-                        &self.rust_packages,
-                    );
-                    self.files.insert(rel, node);
-                    reparsed += 1;
-                }
-            }
-        }
-
-        if reparsed > 0 || topology_changed {
+        if count > 0 {
             self.rebuild_reverse_edges();
         }
-        reparsed
+        count
     }
 
     fn rebuild_reverse_edges(&mut self) {
@@ -4689,6 +4681,7 @@ fn parse_causal_file(
             imports: Vec::new(),
             embedded_assets: Vec::new(),
             call_sites: Vec::new(),
+            caller_targets: None,
         };
     };
 
@@ -4712,9 +4705,23 @@ fn parse_causal_file(
     let mut symbols = Vec::new();
     let mut call_sites = Vec::new();
 
+    let mut caller_targets = None;
     let mut parser = Parser::new();
     if parser.set_language(&lang.ts_language()).is_ok() {
         if let Some(tree) = parser.parse(&code, None) {
+            // The slice graph also follows implicit edges. The caller guard
+            // needs the exact comment-masked bindings used by EditCallerGraph.
+            if lang != BuiltinLang::WebSfc {
+                let (masked, _) = crate::languages::mask_tree_comments(tree.root_node(), &code);
+                caller_targets = Some(
+                    crate::graph::extract_resolved_imports(
+                        ws_root, rel_path, lang, &masked, report, ts_aliases,
+                    )
+                    .into_values()
+                    .map(|b| b.target_path)
+                    .collect(),
+                );
+            }
             (uses_e2e_browser_runner, standalone_test) =
                 test_syntax_signals(rel_path, lang, tree.root_node(), &code);
             collect_symbols_and_calls(
@@ -4743,6 +4750,7 @@ fn parse_causal_file(
         imports,
         embedded_assets,
         call_sites,
+        caller_targets,
     }
 }
 

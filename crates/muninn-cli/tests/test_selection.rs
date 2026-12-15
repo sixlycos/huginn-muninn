@@ -281,5 +281,8 @@ fn slice_replaces_a_live_kernel_with_an_obsolete_rule_version() {
     let latest: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert!(call(&["kernel", "stop"]).status.success());
     assert_ne!(latest["pid"], old["pid"]);
-    assert_eq!(latest["causal_rules_version"], "MUNCSL06");
+    assert_eq!(
+        latest["causal_rules_version"],
+        muninn_polyglot::causal::CAUSAL_RULES_VERSION
+    );
 }

@@ -1448,7 +1448,8 @@ pub fn execute_verify(
             .filter(|rel| BuiltinLang::from_path(&ws_root.join(rel)).is_some())
             .collect();
         if !existing_targets.is_empty() {
-            let mut focused = EditCallerGraph::new(ws_root, existing_targets.iter().copied());
+            let mut focused =
+                EditCallerGraph::from_snapshot(ws_root, graph, existing_targets.iter().copied());
             for rel in existing_targets {
                 if let Some((_, safe_full)) = resolve_confined_workspace_file(ws_root, rel) {
                     if let Ok(src) = fs::read_to_string(safe_full) {

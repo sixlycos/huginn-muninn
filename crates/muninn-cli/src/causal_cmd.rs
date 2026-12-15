@@ -222,8 +222,7 @@ pub fn handle_verify(
         return Ok(0);
     }
 
-    let mut graph =
-        CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
+    let mut graph = CausalWorkspaceGraph::load_snapshot(ws_root, repo.map(|r| r.git_dir.as_path()));
     let rep = execute_verify(
         ws_root,
         cwd,
