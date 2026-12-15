@@ -128,7 +128,7 @@ fn micro_kernel_auto_spawns_without_hanging_pipes_accelerates_slice_and_auto_exi
 }
 
 #[test]
-fn verify_merkle_cache_baseline_diff_and_counterfactual_twin_export_close_full_loop() {
+fn verify_merkle_cache_baseline_diff_and_explicit_twin_sharing() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
@@ -151,6 +151,7 @@ fn verify_merkle_cache_baseline_diff_and_counterfactual_twin_export_close_full_l
     )
     .unwrap();
 
+    fs::write(repo.join(".gitignore"), "/target/\n/Cargo.lock\n").unwrap();
     // Commit initial green baseline
     assert!(Command::new("git")
         .args(["add", "."])
@@ -267,43 +268,240 @@ fn verify_merkle_cache_baseline_diff_and_counterfactual_twin_export_close_full_l
     );
     let rec_json: Value = serde_json::from_slice(&v_recover.stdout).unwrap();
     assert_eq!(rec_json["ok"], true);
-    assert_eq!(
-        rec_json["learned_antibodies"].as_array().unwrap().len(),
-        1,
-        "must automatically learn ForgottenTwin antibody: {rec_json}"
-    );
+    assert!(rec_json["learned_antibodies"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
-    // 5. Export learned local twin antibody to `.muninn/contracts.toml` and verify zero-RCE declarative format!
-    let exp = Command::new(muninn_bin())
-        .args(["contract", "export", "--json"])
-        .current_dir(&repo)
-        .env("MUNINN_HOME", &home)
-        .output()
-        .unwrap();
-    assert!(exp.status.success());
-    let shared_toml = fs::read_to_string(repo.join(".muninn/contracts.toml")).unwrap();
-    assert!(shared_toml.contains("anchor = \"src/lib.rs\""));
-    assert!(shared_toml.contains("src/version.rs"));
-    assert!(!shared_toml.contains("cmd"));
-    assert!(!shared_toml.contains("timestamp"));
+    let run = |args: &[&str]| {
+        let output = Command::new(muninn_bin())
+            .args(args)
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let listed = run(&["contract", "list", "--json"]);
+    let observation = &listed["learning_candidates"][0];
+    assert_eq!(observation["stage"], "automatic-observation", "{listed}");
+    assert_eq!(observation["supporting_checks"], 1);
 
-    // 6. Future causal slice of `active_schema` automatically surfaces the twin & antibody in 1 shot!
-    let sl = Command::new(muninn_bin())
-        .args(["slice", "active_schema", "--no-kernel", "--json"])
-        .current_dir(&repo)
-        .env("MUNINN_HOME", &home)
-        .output()
-        .unwrap();
-    assert!(sl.status.success());
-    let sl_json: Value = serde_json::from_slice(&sl.stdout).unwrap();
+    let slice = run(&["slice", "active_schema", "--no-kernel", "--json"]);
     assert!(
-        sl_json["coupled_twins"]
+        slice["coupled_twins"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["partner"] == "src/version.rs"),
-        "slice must surface learned twin contract: {sl_json}"
+            .any(|twin| {
+                twin["partner"] == "src/version.rs" && twin["source"] == "automatic-observation"
+            }),
+        "{slice}"
     );
+
+    assert!(Command::new("git")
+        .args(["commit", "-qam", "first recovered fixture"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let lib = repo.join("src/lib.rs");
+    let new_api = fs::read_to_string(&lib)
+        .unwrap()
+        .replace("\"v2\"", "\"v3\"");
+    fs::write(&lib, new_api).unwrap();
+    let another_failure = Command::new(muninn_bin())
+        .args(["verify", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(!another_failure.status.success());
+    fs::write(
+        repo.join("src/version.rs"),
+        "pub const EXPECTED_SCHEMA: &str = \"v3\";\n",
+    )
+    .unwrap();
+    let another_recovery = run(&["verify", "--json"]);
+    assert_eq!(
+        another_recovery["learned_antibodies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let listed = run(&["contract", "list", "--json"]);
+    assert_eq!(
+        listed["learning_candidates"][0]["stage"], "automatic-reminder",
+        "{listed}"
+    );
+    assert_eq!(listed["learning_candidates"][0]["supporting_checks"], 2);
+
+    run(&[
+        "contract",
+        "twin",
+        "src/lib.rs",
+        "src/local.rs",
+        "manual local",
+        "--json",
+    ]);
+    fs::write(repo.join("src/local.rs"), "// local twin\n").unwrap();
+    let export = || run(&["contract", "export", "--json"]);
+    let unconfirmed = export();
+    assert_eq!(unconfirmed["exported"], 0);
+    assert_eq!(unconfirmed["confirmation_required"], 2);
+    assert!(!repo.join(".muninn/contracts.toml").exists());
+
+    let sample_token = format!("sk-{}", "a".repeat(24));
+    let reason = format!("Synchronize schema versions (example {sample_token})");
+    run(&[
+        "contract",
+        "twin",
+        "src/lib.rs",
+        "src/version.rs",
+        &reason,
+        "--shared",
+        "--json",
+    ]);
+    let manifest = repo.join(".muninn/contracts.toml");
+    let partial = fs::read_to_string(&manifest).unwrap();
+    assert_eq!(export()["confirmation_required"], 1);
+    assert!(partial.contains("anchor = \"src/lib.rs\""));
+    assert!(partial.contains("src/version.rs"));
+    assert!(!partial.contains("src/local.rs"));
+    assert!(partial.contains("[REDACTED]"));
+    assert!(!partial.contains(&sample_token));
+    assert!(!partial.contains("cmd"));
+    assert!(!partial.contains("timestamp"));
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), partial);
+
+    run(&[
+        "contract",
+        "twin",
+        "src/lib.rs",
+        "src/local.rs",
+        "explicitly confirmed",
+        "--shared",
+        "--json",
+    ]);
+    let all = fs::read_to_string(&manifest).unwrap();
+    assert!(all.contains("src/local.rs"));
+    assert!(all.contains("Synchronize schema versions"));
+    assert_eq!(export()["confirmation_required"], 0);
+    assert_eq!(export()["exported"], 0);
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), all);
+}
+
+#[test]
+fn jointly_changed_report_and_test_remain_observations_and_a_real_test_only_pass_weakens_them() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    fs::write(repo.join(".gitignore"), "/target/\n/Cargo.lock\n").unwrap();
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"report_learning\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+
+    let write_expected = |version: &str| {
+        fs::write(
+            repo.join("src/lib.rs"),
+            format!("#[cfg(test)] mod checks;\npub const EXPECTED: &str = {version:?};\n"),
+        )
+        .unwrap();
+    };
+    let write_report_and_checks = |version: &str| {
+        fs::write(repo.join("src/report.txt"), format!("{version}\n")).unwrap();
+        fs::write(repo.join("src/checks.rs"), format!(
+            "#[test] fn matches_report() {{\n    let report = include_str!(\"report.txt\").trim();\n    assert_eq!(crate::EXPECTED, report);\n    assert_eq!(report, {version:?});\n}}\n"
+        )).unwrap();
+    };
+    let commit = || {
+        for args in [&["add", "."][..], &["commit", "-qm", "fixture"][..]] {
+            assert!(Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap()
+                .success());
+        }
+    };
+    let run = |args: &[&str], expected_success: bool| {
+        let output = Command::new(muninn_bin())
+            .args(args)
+            .current_dir(&repo)
+            .env("MUNINN_HOME", &home)
+            .env("MUNINN_KERNEL", "off")
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            expected_success,
+            "{}
+{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    write_expected("one");
+    write_report_and_checks("one");
+    commit();
+    write_expected("two");
+    run(&["verify", "--json"], false);
+    write_report_and_checks("two");
+    let recovered = run(&["verify", "--json"], true);
+    assert!(recovered["learned_antibodies"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let list = || run(&["contract", "list", "--json"], true);
+    let first = list();
+    let candidates = first["learning_candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 3, "{first}");
+    for candidate in candidates {
+        assert_eq!(candidate["stage"], "automatic-observation");
+        assert_eq!(candidate["supporting_checks"], 0);
+        assert_eq!(candidate["counterexamples"], 0);
+    }
+
+    commit();
+    let test_path = repo.join("src/checks.rs");
+    let existing_test = fs::read_to_string(&test_path).unwrap();
+    fs::write(
+        &test_path,
+        format!("// Review only the test.\n{existing_test}"),
+    )
+    .unwrap();
+    let test_only = run(&["verify", "--json"], true);
+    assert_eq!(test_only["executed_runs"], 1, "{test_only}");
+    let cached = run(&["verify", "--json"], true);
+    assert_eq!(cached["cached_hits"], 1, "{cached}");
+    let already_observed = run(&["verify", "--no-cache", "--json"], true);
+    assert_eq!(already_observed["executed_runs"], 1);
+
+    let after = list();
+    let candidates = after["learning_candidates"].as_array().unwrap();
+    let report_test = candidates
+        .iter()
+        .find(|candidate| {
+            candidate["anchor"] == "src/checks.rs" && candidate["partner"] == "src/report.txt"
+        })
+        .unwrap();
+    assert_eq!(report_test["supporting_checks"], 0, "{after}");
+    assert_eq!(report_test["counterexamples"], 1, "{after}");
+    assert_eq!(report_test["stage"], "automatic-observation");
+    assert_eq!(report_test["confirmation_required"], true);
 }
 
 #[test]

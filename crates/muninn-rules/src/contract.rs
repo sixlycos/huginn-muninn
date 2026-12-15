@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -97,6 +97,20 @@ impl AntibodyCategory {
     }
 }
 
+const LEARNING_REMINDER_THRESHOLD: usize = 2;
+const MAX_LEARNING_CANDIDATES: usize = 64;
+const MAX_OBSERVED_EDITS: usize = 8;
+const MAX_EVIDENCE_PER_CANDIDATE: usize = 64;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AntibodyOrigin {
+    #[default]
+    LegacyObservation,
+    AutomaticObservation,
+    ManualLocal,
+}
+
 /// Machine-local counterfactual antibody stored under `<git-dir>/muninn/private-immunity.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrivateAntibody {
@@ -117,16 +131,116 @@ pub struct PrivateAntibody {
     pub confirmed_head: Option<String>,
     #[serde(default)]
     pub retired: bool,
+    #[serde(default)]
+    pub origin: AntibodyOrigin,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    support_failures: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    support_passes: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    counterexamples: BTreeSet<String>,
+}
+
+impl PrivateAntibody {
+    pub fn origin(&self) -> AntibodyOrigin {
+        // The previous local-twin and human-fix commands wrote these markers.
+        if self.category == AntibodyCategory::HumanCorrection
+            || self.verifier_id.as_deref() == Some("manual-contract")
+        {
+            AntibodyOrigin::ManualLocal
+        } else {
+            self.origin
+        }
+    }
+
+    fn is_reminder(&self) -> bool {
+        !self.retired
+            && match self.origin() {
+                AntibodyOrigin::ManualLocal => true,
+                AntibodyOrigin::AutomaticObservation => {
+                    self.support_passes
+                        .len()
+                        .saturating_sub(self.counterexamples.len())
+                        >= LEARNING_REMINDER_THRESHOLD
+                }
+                AntibodyOrigin::LegacyObservation => false,
+            }
+    }
+
+    pub fn context_label(&self) -> &'static str {
+        match self.origin() {
+            AntibodyOrigin::ManualLocal => "manual-local",
+            AntibodyOrigin::AutomaticObservation if self.is_reminder() => "automatic-reminder",
+            AntibodyOrigin::AutomaticObservation => "automatic-observation",
+            AntibodyOrigin::LegacyObservation => "legacy-observation",
+        }
+    }
+
+    fn context_summary(&self) -> String {
+        if self.origin() == AntibodyOrigin::AutomaticObservation {
+            format!(
+                "{} ({} supporting transition(s), {} counterexample(s))",
+                self.summary,
+                self.support_passes.len(),
+                self.counterexamples.len()
+            )
+        } else {
+            redact_secrets(&self.summary)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LearningSnapshot {
+    head: String,
+    files: BTreeMap<String, String>,
+}
+
+impl LearningSnapshot {
+    /// Only compare narrowly scoped edits with known bytes. Deleted files and directory
+    /// targets lack the unchanged-file proof needed to infer a twin.
+    pub fn capture(ws_root: &Path, head: &str, dirty_files: &[String]) -> Option<Self> {
+        if dirty_files.is_empty() || dirty_files.len() > MAX_OBSERVED_EDITS {
+            return None;
+        }
+        let mut files = BTreeMap::new();
+        for path in dirty_files {
+            let (rel, full) = resolve_confined_workspace_file(ws_root, path)?;
+            if !is_learning_path(&rel) || fs::metadata(&full).ok()?.len() > 2 * 1024 * 1024 {
+                return None;
+            }
+            let digest = blake3::hash(&fs::read(full).ok()?).to_hex().to_string();
+            files.insert(rel, digest);
+        }
+        (files.len() == dirty_files.len()).then(|| Self {
+            head: head.to_string(),
+            files,
+        })
+    }
+
+    fn fingerprint(&self) -> String {
+        // Stable across processes, path order, worktrees and rebases of identical edits.
+        let mut hasher = blake3::Hasher::new();
+        for (path, digest) in &self.files {
+            hasher.update(path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(digest.as_bytes());
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+}
+
+fn is_learning_path(path: &str) -> bool {
+    validate_safe_rel_glob_or_path(path).is_ok()
+        && !path.contains(['*', '?', '[', ']', '{', '}'])
+        && !contains_secret_like_token(path)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PendingFailureEpisode {
-    pub verifier_id: String,
-    pub dirty_files: Vec<String>,
-    pub syntax_valid: bool,
-    pub consecutive_failures: u32,
-    pub headline: String,
-    pub failed_at_ms: i64,
+struct PendingObservation {
+    verifier_id: String,
+    worktree: String,
+    snapshot: LearningSnapshot,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,8 +249,28 @@ pub struct PrivateImmunityStore {
     pub last_reconciled_head: Option<String>,
     #[serde(default)]
     pub antibodies: Vec<PrivateAntibody>,
-    #[serde(default)]
-    pub pending_failures: Vec<PendingFailureEpisode>,
+    // Old pending_failures are intentionally not read. They contain no content proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_observations: Vec<PendingObservation>,
+}
+
+#[derive(Debug, Default)]
+pub struct ObservationChange {
+    pub reminder: Option<String>,
+    pub demoted_ids: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct LearningCandidate<'a> {
+    pub id: &'a str,
+    pub anchor: &'a str,
+    pub partner: &'a str,
+    pub source: AntibodyOrigin,
+    pub stage: &'static str,
+    pub supporting_checks: usize,
+    pub counterexamples: usize,
+    pub confirmation_required: bool,
+    pub impact: &'static str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,21 +549,22 @@ impl SharedContractManifest {
         if clean_anchor == clean_sync {
             bail!("Anchor and sync partner must be distinct files");
         }
-        if let Some(existing) = self.twins.iter_mut().find(|t| t.anchor == clean_anchor) {
-            if !existing.sync.contains(&clean_sync) {
-                existing.sync.push(clean_sync);
-            }
-            if !reason.trim().is_empty() {
-                existing.reason = redact_secrets(reason);
-            }
-        } else {
-            self.twins.push(TwinContract {
-                anchor: clean_anchor,
-                sync: vec![clean_sync],
-                severity: default_error_severity(),
-                reason: redact_secrets(reason),
-            });
+        ensure!(
+            !contains_secret_like_token(&clean_anchor) && !contains_secret_like_token(&clean_sync),
+            "Twin paths cannot contain credential-like text"
+        );
+        if self.twins.iter().any(|rule| {
+            (rule.anchor == clean_anchor && rule.sync.contains(&clean_sync))
+                || (rule.anchor == clean_sync && rule.sync.contains(&clean_anchor))
+        }) {
+            return Ok(());
         }
+        self.twins.push(TwinContract {
+            anchor: clean_anchor,
+            sync: vec![clean_sync],
+            severity: default_error_severity(),
+            reason: redact_secrets(reason),
+        });
         self.canonicalize_and_validate()
     }
 }
@@ -472,8 +607,8 @@ impl PrivateImmunityStore {
         Ok(())
     }
 
-    /// Auto-retire antibodies whose anchored file or symbol vanished after refactoring,
-    /// and promote surviving uncommitted recoveries once `current_head` advances.
+    /// Detect refactors that retired a local observation. A Git commit does not
+    /// give an observation either independent evidence or permission to be shared.
     pub fn reconcile_with_graph(
         &mut self,
         graph: &CausalWorkspaceGraph,
@@ -485,6 +620,11 @@ impl PrivateImmunityStore {
             current_head.is_some() && current_head != self.last_reconciled_head.as_deref();
 
         for ab in &mut self.antibodies {
+            let origin = ab.origin();
+            if ab.origin != origin {
+                ab.origin = origin;
+                changed = true;
+            }
             let file_exists = graph.files.contains_key(&ab.anchor_file)
                 || ws_root.join(&ab.anchor_file).is_file();
             if !file_exists {
@@ -493,6 +633,21 @@ impl PrivateImmunityStore {
                     changed = true;
                 }
                 continue;
+            }
+            if let Some(partner) = ab
+                .twin_partner
+                .as_ref()
+                .filter(|_| ab.origin() != AntibodyOrigin::ManualLocal)
+            {
+                let missing =
+                    !graph.files.contains_key(partner) && !ws_root.join(partner).is_file();
+                if ab.retired != missing {
+                    ab.retired = missing;
+                    changed = true;
+                }
+                if missing {
+                    continue;
+                }
             }
             if let Some(sym_name) = &ab.anchor_symbol {
                 if let Some(fnode) = graph.files.get(&ab.anchor_file) {
@@ -516,17 +671,13 @@ impl PrivateImmunityStore {
                                 ab.retired = false;
                                 changed = true;
                             }
-                            if head_advanced && ab.confirmed_head.is_none() {
-                                ab.confirmed_head = current_head.map(str::to_string);
+                            if head_advanced && ab.anchor_ast_hash.as_ref() != Some(&sym.ast_hash) {
                                 ab.anchor_ast_hash = Some(sym.ast_hash.clone());
                                 changed = true;
                             }
                         }
                     }
                 }
-            } else if head_advanced && ab.confirmed_head.is_none() {
-                ab.confirmed_head = current_head.map(str::to_string);
-                changed = true;
             }
         }
 
@@ -537,177 +688,211 @@ impl PrivateImmunityStore {
         changed
     }
 
-    /// Record a verification failure for counterfactual tracking.
-    pub fn record_failure(
+    /// An exact, real pass can support a narrow red-to-green transition or contradict
+    /// an existing learned twin. Cache hits and infrastructure failures must bypass this.
+    pub fn observe_verifier(
         &mut self,
         verifier_id: &str,
-        dirty_files: &[String],
-        syntax_valid: bool,
-        headline: &str,
-        now_ms: i64,
-    ) {
-        let clean_headline = redact_secrets(headline);
-        if let Some(ep) = self
-            .pending_failures
-            .iter_mut()
-            .find(|p| p.verifier_id == verifier_id)
-        {
-            ep.consecutive_failures += 1;
-            ep.syntax_valid &= syntax_valid;
-            if !clean_headline.is_empty() {
-                ep.headline = clean_headline;
+        worktree: &str,
+        snapshot: Option<&LearningSnapshot>,
+        passed: bool,
+    ) -> Option<ObservationChange> {
+        let mut changed = false;
+        let mut previous = None;
+        self.pending_observations.retain(|episode| {
+            let overlaps = episode.worktree == worktree
+                && (verifier_episode_matches(&episode.verifier_id, verifier_id)
+                    || verifier_episode_matches(verifier_id, &episode.verifier_id));
+            if overlaps {
+                if episode.verifier_id == verifier_id {
+                    previous = Some(episode.snapshot.clone());
+                }
+                changed = true;
             }
-            ep.failed_at_ms = now_ms;
-        } else {
-            if self.pending_failures.len() >= 24 {
-                self.pending_failures.remove(0);
+            !overlaps
+        });
+
+        let snapshot = match snapshot {
+            Some(snapshot)
+                if validate_verifier_target_id(verifier_id).is_ok()
+                    && !contains_secret_like_token(verifier_id) =>
+            {
+                snapshot
             }
-            self.pending_failures.push(PendingFailureEpisode {
+            _ => return changed.then(ObservationChange::default),
+        };
+        if !passed {
+            if self.pending_observations.len() >= 24 {
+                self.pending_observations.remove(0);
+            }
+            self.pending_observations.push(PendingObservation {
                 verifier_id: verifier_id.to_string(),
-                dirty_files: dirty_files.to_vec(),
-                syntax_valid,
-                consecutive_failures: 1,
-                headline: clean_headline,
-                failed_at_ms: now_ms,
+                worktree: worktree.to_string(),
+                snapshot: snapshot.clone(),
             });
+            return Some(ObservationChange::default());
         }
+
+        let pass_id = snapshot.fingerprint();
+        let mut result = ObservationChange::default();
+        if snapshot.files.len() == 1 {
+            let modified = snapshot.files.keys().next()?;
+            for antibody in &mut self.antibodies {
+                if antibody.retired
+                    || antibody.origin() != AntibodyOrigin::AutomaticObservation
+                    || antibody.verifier_id.as_deref() != Some(verifier_id)
+                    || (antibody.anchor_file != *modified
+                        && antibody.twin_partner.as_ref() != Some(modified))
+                {
+                    continue;
+                }
+                let was_reminder = antibody.is_reminder();
+                if antibody.counterexamples.len() < MAX_EVIDENCE_PER_CANDIDATE
+                    && antibody.counterexamples.insert(pass_id.clone())
+                {
+                    changed = true;
+                    if was_reminder && !antibody.is_reminder() {
+                        result.demoted_ids.push(antibody.id.clone());
+                    }
+                }
+            }
+            return changed.then_some(result);
+        }
+
+        let Some(failure) = previous.filter(|failure| failure.head == snapshot.head) else {
+            return changed.then_some(result);
+        };
+        if failure.files == snapshot.files
+            || !failure
+                .files
+                .keys()
+                .all(|path| snapshot.files.contains_key(path))
+        {
+            return changed.then_some(result);
+        }
+        let isolated_transition = failure.files.len() == 1
+            && snapshot.files.len() == 2
+            && failure
+                .files
+                .iter()
+                .all(|(path, digest)| snapshot.files.get(path) == Some(digest));
+        let fail_id = failure.fingerprint();
+        let mut paths = snapshot.files.keys();
+        while let Some(anchor) = paths.next() {
+            for partner in paths.clone() {
+                if let Some(antibody) = self.observed_twin(anchor, partner, verifier_id) {
+                    if isolated_transition
+                        && antibody.support_passes.len() < MAX_EVIDENCE_PER_CANDIDATE
+                        && !antibody.support_passes.contains(&pass_id)
+                        && antibody.support_failures.insert(fail_id.clone())
+                    {
+                        let was_reminder = antibody.is_reminder();
+                        antibody.support_passes.insert(pass_id.clone());
+                        antibody.hit_count = antibody.support_passes.len() as u32;
+                        if !was_reminder && antibody.is_reminder() {
+                            result.reminder = Some(format!(
+                                "Consider checking both files. {}",
+                                antibody.context_summary()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Some(result)
     }
 
-    /// Close the counterfactual loop when `verifier_id` transitions from RED -> GREEN.
-    /// Filters out 1-shot syntax typos (`!syntax_valid && consecutive_failures == 1`)!
-    pub fn record_recovery(
+    fn observed_twin(
         &mut self,
+        anchor: &str,
+        partner: &str,
         verifier_id: &str,
-        dirty_files_at_pass: &[String],
-        graph: &CausalWorkspaceGraph,
-    ) -> Option<PrivateAntibody> {
-        let idx = self
-            .pending_failures
-            .iter()
-            .position(|p| verifier_episode_matches(&p.verifier_id, verifier_id))?;
-        let ep = self.pending_failures.remove(idx);
-
-        if dirty_files_at_pass.is_empty() && ep.dirty_files.is_empty() {
-            return None;
-        }
-        // Guard against `git checkout` revert: if originally failing dirty files were reverted clean,
-        // do NOT associate unrelated dirty files as ForgottenTwin partners!
-        if !ep.dirty_files.is_empty()
-            && !ep
-                .dirty_files
-                .iter()
-                .all(|orig| dirty_files_at_pass.contains(orig))
-        {
-            return None;
-        }
-
-        // Did passing require adding a new code/config partner file (excluding unrelated docs like CHANGELOG.md)?
-        let added_partners: Vec<String> = dirty_files_at_pass
-            .iter()
-            .filter(|f| {
-                !ep.dirty_files.contains(f)
-                    && (graph.files.contains_key(*f) || !f.to_ascii_lowercase().ends_with(".md"))
-            })
-            .cloned()
-            .collect();
-
-        // Prefer a parsed source file in `ep.dirty_files` as the anchor rather than alphabetical noise
-        let anchor_file = ep
-            .dirty_files
-            .iter()
-            .find(|f| graph.files.contains_key(*f))
-            .or_else(|| ep.dirty_files.first())
-            .or_else(|| dirty_files_at_pass.first())?
-            .clone();
-
-        let short_vid = format_short_verifier_label(verifier_id);
-
-        let (category, twin_partner, summary) = if let Some(partner) = added_partners.first() {
-            (
-                AntibodyCategory::ForgottenTwin,
-                Some(partner.clone()),
-                format!(
-                    "Editing `{anchor_file}` failed `{short_vid}` ({}) until `{partner}` was updated together",
-                    truncate_one_line(&ep.headline, 90)
-                ),
-            )
-        } else if ep.consecutive_failures >= 2 {
-            (
-                AntibodyCategory::WallHitThrash,
-                None,
-                format!(
-                    "`{anchor_file}` hit {} consecutive `{short_vid}` failures before passing ({})",
-                    ep.consecutive_failures,
-                    truncate_one_line(&ep.headline, 90)
-                ),
-            )
-        } else if ep.syntax_valid {
-            (
-                AntibodyCategory::BehavioralTrap,
-                None,
-                format!(
-                    "`{anchor_file}` compiled cleanly but tripped behavioral check `{short_vid}`: {}",
-                    truncate_one_line(&ep.headline, 96)
-                ),
-            )
-        } else {
-            // Single-turn syntax/compile typo -> discard as low-value syntax noise!
-            return None;
-        };
-
-        let (anchor_symbol, anchor_ast_hash) = graph
-            .files
-            .get(&anchor_file)
-            .and_then(|f| {
-                f.symbols
-                    .iter()
-                    .find(|s| !s.is_test && !matches!(s.kind.as_str(), "const"))
-                    .or_else(|| f.symbols.iter().find(|s| !s.is_test))
-            })
-            .map(|s| (Some(s.name.clone()), Some(s.ast_hash.clone())))
-            .unwrap_or((None, None));
-
-        let id_seed = format!(
-            "{}:{}:{}:{}",
-            category.as_str(),
-            anchor_file,
-            twin_partner.as_deref().unwrap_or(""),
-            short_vid
-        );
+    ) -> Option<&mut PrivateAntibody> {
+        let id_seed = format!("observed-twin\0{anchor}\0{partner}\0{verifier_id}");
         let id = blake3::hash(id_seed.as_bytes()).to_hex().as_str()[..12].to_string();
-
-        if let Some(existing) = self.antibodies.iter_mut().find(|a| a.id == id) {
-            existing.hit_count += 1;
-            existing.retired = false;
-            existing.summary = redact_secrets(&summary);
-            existing.anchor_ast_hash = anchor_ast_hash;
-            return Some(existing.clone());
+        if let Some(index) = self
+            .antibodies
+            .iter()
+            .position(|antibody| antibody.id == id)
+        {
+            return self.antibodies.get_mut(index);
         }
-
-        if self.antibodies.len() >= 64 {
-            // Evict retired entries first, otherwise oldest unconfirmed entry
-            if let Some(pos) = self.antibodies.iter().position(|a| a.retired) {
-                self.antibodies.remove(pos);
-            } else {
-                self.antibodies.remove(0);
-            }
+        if self
+            .antibodies
+            .iter()
+            .filter(|a| a.origin() == AntibodyOrigin::AutomaticObservation)
+            .count()
+            >= MAX_LEARNING_CANDIDATES
+        {
+            // A co-edit observation without independent evidence can make room for a new one.
+            let evictable = self.antibodies.iter().position(|a| {
+                a.origin() == AntibodyOrigin::AutomaticObservation
+                    && a.support_passes.is_empty()
+                    && a.counterexamples.is_empty()
+            })?;
+            self.antibodies.remove(evictable);
         }
-
-        let ab = PrivateAntibody {
-            id,
-            category,
-            anchor_file,
-            anchor_symbol,
-            anchor_ast_hash,
-            twin_partner,
-            verifier_id: Some(short_vid),
-            summary: redact_secrets(&summary),
-            hit_count: 1,
+        let label = format_short_verifier_label(verifier_id);
+        self.antibodies.push(PrivateAntibody {
+            id: id.clone(),
+            category: AntibodyCategory::ForgottenTwin,
+            anchor_file: anchor.to_owned(),
+            anchor_symbol: None,
+            anchor_ast_hash: None,
+            twin_partner: Some(partner.to_owned()),
+            verifier_id: Some(verifier_id.to_string()),
+            summary: format!(
+                "`{label}` recovered while `{anchor}` and `{partner}` were both edited"
+            ),
+            hit_count: 0,
             confirmed_head: None,
             retired: false,
-        };
-        self.antibodies.push(ab.clone());
-        Some(ab)
+            origin: AntibodyOrigin::AutomaticObservation,
+            support_failures: BTreeSet::new(),
+            support_passes: BTreeSet::new(),
+            counterexamples: BTreeSet::new(),
+        });
+        self.antibodies.last_mut()
+    }
+
+    pub fn record_manual_twin(&mut self, anchor: &str, partner: &str, reason: &str) -> Result<()> {
+        let anchor = validate_safe_rel_glob_or_path(anchor)?;
+        let partner = validate_safe_rel_glob_or_path(partner)?;
+        ensure!(
+            anchor != partner && is_learning_path(&anchor) && is_learning_path(&partner),
+            "Local twin paths must be distinct literal paths without secret-like text"
+        );
+        let id_seed = format!("manual-twin\0{anchor}\0{partner}");
+        let id = blake3::hash(id_seed.as_bytes()).to_hex().as_str()[..12].to_string();
+        let summary = redact_secrets(reason);
+        if let Some(existing) = self.antibodies.iter_mut().find(|antibody| {
+            antibody.origin() == AntibodyOrigin::ManualLocal
+                && antibody.anchor_file == anchor
+                && antibody.twin_partner.as_deref() == Some(&partner)
+        }) {
+            existing.summary = summary;
+            existing.origin = AntibodyOrigin::ManualLocal;
+            existing.retired = false;
+        } else {
+            self.antibodies.push(PrivateAntibody {
+                id,
+                category: AntibodyCategory::ForgottenTwin,
+                anchor_file: anchor,
+                anchor_symbol: None,
+                anchor_ast_hash: None,
+                twin_partner: Some(partner),
+                verifier_id: None,
+                summary,
+                hit_count: 1,
+                confirmed_head: None,
+                retired: false,
+                origin: AntibodyOrigin::ManualLocal,
+                support_failures: BTreeSet::new(),
+                support_passes: BTreeSet::new(),
+                counterexamples: BTreeSet::new(),
+            });
+        }
+        Ok(())
     }
 
     pub fn record_human_correction(
@@ -750,34 +935,52 @@ impl PrivateImmunityStore {
             hit_count: 1,
             confirmed_head: None,
             retired: false,
+            origin: AntibodyOrigin::ManualLocal,
+            support_failures: BTreeSet::new(),
+            support_passes: BTreeSet::new(),
+            counterexamples: BTreeSet::new(),
         };
         self.antibodies.push(ab.clone());
         ab
     }
 
-    /// Export active ForgottenTwin antibodies into `SharedContractManifest` (zero timestamps, zero raw logs).
-    pub fn export_into_shared(&self, shared: &mut SharedContractManifest) -> Result<usize> {
-        let mut exported = 0usize;
-        for ab in &self.antibodies {
-            if ab.retired {
-                continue;
-            }
-            if let Some(partner) = &ab.twin_partner {
-                let short_label = ab
-                    .verifier_id
-                    .as_deref()
-                    .map(format_short_verifier_label)
-                    .unwrap_or_else(|| "causal check".to_string());
-                let reason =
-                    format!("Coordinated twin obligation verified locally ({short_label})");
-                let before = shared.twins.clone();
-                shared.upsert_twin(&ab.anchor_file, partner, &reason)?;
-                if shared.twins != before {
-                    exported += 1;
+    pub fn learning_candidates<'a>(
+        &'a self,
+        shared: &SharedContractManifest,
+    ) -> Vec<LearningCandidate<'a>> {
+        let mut candidates: Vec<_> = self
+            .antibodies
+            .iter()
+            .filter_map(|ab| {
+                let partner = ab.twin_partner.as_deref()?;
+                if ab.retired || !is_learning_path(&ab.anchor_file) || !is_learning_path(partner) {
+                    return None;
                 }
-            }
-        }
-        Ok(exported)
+                let already_shared = shared.twins.iter().any(|rule| {
+                    (rule.anchor == ab.anchor_file && rule.sync.iter().any(|p| p == partner))
+                        || (rule.anchor == partner && rule.sync.contains(&ab.anchor_file))
+                });
+                Some(LearningCandidate {
+                    id: &ab.id,
+                    anchor: &ab.anchor_file,
+                    partner,
+                    source: ab.origin(),
+                    stage: ab.context_label(),
+                    supporting_checks: ab.support_passes.len(),
+                    counterexamples: ab.counterexamples.len(),
+                    confirmation_required: !already_shared,
+                    impact: if already_shared {
+                        "Existing shared rule applies"
+                    } else if ab.origin() == AntibodyOrigin::ManualLocal {
+                        "Existing manual reminder stays local until the pair is selected for sharing"
+                    } else {
+                        "An explicit shared twin would require editing both files together"
+                    },
+                })
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| (candidate.anchor, candidate.partner, candidate.id));
+        candidates
     }
 }
 
@@ -889,7 +1092,7 @@ pub fn evaluate_contracts(
 
     // 2. Evaluate local active ForgottenTwin antibodies (bidirectional)
     for ab in &private.antibodies {
-        if ab.retired || ab.category != AntibodyCategory::ForgottenTwin {
+        if !ab.is_reminder() || ab.category != AntibodyCategory::ForgottenTwin {
             continue;
         }
         let Some(partner) = &ab.twin_partner else {
@@ -913,8 +1116,9 @@ pub fn evaluate_contracts(
                 id: format!("antibody:{}", ab.id),
                 file: touched.clone(),
                 message: format!(
-                    "Modified `{touched}` without learned twin `{missing}` — {}",
-                    ab.summary
+                    "Modified `{touched}` without `{missing}` [{}] — {}",
+                    ab.context_label(),
+                    ab.context_summary()
                 ),
             });
         }
@@ -1030,8 +1234,15 @@ pub fn slice_context_for_files(
         }
     }
 
-    // 2. Local active learned antibodies SECOND
-    for ab in &private.antibodies {
+    // Prefer locally declared rules and supported reminders over one-off observations.
+    let mut local: Vec<_> = private.antibodies.iter().collect();
+    local.sort_by_key(|ab| match ab.origin() {
+        AntibodyOrigin::ManualLocal => 0,
+        AntibodyOrigin::AutomaticObservation if ab.is_reminder() => 1,
+        AntibodyOrigin::AutomaticObservation => 2,
+        AntibodyOrigin::LegacyObservation => 3,
+    });
+    for ab in local {
         if ab.retired {
             continue;
         }
@@ -1041,6 +1252,9 @@ pub fn slice_context_for_files(
             continue;
         }
         if let Some(partner) = &ab.twin_partner {
+            if !is_learning_path(&ab.anchor_file) || !is_learning_path(partner) {
+                continue;
+            }
             let other = if matches_anchor {
                 partner
             } else {
@@ -1049,21 +1263,22 @@ pub fn slice_context_for_files(
             if !tset.contains(other) && !twins.iter().any(|x| x.partner == *other) {
                 twins.push(ExternalTwinNote {
                     partner: other.clone(),
-                    source: "learned-twin".to_string(),
-                    reason: ab.summary.clone(),
+                    source: ab.context_label().to_string(),
+                    reason: ab.context_summary(),
                 });
             }
         }
-        if matches_anchor && !antibodies.iter().any(|x| x.id == ab.id) {
+        if ab.twin_partner.is_none() && matches_anchor && !antibodies.iter().any(|x| x.id == ab.id)
+        {
             antibodies.push(ExternalAntibodyNote {
                 id: ab.id.clone(),
-                category: ab.category.as_str().to_string(),
+                category: format!("{} · {}", ab.context_label(), ab.category.as_str()),
                 anchor: ab
                     .anchor_symbol
                     .as_ref()
                     .map(|s| format!("{}::{s}", ab.anchor_file))
                     .unwrap_or_else(|| ab.anchor_file.clone()),
-                summary: ab.summary.clone(),
+                summary: ab.context_summary(),
             });
         }
     }
@@ -1158,67 +1373,153 @@ reason = "bad"
         );
     }
 
+    fn write_edit(root: &Path, path: &str, content: &str) {
+        fs::write(root.join(path), content).unwrap();
+    }
+
+    fn learn(
+        store: &mut PrivateImmunityStore,
+        root: &Path,
+        verifier: &str,
+        paths: &[&str],
+        passed: bool,
+    ) -> Option<ObservationChange> {
+        let paths: Vec<_> = paths.iter().map(|path| (*path).to_owned()).collect();
+        let snapshot = LearningSnapshot::capture(root, "head-one", &paths).unwrap();
+        store.observe_verifier(verifier, "worktree-one", Some(&snapshot), passed)
+    }
+
     #[test]
-    fn counterfactual_store_filters_syntax_typos_learns_forgotten_twins_and_auto_retires() {
+    fn learning_requires_distinct_stable_checks_and_demotes_after_a_counterexample() {
         let ws = TempDir::new().unwrap();
         let root = ws.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("src/api.rs"),
-            "pub fn create_order(cents: i64) -> i64 { cents }\n",
-        )
-        .unwrap();
-        fs::write(root.join("src/schema.rs"), "pub const VERSION: u32 = 1;\n").unwrap();
-
-        let mut graph = CausalWorkspaceGraph::build(root);
+        let verifier = "node.tsx:.:report.test.ts";
+        let paths = ["report.txt", "report.test.ts"];
         let mut store = PrivateImmunityStore::default();
+        let shared = SharedContractManifest::default();
+        let changed_file = vec!["report.test.ts".to_owned()];
+        write_edit(root, paths[0], "report one");
+        write_edit(root, paths[1], "test one");
 
-        // A. Single-turn syntax error (!syntax_valid, 1 failure) -> MUST be ignored as syntax noise!
-        store.record_failure(
-            "rust.lib:demo",
-            &["src/api.rs".to_string()],
-            false,
-            "error: expected `;`",
-            1000,
-        );
-        assert!(
-            store
-                .record_recovery("rust.lib:demo", &["src/api.rs".to_string()], &graph)
-                .is_none(),
-            "single-shot syntax typo must not pollute counterfactual memory"
-        );
+        // A failure involving multiple edits does not single out any path.
+        learn(&mut store, root, verifier, &paths, false);
+        learn(&mut store, root, verifier, &paths, true);
+        assert!(store.learning_candidates(&shared).is_empty());
 
-        // B. Compiled cleanly, failed verifier until twin `src/schema.rs` was ALSO edited -> ForgottenTwin!
-        store.record_failure(
-            "rust.test:demo:contract",
-            &["src/api.rs".to_string()],
+        learn(&mut store, root, verifier, &paths[..1], false);
+        let first = learn(&mut store, root, verifier, &paths, true).unwrap();
+        assert!(first.reminder.is_none());
+        assert!(evaluate_contracts(root, &shared, &store, &changed_file).is_empty());
+        let (twins, _) = slice_context_for_files(&changed_file, &[], &shared, &store);
+        assert_eq!(twins[0].source, "automatic-observation");
+        assert_eq!(twins[0].partner, "report.txt");
+        let (unrelated, _) =
+            slice_context_for_files(&["other.txt".to_string()], &[], &shared, &store);
+        assert!(unrelated.is_empty());
+
+        // Swapping the input order or replaying the same bytes in a new process
+        // cannot create an independent supporting check.
+        store.save(root).unwrap();
+        let mut store = PrivateImmunityStore::load(root);
+        learn(&mut store, root, verifier, &paths[..1], false);
+        learn(&mut store, root, verifier, &[paths[1], paths[0]], true);
+        assert_eq!(store.learning_candidates(&shared)[0].supporting_checks, 1);
+
+        // The same verifier phase may not widen to pick up additional tests.
+        write_edit(root, paths[0], "report two");
+        write_edit(root, paths[1], "test two");
+        learn(&mut store, root, verifier, &paths[..1], false);
+        learn(
+            &mut store,
+            root,
+            "node.tsx:.:another.test.ts,report.test.ts",
+            &paths,
             true,
-            "FAIL schema_version_mismatch left: 1, right: 2",
-            2000,
         );
-        let learned = store
-            .record_recovery(
-                "rust.test:demo:contract",
-                &["src/api.rs".to_string(), "src/schema.rs".to_string()],
-                &graph,
-            )
-            .expect("should learn ForgottenTwin antibody");
-        assert_eq!(learned.category, AntibodyCategory::ForgottenTwin);
-        assert_eq!(learned.twin_partner.as_deref(), Some("src/schema.rs"));
+        learn(&mut store, root, verifier, &paths, true);
+        assert_eq!(store.learning_candidates(&shared)[0].supporting_checks, 1);
 
-        // Export to shared manifest -> produces clean declarative twin contract
+        learn(&mut store, root, verifier, &paths[..1], false);
+        write_edit(root, paths[0], "changed the originally failing file");
+        learn(&mut store, root, verifier, &paths, true);
+        assert_eq!(store.learning_candidates(&shared)[0].supporting_checks, 1);
+
+        learn(&mut store, root, verifier, &paths[..1], false);
+        let second = learn(&mut store, root, verifier, &paths, true).unwrap();
+        assert!(second.reminder.is_some());
+        assert_eq!(
+            evaluate_contracts(root, &shared, &store, &changed_file).len(),
+            1
+        );
+
+        // A real pass after editing just the test weakens the proposed co-edit rule.
+        let weakened = learn(&mut store, root, verifier, &paths[1..], true).unwrap();
+        assert_eq!(weakened.demoted_ids.len(), 1);
+        learn(&mut store, root, verifier, &paths[1..], true);
+        let candidate = &store.learning_candidates(&shared)[0];
+        assert_eq!(
+            (candidate.supporting_checks, candidate.counterexamples),
+            (2, 1)
+        );
+        assert!(candidate.confirmation_required);
+        assert_eq!(candidate.stage, "automatic-observation");
+        assert!(evaluate_contracts(root, &shared, &store, &changed_file).is_empty());
+
+        fs::remove_file(root.join(paths[0])).unwrap();
+        let graph = CausalWorkspaceGraph::build(root);
+        store.reconcile_with_graph(&graph, root, Some("new-head"));
+        assert!(store.antibodies[0].retired);
+    }
+
+    #[test]
+    fn old_recoveries_have_no_verified_evidence_and_manual_rules_keep_their_scope() {
+        let old = r#"{
+            "pending_failures": [{"verifier_id":"check","dirty_files":["src.rs"],"syntax_valid":true,
+                                  "consecutive_failures":5,"headline":"raw old headline","failed_at_ms":42}],
+            "antibodies": [
+                {"id":"legacy","category":"forgotten_twin","anchor_file":"src.rs","twin_partner":"test.rs",
+                 "verifier_id":"check","summary":"old summary","hit_count":10,"confirmed_head":"abc"},
+                {"id":"manual","category":"forgotten_twin","anchor_file":"a.rs","twin_partner":"b.rs",
+                 "verifier_id":"manual-contract","summary":"old manual reason","hit_count":1}
+            ]
+        }"#;
+        let mut store: PrivateImmunityStore = serde_json::from_str(old).unwrap();
+        let ws = TempDir::new().unwrap();
+        let root = ws.path();
+        write_edit(root, "src.rs", "source");
+        write_edit(root, "test.rs", "test");
+        learn(&mut store, root, "check", &["src.rs", "test.rs"], true);
         let mut shared = SharedContractManifest::default();
-        assert_eq!(store.export_into_shared(&mut shared).unwrap(), 1);
-        assert_eq!(shared.twins[0].anchor, "src/api.rs");
-        assert_eq!(shared.twins[0].sync, vec!["src/schema.rs".to_string()]);
-
-        // C. Delete `create_order` symbol -> antibody auto-retires on reconcile!
-        fs::write(root.join("src/api.rs"), "pub fn new_endpoint() {}\n").unwrap();
-        graph.refresh_incremental(root);
-        store.reconcile_with_graph(&graph, root, Some("abc1234"));
-        assert!(
-            store.antibodies[0].retired,
-            "deleted symbol antibody must auto-retire"
+        let candidates = store.learning_candidates(&shared);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].source, AntibodyOrigin::ManualLocal);
+        assert_eq!(candidates[1].source, AntibodyOrigin::LegacyObservation);
+        assert_eq!(candidates[1].supporting_checks, 0);
+        assert!(candidates
+            .iter()
+            .all(|candidate| candidate.confirmation_required));
+        assert!(evaluate_contracts(root, &shared, &store, &["src.rs".to_owned()]).is_empty());
+        assert_eq!(
+            evaluate_contracts(root, &shared, &store, &["a.rs".to_owned()]).len(),
+            1
         );
+
+        shared
+            .upsert_twin("src.rs", "test.rs", "existing manual reason")
+            .unwrap();
+        shared
+            .upsert_twin("src.rs", "extra.rs", "new independent selection")
+            .unwrap();
+        shared
+            .upsert_twin("test.rs", "src.rs", "does not replace an existing rule")
+            .unwrap();
+        assert_eq!(shared.twins.len(), 2);
+        assert!(shared
+            .twins
+            .iter()
+            .any(|rule| rule.reason == "existing manual reason"));
+        let candidates = store.learning_candidates(&shared);
+        assert!(candidates[0].confirmation_required);
+        assert!(!candidates[1].confirmation_required);
     }
 }

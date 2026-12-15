@@ -53,7 +53,7 @@ pub fn named_test(path: &str) -> bool {
         && BuiltinLang::from_path(p).is_some()
 }
 
-fn test_kind(v: &AffectedVerifier) -> bool {
+pub(super) fn test_kind(v: &AffectedVerifier) -> bool {
     match v.kind {
         VerifierKind::CargoCheckPackage => false,
         VerifierKind::ZoneCommand => {

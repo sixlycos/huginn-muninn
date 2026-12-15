@@ -22,7 +22,7 @@ use muninn_recorder::git_store::{read_head_and_branch, GitRepoPaths};
 use muninn_recorder::signals::{clear_shell_failure_on_success, record_shell_failure};
 use muninn_rules::config::load_effective_rules;
 use muninn_rules::contract::{
-    evaluate_contracts, redact_secrets, ContractFinding, PrivateImmunityStore,
+    evaluate_contracts, redact_secrets, ContractFinding, LearningSnapshot, PrivateImmunityStore,
 };
 use muninn_rules::matcher::check_file;
 use regex::Regex;
@@ -1223,6 +1223,48 @@ fn sync_signals_ledger_for_outcome(
     }
 }
 
+// Learn conservatively from test failures with evidence that the test body ran.
+fn verifier_failure_can_teach(exit_code: i32, output: &str) -> bool {
+    if !matches!(exit_code, 1 | 101) {
+        return false;
+    }
+    let lower = output.to_ascii_lowercase();
+    if [
+        "[spawn-error]",
+        "[timeout]",
+        "[empty-test-guard]",
+        "command not found",
+        "error: no matching package named",
+        "error: failed to download",
+        "failed to resolve",
+        "could not resolve",
+        "cannot find module",
+        "modulenotfounderror",
+        "no module named",
+        "permission denied",
+        "operation not permitted",
+        "no such file or directory",
+        "could not compile",
+        "no tests found",
+        "connection refused",
+        "network is unreachable",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    output.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("test result: FAILED.")
+            || line.starts_with("--- FAIL:")
+            || line.starts_with("AssertionError")
+            || line.starts_with("E   AssertionError")
+            || (line.starts_with("FAILED ") && line.contains("::"))
+            || (line.starts_with("Tests:") && line.contains(" failed"))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_verify(
     ws_root: &Path,
@@ -1352,7 +1394,7 @@ pub fn execute_verify(
 
     let (shared_contracts, manifest_err) =
         muninn_rules::contract::load_shared_contracts_checked(ws_root);
-    let mut private_immunity = repo
+    let private_immunity = repo
         .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
 
@@ -1429,14 +1471,14 @@ pub fn execute_verify(
     }
     let syntax_valid = !contract_findings.iter().any(|f| f.kind == "syntax_error");
 
-    // Reconcile antibodies ONLY after syntax checks (so mid-edit syntax breaks never retire active antibodies!)
+    // Keep reconciliation and observation updates serialized across processes.
     let current_head = repo.and_then(|r| read_head_and_branch(r).0);
-    if syntax_valid
-        && private_immunity.reconcile_with_graph(graph, ws_root, current_head.as_deref())
-    {
-        if let Some(r) = repo {
-            let _guard = acquire_state_lock(&r.common_git_dir, 2_000);
-            let _ = private_immunity.save(&r.common_git_dir);
+    if let Some(r) = repo.filter(|_| syntax_valid) {
+        if let Some(_guard) = acquire_state_lock(&r.common_git_dir, 2_000) {
+            let mut state = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
+            if state.reconcile_with_graph(graph, ws_root, current_head.as_deref()) {
+                let _ = state.save(&r.common_git_dir);
+            }
         }
     }
 
@@ -1565,7 +1607,11 @@ pub fn execute_verify(
     let mut executed_runs = 0usize;
     let mut all_verifiers_ok = true;
     let mut learned_antibodies = Vec::new();
-    let mut immunity_dirty = false;
+    let learning_scope_matches = explicit_targets.is_empty()
+        || inspected.iter().collect::<BTreeSet<_>>() == dirty_files.iter().collect::<BTreeSet<_>>();
+    let learning_head = current_head.as_deref().filter(|_| {
+        syntax_valid && learning_scope_matches && !has_blocking_contract && caller_breaks.is_empty()
+    });
 
     for v in &verifiers {
         let cmd_display = muninn_polyglot::causal::format_verifier_command_display(v);
@@ -1599,6 +1645,8 @@ pub fn execute_verify(
             }
         }
 
+        let learning_snapshot =
+            learning_head.and_then(|head| LearningSnapshot::capture(ws_root, head, dirty_files));
         executed_runs += 1;
         let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
@@ -1625,6 +1673,43 @@ pub fn execute_verify(
             continue;
         }
 
+        if let Some(r) = repo.filter(|_| {
+            evidence::test_kind(v)
+                && (exit_code == 0 || verifier_failure_can_teach(exit_code, &raw_output))
+        }) {
+            let stable_snapshot = learning_snapshot.filter(|snapshot| {
+                let current_paths = crate::collect_git_dirty_files_including_deleted(ws_root);
+                read_head_and_branch(r)
+                    .0
+                    .as_deref()
+                    .and_then(|head| LearningSnapshot::capture(ws_root, head, &current_paths))
+                    .as_ref()
+                    == Some(snapshot)
+            });
+            if let Some(_guard) = acquire_state_lock(&r.common_git_dir, 2_500) {
+                let mut state = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
+                let worktree_id = blake3::hash(r.git_dir.to_string_lossy().as_bytes());
+                if let Some(change) = state.observe_verifier(
+                    &v.id,
+                    worktree_id.to_hex().as_str(),
+                    stable_snapshot.as_ref(),
+                    exit_code == 0,
+                ) {
+                    if state.save(&r.common_git_dir).is_ok() {
+                        if let Some(reminder) = change.reminder {
+                            learned_antibodies.push(reminder);
+                        }
+                        contract_findings.retain(|finding| {
+                            !change
+                                .demoted_ids
+                                .iter()
+                                .any(|id| finding.id.strip_prefix("antibody:") == Some(id))
+                        });
+                    }
+                }
+            }
+        }
+
         if exit_code == 0 {
             if dynamic_footprints.record_passing_trace(v, traced_reads, graph) {
                 footprints_dirty = true;
@@ -1648,10 +1733,6 @@ pub fn execute_verify(
                         elapsed_ms: run_ms,
                     },
                 );
-            }
-            if let Some(ab) = private_immunity.record_recovery(&v.id, &inspected, graph) {
-                learned_antibodies.push(ab.summary);
-                immunity_dirty = true;
             }
             outcomes.push(VerifierOutcome {
                 id: v.id.clone(),
@@ -1687,21 +1768,6 @@ pub fn execute_verify(
                         .collect();
                     locate_first_workspace_frame_with_cwd(ws_root, &v.cwd_rel, &tail)
                 });
-            let headline = anomalies
-                .iter()
-                .find(|l| !l.trim_start().starts_with("> "))
-                .or_else(|| anomalies.first())
-                .cloned()
-                .unwrap_or_else(|| format!("exit {exit_code}"));
-            private_immunity.record_failure(
-                &v.id,
-                &inspected,
-                syntax_valid,
-                &headline,
-                Utc::now().timestamp_millis(),
-            );
-            immunity_dirty = true;
-
             let log_id = repo.and_then(|r| save_raw_failure_log(&r.git_dir, &v.id, &raw_output));
 
             outcomes.push(VerifierOutcome {
@@ -1727,9 +1793,6 @@ pub fn execute_verify(
         baselines.save(&r.common_git_dir);
         if footprints_dirty {
             dynamic_footprints.save(&r.common_git_dir);
-        }
-        if immunity_dirty {
-            let _ = private_immunity.save(&r.common_git_dir);
         }
     }
 
@@ -1817,7 +1880,7 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
         ));
     }
     for ab in &rep.learned_antibodies {
-        lines.push(format!("  + [Muninn Antibody Learned] {ab}"));
+        lines.push(format!("  + [Local learning reminder] {ab}"));
     }
 
     for out in &rep.outcomes {

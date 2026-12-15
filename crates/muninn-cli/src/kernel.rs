@@ -455,16 +455,17 @@ pub fn compute_slice_in_memory(
         }
     }
     let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
-    let mut private = repo
-        .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
+    let private = repo
+        .map(|r| {
+            let guard = acquire_state_lock(&r.common_git_dir, 1_500);
+            let mut state = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
+            let cur_head = read_head_and_branch(r).0;
+            if state.reconcile_with_graph(graph, ws_root, cur_head.as_deref()) && guard.is_some() {
+                let _ = state.save(&r.common_git_dir);
+            }
+            state
+        })
         .unwrap_or_default();
-    let cur_head = repo.and_then(|r| read_head_and_branch(r).0);
-    if private.reconcile_with_graph(graph, ws_root, cur_head.as_deref()) {
-        if let Some(r) = repo {
-            let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
-            let _ = private.save(&r.common_git_dir);
-        }
-    }
 
     // Preliminary slice pass to identify focal files, then attach exact twins & antibodies!
     let prelim = graph.build_slice(ws_root, target, dirty_files, budget, &[], &[]);

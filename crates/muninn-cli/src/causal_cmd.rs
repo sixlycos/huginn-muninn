@@ -267,18 +267,20 @@ pub fn handle_contract(
                 }
             }
             let shared = SharedContractManifest::load(ws_root)?;
-            let mut private = repo
-                .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
-                .unwrap_or_default();
             let graph =
                 CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
-            let cur_head = repo.and_then(|r| read_head_and_branch(r).0);
-            if private.reconcile_with_graph(&graph, ws_root, cur_head.as_deref()) {
-                if let Some(r) = repo {
-                    let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
-                    let _ = private.save(&r.common_git_dir);
-                }
-            }
+            let private = repo
+                .map(|r| {
+                    let guard = acquire_state_lock(&r.common_git_dir, 1_500);
+                    let mut state = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
+                    let cur_head = read_head_and_branch(r).0;
+                    if state.reconcile_with_graph(&graph, ws_root, cur_head.as_deref()) && guard.is_some() {
+                        let _ = state.save(&r.common_git_dir);
+                    }
+                    state
+                })
+                .unwrap_or_default();
+            let candidates = private.learning_candidates(&shared);
             let active_ab: Vec<_> = private.antibodies.iter().filter(|a| !a.retired).collect();
             let retired_count = private.antibodies.iter().filter(|a| a.retired).count();
 
@@ -290,6 +292,7 @@ pub fn handle_contract(
                         "shared_path": SHARED_CONTRACTS_REL_PATH,
                         "shared": shared,
                         "private_active_antibodies": active_ab,
+                        "learning_candidates": candidates,
                         "private_auto_retired_count": retired_count,
                     }))?
                 );
@@ -323,15 +326,17 @@ pub fn handle_contract(
                         vr.anchor, vr.target, vr.reason
                     );
                 }
-                for ab in active_ab {
+                for ab in active_ab.into_iter().filter(|ab| ab.twin_partner.is_none()) {
                     println!(
-                        "  [local {} · hits={}] `{}` — {}",
+                        "  [{} · {} · hits={}] `{}` — {}",
+                        ab.context_label(),
                         ab.category.as_str(),
                         ab.hit_count,
                         ab.anchor_file,
-                        ab.summary
+                        muninn_rules::contract::redact_secrets(&ab.summary)
                     );
                 }
+                print_learning_candidates(&candidates);
             }
             Ok(0)
         }
@@ -419,9 +424,17 @@ pub fn handle_contract(
             let reason = pos[2..].join(" ");
 
             if shared_flag {
+                let _guard = repo
+                    .map(|r| acquire_state_lock(&r.common_git_dir, 1_500).context("Contract state is busy"))
+                    .transpose()?;
                 let mut shared = SharedContractManifest::load(ws_root)?;
+                let previous = shared.clone();
                 shared.upsert_twin(&anchor, &partner, &reason)?;
-                let saved = shared.save(ws_root)?;
+                let saved = if shared == previous {
+                    SharedContractManifest::path(ws_root)
+                } else {
+                    shared.save(ws_root)?
+                };
                 if as_json {
                     println!(
                         "{}",
@@ -441,21 +454,10 @@ pub fn handle_contract(
                 }
             } else {
                 let r = repo.context("Local private twin contracts require a Git repository (or pass `--shared`)")?;
-                let graph = CausalWorkspaceGraph::build(ws_root);
+                let _guard = acquire_state_lock(&r.common_git_dir, 1_500)
+                    .context("Contract state is busy")?;
                 let mut private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
-                private.record_failure(
-                    "manual-contract",
-                    std::slice::from_ref(&anchor),
-                    true,
-                    &reason,
-                    0,
-                );
-                let _ = private.record_recovery(
-                    "manual-contract",
-                    &[anchor.clone(), partner.clone()],
-                    &graph,
-                );
-                let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
+                private.record_manual_twin(&anchor, &partner, &reason)?;
                 private.save(&r.common_git_dir)?;
                 if as_json {
                     println!(
@@ -469,7 +471,7 @@ pub fn handle_contract(
                     );
                 } else {
                     println!(
-                        "Saved local twin antibody `{anchor}` <-> `{partner}` (untracked by Git; run `muninn contract export` to share)."
+                        "Saved manual local twin `{anchor}` <-> `{partner}`."
                     );
                 }
             }
@@ -526,6 +528,9 @@ pub fn handle_contract(
             let id = pos[0].clone();
             let anchor = pos[1].clone();
             let reason = pos[2..].join(" ");
+            let _guard = repo
+                .map(|r| acquire_state_lock(&r.common_git_dir, 1_500).context("Contract state is busy"))
+                .transpose()?;
             let mut shared = SharedContractManifest::load(ws_root)?;
             shared.invariants.retain(|inv| inv.id != id);
             shared.invariants.push(InvariantContract {
@@ -570,10 +575,11 @@ pub fn handle_contract(
             );
             let r = repo.context("Recording a local human-fix antibody requires a Git worktree")?;
             let graph = CausalWorkspaceGraph::build(ws_root);
+            let _guard = acquire_state_lock(&r.common_git_dir, 1_500)
+                .context("Contract state is busy")?;
             let mut private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
             let norm_rel = normalize_cli_path_to_ws_rel(cwd, ws_root, pos[0]);
             let ab = private.record_human_correction(&norm_rel, &pos[1..].join(" "), &graph);
-            let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
             private.save(&r.common_git_dir)?;
             if as_json {
                 println!(
@@ -595,25 +601,28 @@ pub fn handle_contract(
                     bail!("Unknown contract export flag `{a}`. Usage: muninn contract export [--json]");
                 }
             }
-            let r = repo.context("Exporting local antibodies requires a Git worktree")?;
+            let r = repo.context("Reviewing local learning candidates requires a Git worktree")?;
             let private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
-            let mut shared = SharedContractManifest::load(ws_root)?;
-            let count = private.export_into_shared(&mut shared)?;
-            let saved = shared.save(ws_root)?;
+            let shared = SharedContractManifest::load(ws_root)?;
+            let candidates = private.learning_candidates(&shared);
+            let pending = candidates.iter().filter(|candidate| candidate.confirmation_required).count();
             if as_json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ok": true,
-                        "exported": count,
-                        "path": saved,
+                        "exported": 0,
+                        "path": SharedContractManifest::path(ws_root),
+                        "confirmation_required": pending,
+                        "learning_candidates": candidates,
                     }))?
                 );
             } else {
-                println!(
-                    "Exported {count} verified twin contract(s) to {} (0 timestamps, 0 shell commands, merge-safe).",
-                    saved.display()
-                );
+                println!("Reviewed {} candidate(s); {pending} require explicit selection for sharing.", candidates.len());
+                print_learning_candidates(&candidates);
+                if pending > 0 {
+                    println!("Use `muninn contract twin <ANCHOR> <SYNC> <REASON> --shared` for each chosen pair.");
+                }
             }
             Ok(0)
         }
@@ -621,6 +630,21 @@ pub fn handle_contract(
         other => bail!(
             "Unknown contract subcommand `{other}`. Use `list`, `check`, `twin`, `invariant`, `human-fix`, or `export`."
         ),
+    }
+}
+
+fn print_learning_candidates(candidates: &[muninn_rules::contract::LearningCandidate<'_>]) {
+    for candidate in candidates {
+        println!(
+            "  [{} · {}] `{}` <-> `{}` | support: {} | counterexamples: {} | {}",
+            candidate.stage,
+            candidate.id,
+            candidate.anchor,
+            candidate.partner,
+            candidate.supporting_checks,
+            candidate.counterexamples,
+            candidate.impact,
+        );
     }
 }
 
