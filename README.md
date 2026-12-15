@@ -253,6 +253,8 @@ For Git queries, `truncated 2/69 lines` means only two of 69 lines made it throu
 
 On supported edits and delivery checks, Muninn compares the previous and current file. It can flag a link reduced to plain text, a missing fragment target, a newly visible escape or two prices for the same item that used to agree. It gives the current agent a short local hint. The hooks never request another model or grant permission to run a command.
 
+Muninn can also flag a removed JavaScript or TypeScript declaration that still has readers, a new dangling reference between static configuration lists, or a removed link to an unchanged page with the same filename in a neighboring directory. It uses local syntax and Git evidence. It never starts a project linter on save.
+
 `muninn verify --json` separates test links from execution evidence. A changed test alone cannot prove a pass. Repeated repairs can raise a hint’s priority without creating a rule. [See examples, privacy and limits](docs/CLI.md#local-relationship-checks).
 
 ## What stays on disk

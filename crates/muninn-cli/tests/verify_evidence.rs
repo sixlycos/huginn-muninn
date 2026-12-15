@@ -630,3 +630,43 @@ test('route values',async()=>{
     fs::write(root.join("src/helper.mjs"), "export const n=2;").unwrap();
     assert_eq!(check(root, &verify, 1)["executed_runs"], 1);
 }
+
+#[test]
+fn removed_binding_is_advisory_even_when_no_verifier_is_available() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let file = root.join("labels.js");
+    fs::write(
+        &file,
+        "const keyLabel = 'label';\nexport const labels = [keyLabel];\n",
+    )
+    .unwrap();
+    for args in [
+        &["add", "labels.js"][..],
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "prior",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .status()
+            .unwrap()
+            .success());
+    }
+    fs::write(&file, "export const labels = [keyLabel];\n").unwrap();
+    let v = check(root, &["labels.js"], 0);
+    assert_eq!(v["status"], "no_tests");
+    let notes = v["transition_reviews"].as_array().unwrap();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].as_str().unwrap().contains("removed binding"),
+        "{notes:?}"
+    );
+}

@@ -1722,3 +1722,139 @@ fn verify_previews_and_hooks_agree_even_when_git_packed_the_baseline() {
         hinted["hookSpecificOutput"]["additionalContext"]
     );
 }
+
+#[test]
+fn local_references_detect_removed_bindings_without_running_project_tools() {
+    let p = Project::new();
+    let f = "scripts/export.mjs";
+    let old = "const confidentialLabel = 19;";
+    let new = "const changedLabel = 28;";
+    let use_site = "\nconst report = { value: confidentialLabel };\n";
+    save(&p, f, &format!("{old}{use_site}"));
+    baseline(&p);
+    save(&p, f, &format!("{new}{use_site}"));
+    let s = p.workflow(saved(&p, f, old, new)).to_string();
+    assert!(
+        s.contains("removed binding") && s.contains("export.mjs:2"),
+        "{s}"
+    );
+    assert!(!s.contains("confidentialLabel") && !s.contains("permissionDecision"));
+    save(
+        &p,
+        f,
+        "const changedLabel = 28;\nconst report = { value: changedLabel };\n",
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+#[test]
+fn local_references_validate_a_registry_only_against_an_established_relation() {
+    let p = Project::new();
+    let f = "src/catalog.ts";
+    let old = "const items = [{categoryId: 'a'}, {categoryId: 'b'}];";
+    let new = "const items = [{categoryId: 'a'}, {categoryId: 'b'}, {categoryId: 'hidden-value'}];";
+    let header = "const categories = [{id: 'a'}, {id: 'b'}];\n";
+    save(&p, f, &format!("{header}{old}"));
+    baseline(&p);
+    save(&p, f, &format!("{header}{new}"));
+    let s = p.workflow(p.bash("git diff --check")).to_string();
+    assert!(s.contains("registry") && !s.contains("hidden-value"), "{s}");
+    save(
+        &p,
+        f,
+        &format!("{}{new}", header.replace("];", ", {id: 'hidden-value'}];")),
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+#[test]
+fn local_references_bundle_removed_links_to_unchanged_pages() {
+    let p = Project::new();
+    for name in ["raven", "finch"] {
+        save(
+            &p,
+            &format!("www/guides/{name}.html"),
+            &format!("<a href='/catalog/{name}?lang=en#intro'><strong>Visit</strong></a>"),
+        );
+        save(&p, &format!("www/catalog/{name}.html"), "<h1>Item</h1>");
+    }
+    baseline(&p);
+    for name in ["raven", "finch"] {
+        save(
+            &p,
+            &format!("www/guides/{name}.html"),
+            "<p>Revised article</p>",
+        );
+    }
+    let v = p.workflow(p.bash("git diff --check"));
+    let s = v.to_string();
+    assert!(
+        s.contains("2 cross-page links") && s.contains("www/catalog/finch.html"),
+        "{s}"
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+#[test]
+fn local_references_avoid_stale_missing_private_redirected_and_rewritten_routes() {
+    let p = Project::new();
+    save(&p, ".gitignore", "www/items/ignored.html\n");
+    for name in [
+        "removed",
+        "moved",
+        "untracked",
+        "redirect",
+        "ignored",
+        "rewrite",
+        "modified",
+        "example",
+    ] {
+        let body = format!("<a href='/items/{name}'><i>Open</i></a>");
+        save(
+            &p,
+            &format!("www/pages/{name}.html"),
+            &if name == "example" {
+                format!("<pre>{body}</pre>")
+            } else {
+                body
+            },
+        );
+        if name != "untracked" {
+            save(
+                &p,
+                &format!("www/items/{name}.html"),
+                if name == "redirect" {
+                    "<meta http-equiv='refresh' content='0;url=/next'>"
+                } else {
+                    "<p>Active</p>"
+                },
+            );
+        }
+    }
+    baseline(&p);
+    fs::remove_file(p.root.join("www/items/removed.html")).unwrap();
+    fs::rename(
+        p.root.join("www/items/moved.html"),
+        p.root.join("www/items/new.html"),
+    )
+    .unwrap();
+    save(&p, "www/items/untracked.html", "<p>New</p>");
+    save(&p, "www/items/modified.html", "<p>Changed</p>");
+    for name in [
+        "removed",
+        "moved",
+        "untracked",
+        "redirect",
+        "ignored",
+        "modified",
+        "example",
+    ] {
+        save(&p, &format!("www/pages/{name}.html"), "<p>Revised</p>");
+    }
+    save(
+        &p,
+        "www/pages/rewrite.html",
+        "<a href='../items/rewrite.html#top'>Revised</a>",
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}

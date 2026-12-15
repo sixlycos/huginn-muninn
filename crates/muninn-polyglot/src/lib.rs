@@ -6,6 +6,7 @@ pub mod graph;
 pub mod index_cache;
 pub mod languages;
 pub mod resolver;
+pub mod transition;
 
 #[cfg(test)]
 mod tests {

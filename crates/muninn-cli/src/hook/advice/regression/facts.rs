@@ -12,6 +12,8 @@ pub(super) struct Facts {
     refs: BTreeMap<u64, bool>,
     escaped: Option<usize>,
     markup: bool,
+    pub(super) has_base: bool,
+    pub(super) hrefs: BTreeSet<String>,
 }
 
 impl Facts {
@@ -158,6 +160,8 @@ struct Finding {
 #[derive(Default)]
 pub(super) struct Review {
     notes: Vec<Finding>,
+    pub(super) lost: Vec<String>,
+    pub(super) local: Option<String>,
     moved: BTreeMap<u64, u64>,
     pub(super) entry: Entry,
     pub(super) prior: u64,
@@ -225,6 +229,18 @@ impl Review {
             prior: digest(old),
             ..Self::default()
         };
+        use muninn_polyglot::transition::{compare as compare_code, LostReference};
+        review.local = compare_code(file, old, new).map(|found| match found {
+            LostReference::Binding { first_line, count } => {
+                let noun = if count == 1 { "binding" } else { "bindings" };
+                format!("? reference · {file}:{first_line} · {count} removed {noun} still referenced")
+            }
+            LostReference::Registry { first_line, count } => {
+                let at = first_line.map(|n| format!(":{n}")).unwrap_or_default();
+                let noun = if count == 1 { "reference" } else { "references" };
+                format!("? registry · {file}{at} · {count} unresolved {noun} in a previously complete lookup")
+            }
+        });
         if !matches!(
             file.rsplit('.').next(),
             Some("json" | "jsx" | "tsx" | "html" | "htm")
@@ -242,6 +258,9 @@ impl Review {
                     }
                 }
             }
+        }
+        if !a.has_base && !b.has_base {
+            review.lost = routes::lost(file, &a.hrefs, &b.hrefs);
         }
         review.compare(&a, &b);
         if let Some(note) = legacy {

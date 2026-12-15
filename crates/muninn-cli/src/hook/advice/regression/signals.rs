@@ -59,6 +59,10 @@ fn markup(src: &str, out: &mut facts::Facts, html: bool) -> Page {
                 "href" if kind == "a" && value.starts_with('#') && value.len() > 1 => {
                     page.targets.insert(value[1..].into());
                 }
+                "href" if html && kind == "base" => out.has_base = true,
+                "href" if html && kind == "a" => {
+                    out.hrefs.insert(value.into());
+                }
                 "for" | "htmlfor" if kind == "label" => {
                     page.labels.insert(value.into());
                 }

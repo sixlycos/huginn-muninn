@@ -8,8 +8,10 @@ use regex::Regex;
 use std::sync::{LazyLock, OnceLock};
 
 mod facts;
+mod routes;
 mod signals;
 use crate::memory::patterns::{digest, Index};
+use muninn_polyglot::transition::script;
 const LIMIT: usize = 8;
 const MAX_BYTES: usize = 300 * 1024;
 
@@ -29,7 +31,20 @@ fn candidate(rel: &str) -> bool {
         && matches!(
             rel.rsplit_once('.').map(|(_, ext)| ext),
             Some(
-                "html" | "htm" | "json" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "rs" | "py" | "go"
+                "html"
+                    | "htm"
+                    | "json"
+                    | "ts"
+                    | "tsx"
+                    | "js"
+                    | "jsx"
+                    | "mjs"
+                    | "cjs"
+                    | "mts"
+                    | "cts"
+                    | "rs"
+                    | "py"
+                    | "go"
             )
         )
 }
@@ -154,17 +169,25 @@ impl Related {
             })
             .collect()
     }
-    fn relevant(&self, repo: &GitRepoPaths, rules: &SharedContractManifest, file: &str) -> bool {
+    fn relevant(
+        &self,
+        repo: &GitRepoPaths,
+        rules: &SharedContractManifest,
+        file: &str,
+        inspect_script: bool,
+    ) -> bool {
         if !eligibility::existing_candidate(&repo.repo_top, &repo.repo_top.join(file)) {
             return false;
         }
-        matches!(
-            file.rsplit('.').next(),
-            Some("htm" | "html" | "jsx" | "tsx" | "json")
-        ) || self
-            .index
-            .files()
-            .any(|e| e.path == file && !e.tests.is_empty())
+        (inspect_script && script(file))
+            || matches!(
+                file.rsplit('.').next(),
+                Some("htm" | "html" | "jsx" | "tsx" | "json")
+            )
+            || self
+                .index
+                .files()
+                .any(|e| e.path == file && !e.tests.is_empty())
             || rules
                 .invariants
                 .iter()
@@ -191,6 +214,12 @@ fn review(
         if let Some(note) = broken_rule(rules, file, old, new) {
             return Some(note);
         }
+    }
+    if let Some(note) = comparisons.iter().find_map(|r| r.local.as_ref()) {
+        return Some(note.clone());
+    }
+    if let Some(note) = routes::message(repo, &comparisons) {
+        return Some(note);
     }
     let mut findings = comparisons.iter().filter_map(|v| v.message(&related.index));
     if let Some((learned, first)) = findings.next() {
@@ -300,6 +329,43 @@ fn text_only(file: &str, lines: &[&str]) -> bool {
 
 type Prior<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
 
+// A literal initializer changed, but the declaration and any consumers did
+// not. Still check explicit contracts, indexed expectations and nearby tests.
+fn literal_only(lines: &[&str]) -> bool {
+    fn declaration(line: &str) -> Option<&str> {
+        let (binding, value) = line.split_once('=')?;
+        let decl = binding
+            .trim()
+            .strip_prefix("export ")
+            .unwrap_or(binding.trim());
+        let id = decl
+            .strip_prefix("const ")
+            .or_else(|| decl.strip_prefix("let "))?
+            .trim();
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        let val = value.trim().trim_end_matches(';').trim_end();
+        let quote = val.chars().next()?;
+        if !matches!(quote, '\'' | '"')
+            || val.len() < 2
+            || !val.ends_with(quote)
+            || val[1..val.len() - 1].contains([quote, '\\'])
+        {
+            return None;
+        }
+        Some(binding.trim())
+    }
+    let mut changes = lines.iter().filter(|l| l.starts_with(['+', '-']));
+    let (Some(a), Some(b), None) = (changes.next(), changes.next(), changes.next()) else {
+        return false;
+    };
+    let Some(old) = a.strip_prefix('-').and_then(declaration) else {
+        return false;
+    };
+    b.strip_prefix('+').and_then(declaration) == Some(old)
+}
+
 pub(super) fn edited(
     repo: &GitRepoPaths,
     home: &Path,
@@ -321,9 +387,18 @@ pub(super) fn edited(
         .filter(|f| {
             edits.is_none_or(|map| {
                 map.get(*f).is_some_and(|lines| {
+                    let js = script(f);
                     lines.len() <= 4096
                         && lines.iter().any(|l| {
-                            (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
+                            (js && l.starts_with(['+', '-'])
+                                && (l.contains("const ")
+                                    || l.contains("let ")
+                                    || l.contains("var ")
+                                    || l.contains("function ")
+                                    || l.contains("import ")
+                                    || l.contains("class ")
+                                    || l.contains(':')))
+                                || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
                                 || (l.starts_with('+')
                                     && (l.contains("\\n")
                                         || l.contains("\\t")
@@ -352,7 +427,16 @@ pub(super) fn edited(
                     .and_then(|m| m.get(*f))
                     .is_some_and(|lines| text_only(f, lines))
         })
-        .filter(|f| related.relevant(repo, &rules, f))
+        .filter(|f| {
+            related.relevant(
+                repo,
+                &rules,
+                f,
+                !edits
+                    .and_then(|m| m.get(*f))
+                    .is_some_and(|lines| literal_only(lines)),
+            )
+        })
         .collect();
     let changes: Vec<_> = read(repo, files)
         .into_iter()
@@ -397,7 +481,7 @@ pub(super) fn checked(
         files.retain(|s| seen.insert(s.rsplit('/').next().unwrap_or(s).to_owned()));
         files.truncate(LIMIT);
     }
-    files.retain(|f| related.relevant(repo, &rules, f));
+    files.retain(|f| related.relevant(repo, &rules, f, true));
     let texts = read(repo, files);
     let mut previous = BTreeMap::new();
     let mut missing = Vec::new();
@@ -442,6 +526,7 @@ pub(crate) fn verification(
         .filter(|f| candidate(f))
         .filter(|f| {
             links.contains_key(*f)
+                || script(f)
                 || matches!(
                     f.rsplit('.').next(),
                     Some("htm" | "html" | "json" | "jsx" | "tsx")
@@ -502,8 +587,12 @@ pub(crate) fn verification(
     if !preview {
         index.observe(reviews.iter().map(facts::Review::observation));
     }
-    reviews
-        .iter()
-        .filter_map(|r| r.message(&index).map(|(_, note)| note))
+    routes::message(repo, &reviews)
+        .into_iter()
+        .chain(reviews.iter().filter_map(|r| {
+            r.local
+                .clone()
+                .or_else(|| r.message(&index).map(|(_, note)| note))
+        }))
         .collect()
 }
