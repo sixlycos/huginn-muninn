@@ -35,6 +35,7 @@ use crate::trace_audit::{
 
 mod evidence;
 pub(crate) mod locales;
+mod mutation;
 use evidence::{Evidence, Status};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -976,6 +977,26 @@ fn run_isolated_verifier_process(
         }
     }
 
+    let (exit_code, elapsed_ms, combined) =
+        run_bounded(cmd, start, timeout_ms, &effective_prog, &verifier.id)?;
+    let traced_reads = if exit_code == 0 {
+        harvest_confined_reads(ws_root, audit_harness.as_ref())
+    } else {
+        Vec::new()
+    };
+
+    Ok((exit_code, elapsed_ms, combined, traced_reads))
+}
+
+// Only process capture and time limits are shared. A diagnostic replay
+// must never update normal test proofs, traces or failure logs.
+fn run_bounded(
+    mut cmd: Command,
+    start: Instant,
+    timeout_ms: u64,
+    effective_prog: &str,
+    verifier_id: &str,
+) -> Result<(i32, u64, String)> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -988,11 +1009,7 @@ fn run_isolated_verifier_process(
             return Ok((
                 127,
                 start.elapsed().as_millis() as u64,
-                format!(
-                    "[spawn-error] failed launching verifier `{}`: {err}",
-                    verifier.program
-                ),
-                Vec::new(),
+                format!("[spawn-error] failed launching verifier `{effective_prog}`: {err}"),
             ));
         }
     };
@@ -1075,7 +1092,7 @@ fn run_isolated_verifier_process(
     let mut combined = if timed_out {
         format!(
             "[timeout] Verifier `{}` exceeded {} ms limit and was terminated.\n",
-            verifier.id, timeout_ms
+            verifier_id, timeout_ms
         )
     } else {
         String::new()
@@ -1088,13 +1105,7 @@ fn run_isolated_verifier_process(
         combined.push_str(&String::from_utf8_lossy(&err_bytes));
     }
 
-    let traced_reads = if exit_code == 0 {
-        harvest_confined_reads(ws_root, audit_harness.as_ref())
-    } else {
-        Vec::new()
-    };
-
-    Ok((exit_code, elapsed_ms, combined, traced_reads))
+    Ok((exit_code, elapsed_ms, combined))
 }
 
 pub fn normalize_cli_path_to_ws_rel(cwd: &Path, ws_root: &Path, raw: &str) -> String {
@@ -1276,6 +1287,7 @@ pub fn execute_verify(
     dirty_files: &[String],
     fast_in_memory_only: bool,
     no_cache: bool,
+    mutate: bool,
     timeout_ms: Option<u64>,
 ) -> Result<VerifyReport> {
     let start = Instant::now();
@@ -1629,6 +1641,8 @@ pub fn execute_verify(
         syntax_valid && learning_scope_matches && !has_blocking_contract && caller_breaks.is_empty()
     });
 
+    let mut diagnostic =
+        mutate.then(|| mutation::Plan::select(&verifiers, &evidence.requested_tests));
     let mut stopped_groups = BTreeSet::new();
     for v in &verifiers {
         let cmd_display = muninn_polyglot::causal::format_verifier_command_display(v);
@@ -1656,7 +1670,7 @@ pub fn execute_verify(
         let stateful = v.id.contains(".integration.test.")
             || v.id.contains(":db:")
             || v.args.iter().any(|a| a.ends_with(":db"));
-        if !no_cache && !stateful {
+        if !no_cache && !stateful && !diagnostic.as_ref().is_some_and(|p| p.selects(v)) {
             if let Some(hit) = proof_cache.proofs.get(&v.id) {
                 if hit.merkle_hex == merkle {
                     cached_hits += 1;
@@ -1684,6 +1698,9 @@ pub fn execute_verify(
         executed_runs += 1;
         let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
+        if let Some(plan) = diagnostic.as_mut() {
+            plan.baseline(v, exit_code, &raw_output, &traced_reads);
+        }
         let raw_bytes = raw_output.len();
         let missing = evidence::not_run(ws_root, v, exit_code, &raw_output);
         if exit_code != 0 || missing.is_some() {
@@ -1853,6 +1870,9 @@ pub fn execute_verify(
         false,
     );
     let ok = status.exit() == 0;
+    if let Some(plan) = diagnostic {
+        evidence.mutation = Some(plan.run(ws_root, &inspected, status, eff_timeout));
+    }
     Ok(VerifyReport {
         status,
         evidence,
@@ -1890,6 +1910,9 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
         ));
     } else {
         lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
+    }
+    if let Some(m) = &e.mutation {
+        lines.push(m.summary());
     }
     for review in e.transition_reviews.iter().take(3) {
         lines.push(format!("  {review}"));

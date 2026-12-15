@@ -60,7 +60,7 @@ USAGE:
 
 CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + REPO IMPACT REPLAY):
   muninn slice [TARGET] [--budget TOKENS] [--json]   5-layer causal slice (focal + types + callers + twins + verifiers)
-  muninn verify [FILES...] [--fast] [--json]         Affected-cone verification, Merkle cache & green-baseline diff
+  muninn verify [FILES...] [--fast|--mutate] [--json]   Verify affected work or probe one Node test with --mutate
   muninn contract [list|check|twin|invariant|export] Dual-layer declarative repo contracts & counterfactual immunity
   muninn impact [--commits N] [--html FILE.html]     Replay your repo's real commits to measure token & test savings
   muninn kernel [status|stop] [--json]               On-demand workspace micro-kernel (auto-exits to 0 MB after idle)

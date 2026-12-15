@@ -28,7 +28,7 @@ pub(super) fn local_edit(payload: &Value, ev: &NormalizedEvent) -> bool {
             .is_none_or(|s| !s.starts_with("Exit code:") || s == "Exit code: 0")
 }
 
-fn private(name: &str) -> bool {
+pub(crate) fn private(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     let name = lower.as_str();
     is_env_secret_file(name)

@@ -146,6 +146,7 @@ pub fn handle_verify(
     let mut as_json = false;
     let mut fast_only = false;
     let mut no_cache = false;
+    let mut mutate = false;
     let mut timeout_ms: Option<u64> = None;
     let mut log_id: Option<String> = None;
     let mut log_lines: Option<String> = None;
@@ -160,6 +161,10 @@ pub fn handle_verify(
             }
             "--fast" => {
                 fast_only = true;
+                i += 1;
+            }
+            "--mutate" => {
+                mutate = true;
                 i += 1;
             }
             "--no-cache" => {
@@ -193,7 +198,7 @@ pub fn handle_verify(
                 i += 2;
             }
             flag if flag.starts_with('-') => {
-                bail!("Unknown verify flag `{flag}`. Usage: muninn verify [FILES...] [--fast] [--no-cache] [--json]");
+                bail!("Unknown verify flag `{flag}`. Usage: muninn verify [FILES...] [--fast|--mutate] [--no-cache] [--json]");
             }
             file => {
                 targets.push(file.to_string());
@@ -202,6 +207,10 @@ pub fn handle_verify(
         }
     }
 
+    ensure!(
+        !mutate || (!fast_only && log_id.is_none() && log_lines.is_none()),
+        "--mutate requires live verification and cannot be combined with --fast or --log"
+    );
     if let Some(lid) = log_id {
         let r = repo.context("Saved verification logs require a Git worktree")?;
         let text = read_saved_log(&r.git_dir, &lid, log_lines.as_deref())
@@ -232,6 +241,7 @@ pub fn handle_verify(
         dirty_files,
         fast_only,
         no_cache,
+        mutate,
         timeout_ms,
     )?;
 

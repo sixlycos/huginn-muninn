@@ -8,6 +8,7 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 | --- | --- |
 | `muninn slice [TARGET] [--budget TOKENS] [--json]` | Return a 5-layer causal slice (focal implementation, cross-file boundary types, proven call sites, coupled twins, and minimal verifiers) within the token budget (default 1400) |
 | `muninn verify [FILES...] [--fast] [--no-cache] [--json]` | Run in-memory contract/caller checks and execute only affected test targets (tracing Rust crates and Python/Node dynamic file reads), reusing BLAKE3 Merkle proofs and diffing failures against green baselines |
+| `muninn verify TEST --mutate [--json]` | Check one passing Node test file with up to two extra diagnostic runs in temporary copies |
 | `muninn verify --log HANDLE [--lines START:END]` | Read lines from a saved local failure log without rerunning the test command |
 | `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local suggestions |
 | `muninn impact [--commits N] [--html NEW_FILE.html] [--json]` | Replay recent non-merge Git commits against the local causal graph and export an offline interactive HTML savings report |
@@ -26,6 +27,24 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 A directory or a changed production file requests impact analysis. A test file named directly requests evidence for that file. In JSON, `requested_tests` preserves that distinction. Read `incomplete_tests` for unfulfilled requests, `test_links` for file associations, `unmapped_files` for missing associations and `project_gaps` for unresolved project setup. `ok` reflects the exit status. Only a test result provides test evidence. `selected_verifiers` counts selected targets, which may share a process. `test_targets`, `typecheck_targets` and `other_checks` separate the kinds of results. A real failure takes priority over incomplete requests. Direct `muninn verify` children retain this distinction in batch JSON and receipts. Another program exiting 4 still counts as a failure.
 
 Where a Node project specifies test groups, loaders and ordering, Muninn narrows only understood file selection. An opaque setup, a separate database suite or a file outside those selectors may require the original project entry point. Review its prerequisites and authorization before running it. Keep your release checks. An exit of 0 alone does not establish business coverage.
+
+### Challenging a passing test
+
+Use `muninn verify path/to/file.test.ts --mutate --json` only when the project and test are trusted and safe to repeat. Choose one file selected by a direct `node --test` project command. The configured `--import tsx` loader and test concurrency are supported. Opaque scripts, custom setup, chained groups and multiple eligible files can leave the diagnostic skipped. Ordinary verification and hooks never enable it automatically. It cannot be combined with `--fast` or saved logs.
+
+The selected test runs fresh in normal verification. After a passing check, a control replay observes supported synchronous JavaScript and TypeScript module functions. A second replay challenges one observed connection, preferring a file under inspection and then the highest number of distinct matches. A connection requires at least two different prior outputs found as later inputs, matched by exact string value (4–2048 UTF-16 units) or object identity. Equal strings alone cannot establish causality. The diagnostic replaces nonempty array or string results on that connection with an empty value. Each replay has a 15-second ceiling or the shorter verifier timeout.
+
+The optional JSON `mutation` object reports the selected test, source locations when known, operation, distinct inputs, changed inputs, extra runs and elapsed milliseconds. Normal test status, exit code, proof cache and execution counts exclude diagnostic results.
+
+| Mutation status | What it means |
+| --- | --- |
+| `survived` | The changed result went undetected. Check whether that result matters to the contract. |
+| `caught` | The changed behavior triggered an assertion failure. This is evidence for one specific change. |
+| `no_flow` | No supported pair had enough observed inputs. |
+| `skipped` | The project check did not pass or there was no single supported target. |
+| `inconclusive` | A replay or transcript was incomplete, inconsistent or failed without clear assertion evidence. |
+
+The two fresh copies contain selected dependencies, concrete file reads and minimal package metadata. Type-only declarations may be omitted from source modules. External dependencies can still have side effects. See [trust boundaries](../SECURITY.md). Test code that reads its own source, needs an external service, relies on runtime state or produces unstable values may not replay faithfully.
 
 ### Previewing checks and reviewing locale changes
 

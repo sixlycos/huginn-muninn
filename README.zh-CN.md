@@ -120,6 +120,8 @@ muninn verify
 
 **核对数据能否读回。** 如果同一文件里的生成和解析逻辑原本一一对应，改动后字段错位或分隔符不一致，双鸦会给出[往返检查提示](docs/CLI.md#local-relationship-checks)。检查在本地完成，不执行项目代码。
 
+**检查测试有没有漏检。** 在可信项目中，可用 [`muninn verify path/to/file.test.js --mutate`](docs/CLI.md#challenging-a-passing-test) 在临时副本里额外运行同一个 Node 测试文件，最多两次。双鸦先观察数据在函数间如何传递，再将其中一条路径的非空结果改为空，检查断言是否能发现。普通验证和钩子不会主动重跑。
+
 **经验逐步积累。** 切片会指出可能需要核对的文案或共同修改过的文件。独立验证可增强提醒，反例会降低其优先级。`muninn contract export` 现在只供审阅。负责人逐项确认后才能用 `muninn contract twin ... --shared` 写入项目强制规则。
 
 ## 历史仓库离线实测

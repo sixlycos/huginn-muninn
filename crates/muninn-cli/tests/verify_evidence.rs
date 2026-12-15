@@ -717,3 +717,208 @@ fn round_trip_drift_in_preview_is_advisory_and_private() {
         "{note}"
     );
 }
+
+fn flow_project(assertion: &str) -> TempDir {
+    let d = fixture();
+    let root = d.path();
+    for (file, contents) in [
+        ("package.json", r#"{"type":"module","scripts":{"test":"node --test"}}"#),
+        ("writer.js", "export const serialize = (key) => 'private-sample-' + key;\n"),
+        ("reader.js", "export function decode(text) {\n  function local(){return text.split('-').at(-1)}\n  return [local()];\n}\n"),
+    ] {
+        fs::write(root.join(file), contents).unwrap();
+    }
+    fs::write(
+        root.join("pipe.test.js"),
+        format!(
+            r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {{ serialize }} from './writer.js';
+import {{ decode }} from './reader.js';
+test('round trip', () => {{
+  assert.deepEqual(decode('unrelated-example'), ['example']);
+  for(const key of ['one','two','three']) {{
+    const wire = serialize(key);
+    const result = decode(wire);
+    {assertion}
+  }}
+}});
+"#
+        ),
+    )
+    .unwrap();
+    d
+}
+
+#[test]
+fn mutation_replays_only_the_observed_flow_and_keeps_normal_proofs_separate() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(result.every(item => item === key));");
+    let p = d.path();
+    let reader = fs::read(p.join("reader.js")).unwrap();
+    let normal = check(p, &["pipe.test.js"], 0);
+    assert_eq!(normal["executed_runs"], 1);
+    assert!(normal.get("mutation").is_none());
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(a["status"], "passed");
+    assert_eq!(a["executed_runs"], 1);
+    let m = &a["mutation"];
+    assert_eq!(m["status"], "survived", "{a}");
+    assert_eq!(m["producer"], "writer.js:1");
+    assert_eq!(m["consumer"], "reader.js:1");
+    assert_eq!(m["changed_inputs"], 3);
+    assert_eq!(m["replays"], 2);
+    assert!(!a.to_string().contains("private-sample"));
+    assert_eq!(reader, fs::read(p.join("reader.js")).unwrap());
+    assert_eq!(check(p, &["pipe.test.js"], 0)["cached_hits"], 1);
+    let d = flow_project("assert.deepEqual(result,[key]);");
+    let b = check(d.path(), &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(b["status"], "passed");
+    assert_eq!(b["mutation"]["status"], "caught", "{b}");
+    assert!(b["learned_antibodies"].as_array().unwrap().is_empty());
+    assert_eq!(check(d.path(), &["pipe.test.js"], 0)["cached_hits"], 1);
+}
+
+#[test]
+fn mutation_requires_observation_and_a_passing_real_test() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(result.length);");
+    let p = d.path();
+    let file = p.join("pipe.test.js");
+    let s = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        s.replace("decode(wire)", "decode('constant-example')"),
+    )
+    .unwrap();
+    let v = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(v["mutation"]["status"], "no_flow", "{v}");
+    assert_eq!(v["mutation"]["replays"], 1);
+    fs::write(
+        file,
+        s.replace("assert.ok(result.length)", "assert.fail('real failure')"),
+    )
+    .unwrap();
+    let v = check(p, &["pipe.test.js", "--mutate"], 1);
+    assert_eq!(v["status"], "failed");
+    assert_eq!(v["mutation"]["replays"], 0);
+}
+
+#[test]
+fn mutation_treats_object_identity_and_string_results_independently_of_names() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.equal(typeof result,'string');");
+    let p = d.path();
+    fs::write(
+        p.join("writer.js"),
+        "export function issue(x){return {id:x};}",
+    )
+    .unwrap();
+    fs::write(
+        p.join("reader.js"),
+        "export const display = o => String(o.id);",
+    )
+    .unwrap();
+    fs::write(
+        p.join("pipe.test.js"),
+        r#"import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {issue} from './writer.js';
+import {display} from './reader.js';
+import fs from 'node:fs';
+test('view',()=>{
+  fs.appendFileSync('only-once.txt','run');
+  for(const id of [42, 51]) {
+    const packet=issue(id);
+    assert.equal(display({...packet}),String(id));
+    assert.equal(typeof display(packet),'string');
+  }
+});"#,
+    )
+    .unwrap();
+    let a = check(p, &["writer.js", "--mutate"], 0);
+    assert_eq!(a["mutation"]["status"], "survived", "{a}");
+    assert_eq!(a["mutation"]["operation"], "empty_string");
+    assert_eq!(a["mutation"]["changed_inputs"], 2);
+    assert_eq!(fs::read_to_string(p.join("only-once.txt")).unwrap(), "run");
+}
+
+#[test]
+fn mutation_never_counts_a_crash_or_unstable_sample_as_test_detection() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.equal(result[0].toUpperCase(),key.toUpperCase());");
+    let p = d.path();
+    let a = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(a["mutation"]["status"], "inconclusive", "{a}");
+    assert_eq!(a["mutation"]["replays"], 2);
+    let d = flow_project("assert.ok(Array.isArray(result));");
+    let p = d.path();
+    fs::write(
+        p.join("writer.js"),
+        "export const serialize = x => process.cwd() + '/' + x;",
+    )
+    .unwrap();
+    let b = check(p, &["--mutate", "pipe.test.js"], 0);
+    assert_eq!(b["mutation"]["status"], "inconclusive", "{b}");
+    assert_eq!(b["mutation"]["replays"], 2);
+}
+
+#[test]
+fn mutation_rejects_a_shared_spelling_or_one_repeated_sample() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(Array.isArray(result));");
+    let p = d.path();
+    let path = p.join("pipe.test.js");
+    let old = fs::read_to_string(&path).unwrap();
+    fs::write(&path, old.replace("'two','three'", "'one','one'")).unwrap();
+    let v = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(v["mutation"]["status"], "no_flow");
+    fs::write(
+        p.join("writer.js"),
+        "export const serialize = x => 'same-'+x; export const echo = x => 'same-'+x;",
+    )
+    .unwrap();
+    fs::write(
+        &path,
+        old.replace("{ serialize }", "{ serialize,echo }")
+            .replace("const wire", "echo(key); const wire"),
+    )
+    .unwrap();
+    let v = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(v["mutation"]["status"], "no_flow");
+    assert_eq!(v["mutation"]["replays"], 1);
+}
+
+#[test]
+fn mutation_is_never_a_preview_or_a_substitute_for_a_missing_test() {
+    let d = fixture();
+    let p = d.path();
+    let invalid = Command::new(BIN)
+        .args(["verify", "--fast", "--mutate"])
+        .current_dir(p)
+        .env("MUNINN_HOME", p.join(".git/home"))
+        .env("MUNINN_LEARN", "off")
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    let invalid = check(p, &["does-not-exist.test.js", "--mutate"], 1);
+    assert_eq!(invalid["mutation"]["replays"], 0);
+    fs::write(
+        p.join("ui.test.js"),
+        "describe('needs a runner', () => {});",
+    )
+    .unwrap();
+    let v = check(p, &["ui.test.js", "--mutate"], 4);
+    assert_eq!(v["status"], "incomplete");
+    assert_eq!(v["mutation"]["replays"], 0);
+}

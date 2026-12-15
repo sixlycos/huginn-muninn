@@ -46,6 +46,8 @@ pub enum Receipt {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Evidence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mutation: Option<mutation::Report>,
     /// An execution plan, never a result. Counts and proofs stay untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreflightPreview>,
