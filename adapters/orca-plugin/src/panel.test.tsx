@@ -6,7 +6,7 @@ const CLEAN_STATUS: WorktreeStatusPayload = {
   ok: true,
   seq: 1,
   schema_version: 1,
-  version: '4.0.0',
+  version: '0.5.0',
   updated_at: 1765450000,
   workspace_path: '/workspace/demo-repo',
   is_git_repo: true,

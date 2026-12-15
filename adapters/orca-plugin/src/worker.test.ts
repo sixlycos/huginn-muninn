@@ -51,7 +51,7 @@ test('fetchWorktreeStatus degrades cleanly when muninn binary is missing', async
 test('fetchWorktreeStatus parses real muninn status --json output with external changes', async () => {
   const raw = JSON.stringify({
     schema_version: 1,
-    version: '4.0.0',
+    version: '0.5.0',
     updated_at: 1765450050,
     workspace_path: '/workspace/demo',
     is_git_repo: true,
