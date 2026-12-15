@@ -336,3 +336,61 @@ fn an_empty_runner_file_is_not_a_silent_assertion_script() {
     .unwrap();
     assert_eq!(check(root, &["blank.test.mjs"], 0)["status"], "passed");
 }
+
+#[test]
+fn preflight_previews_the_real_plan_without_running_or_claiming_tests() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("price.mjs"), "export const price=7;").unwrap();
+    fs::write(root.join("tax.mjs"), "export const tax=3;").unwrap();
+    fs::write(root.join("price.test.mjs"),
+      "import {price} from './price.mjs'; import {writeFileSync} from 'node:fs'; import test from 'node:test'; test('price',()=>writeFileSync('ran',String(price)));").unwrap();
+    fs::write(root.join("tax.test.mjs"),
+      "import {tax} from './tax.mjs'; import test from 'node:test'; test('tax',()=>{throw Error(tax)});").unwrap();
+
+    let preview = check(root, &["--fast", "price.mjs"], 0);
+    assert_eq!(preview["status"], "preflight_only");
+    assert_eq!(
+        preview["preview"]["tests"],
+        serde_json::json!(["price.test.mjs"])
+    );
+    assert_eq!(
+        preview["test_links"]["price.mjs"],
+        preview["preview"]["tests"]
+    );
+    for k in [
+        "executed_runs",
+        "cached_hits",
+        "selected_verifiers",
+        "test_targets",
+    ] {
+        assert_eq!(preview[k], 0);
+    }
+    assert_eq!(preview["outcomes"], serde_json::json!([]));
+    let msg = run(root, &["verify", "--fast", "price.mjs"], 0);
+    assert!(
+        msg.contains("price.test.mjs") && !msg.contains("tax.test.mjs") && !msg.contains("PASS"),
+        "{msg}"
+    );
+    assert_eq!(
+        check(root, &["--fast", "price.test.mjs"], 4)["status"],
+        "incomplete"
+    );
+    assert!(!root.join("ran").exists());
+
+    let actual = check(root, &["price.mjs"], 0);
+    assert_eq!(actual["test_links"], preview["test_links"]);
+    assert!(actual.get("preview").is_none());
+    assert_eq!(actual["executed_runs"], 1);
+    assert_eq!(fs::read_to_string(root.join("ran")).unwrap(), "7");
+    assert_eq!(check(root, &["--fast", "price.mjs"], 0)["cached_hits"], 0);
+    assert_eq!(check(root, &["price.mjs"], 0)["cached_hits"], 1);
+}

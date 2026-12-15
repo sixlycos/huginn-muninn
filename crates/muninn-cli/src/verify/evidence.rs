@@ -33,6 +33,9 @@ pub struct MissingTest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Evidence {
+    /// An execution plan, never a result. Counts and proofs stay untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<PreflightPreview>,
     pub requested_tests: BTreeSet<String>,
     pub incomplete_tests: Vec<MissingTest>,
     pub unmapped_files: Vec<String>,
@@ -41,6 +44,74 @@ pub struct Evidence {
     pub typecheck_targets: usize,
     pub other_checks: usize,
     pub test_links: BTreeMap<String, BTreeSet<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PreflightPreview {
+    pub tests: Vec<String>,
+    pub typechecks: Vec<String>,
+    pub other_checks: Vec<String>,
+}
+
+impl PreflightPreview {
+    pub fn from_plan(graph: &CausalWorkspaceGraph, verifiers: &[AffectedVerifier]) -> Self {
+        let mut plan = Self::default();
+        for v in verifiers {
+            if test_kind(v) {
+                let paths = targets(v, graph);
+                if paths.is_empty() {
+                    plan.tests.extend(v.display_target_labels());
+                } else {
+                    plan.tests.extend(paths);
+                }
+            } else if is_typecheck_verifier(v) {
+                plan.typechecks.push(v.id.clone());
+            } else {
+                plan.other_checks.push(v.id.clone());
+            }
+        }
+        plan
+    }
+
+    pub fn summary(&self, inspected: &[String]) -> String {
+        if self.tests.is_empty() && self.typechecks.is_empty() && self.other_checks.is_empty() {
+            return "no matching checks in the plan".into();
+        }
+        let mut summary = format!(
+            "planned: {} test target(s), {} typecheck(s), {} other check(s)",
+            self.tests.len(),
+            self.typechecks.len(),
+            self.other_checks.len()
+        );
+        // Prefer the matching basename for display without disturbing project order.
+        let mut names = self.tests.iter().collect::<Vec<_>>();
+        if names.len() > 3 {
+            let stems: BTreeSet<_> = inspected
+                .iter()
+                .filter_map(|s| Path::new(s).file_stem())
+                .collect();
+            names.sort_by_key(|s| {
+                let stem = Path::new(s).file_stem().unwrap_or_default();
+                let bare = Path::new(stem).file_stem().unwrap_or_default();
+                !stems.contains(stem) && !stems.contains(bare)
+            });
+        }
+        for name in names.iter().take(3) {
+            let mut text: String = name
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(100)
+                .collect();
+            if text.len() < name.len() {
+                text.push('…');
+            }
+            summary.push_str(&format!(" · {text}"));
+        }
+        if names.len() > 3 {
+            summary.push_str(" · more in --json");
+        }
+        summary
+    }
 }
 
 pub fn named_test(path: &str) -> bool {

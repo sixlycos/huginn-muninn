@@ -1511,28 +1511,6 @@ pub fn execute_verify(
     // Estimate total workspace verifier targets (so report shows honest causal cone reduction!)
     let total_ws_verifiers = graph.total_verifier_targets_count(ws_root);
 
-    if fast_in_memory_only {
-        let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
-        evidence.finish(graph, &[], &[], true);
-        let status = evidence.status(has_blocking_contract || !caller_breaks.is_empty(), true);
-        let ok = status.exit() == 0;
-        return Ok(VerifyReport {
-            status,
-            evidence,
-            ok,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            inspected_files: inspected,
-            total_workspace_verifiers_est: total_ws_verifiers,
-            selected_verifiers: 0,
-            cached_hits: 0,
-            executed_runs: 0,
-            caller_breaks,
-            contract_findings,
-            learned_antibodies: Vec::new(),
-            outcomes: Vec::new(),
-        });
-    }
-
     let mut verifiers = if clean_tree_fallback_all {
         graph.all_workspace_verifiers(ws_root)
     } else {
@@ -1593,6 +1571,28 @@ pub fn execute_verify(
             declared_links.get(path).unwrap_or(&no_links),
         );
     }
+    if fast_in_memory_only {
+        evidence.preview = Some(evidence::PreflightPreview::from_plan(graph, &verifiers));
+        evidence.finish(graph, &[], &[], true);
+        let status = evidence.status(has_blocking_contract || !caller_breaks.is_empty(), true);
+        let ok = status.exit() == 0;
+        return Ok(VerifyReport {
+            status,
+            evidence,
+            ok,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            inspected_files: inspected,
+            total_workspace_verifiers_est: total_ws_verifiers,
+            selected_verifiers: 0,
+            cached_hits: 0,
+            executed_runs: 0,
+            caller_breaks,
+            contract_findings,
+            learned_antibodies: Vec::new(),
+            outcomes: Vec::new(),
+        });
+    }
+
     let mut proof_cache = repo
         .map(|r| VerifyProofCache::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
@@ -1866,7 +1866,15 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
         Status::NoTests => "No linked tests",
         Status::ChecksOnly => "Checks only",
     };
-    lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
+    if let Some(preview) = &e.preview {
+        lines.push(format!(
+            "{title} · {}ms · no tests run (--fast) · {}",
+            rep.elapsed_ms,
+            preview.summary(&rep.inspected_files)
+        ));
+    } else {
+        lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
+    }
     for item in &e.incomplete_tests {
         lines.push(format!("  ! incomplete: {} — {}", item.path, item.reason));
     }
