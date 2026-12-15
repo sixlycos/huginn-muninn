@@ -432,6 +432,12 @@ impl DynamicFootprintStore {
         let mut refined = BTreeSet::new();
         let mut ast_queue = VecDeque::new();
 
+        if verifier.kind == VerifierKind::NodeTestFiles {
+            // A trace can miss a preload or a configured test group input. Keep the
+            // project entry's static inputs alongside the observed runtime reads.
+            refined.extend(verifier.cone_files.iter().cloned());
+        }
+
         for tf in &entry.traced_files {
             if refined.insert(tf.clone()) && graph.files.contains_key(tf) {
                 ast_queue.push_back(tf.clone());

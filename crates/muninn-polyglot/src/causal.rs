@@ -144,6 +144,10 @@ pub struct AffectedVerifier {
 }
 
 impl AffectedVerifier {
+    pub fn is_grouped_node_test(&self) -> bool {
+        self.id.starts_with("node.groups:")
+    }
+
     /// Honest individual target count represented by this verifier invocation
     /// (e.g. a batched `NodeTestFiles` or `PytestFiles` command running 6 test modules counts as 6 targets).
     pub fn target_unit_count(&self) -> usize {
@@ -346,6 +350,9 @@ pub const PY_UNIVERSAL_TEST_RUNNER: &str = concat!(
 );
 
 pub fn format_verifier_command_display(v: &AffectedVerifier) -> String {
+    if v.is_grouped_node_test() {
+        return "configured Node test groups".to_string();
+    }
     if v.args.is_empty() {
         return v.program.clone();
     }
@@ -384,7 +391,7 @@ fn short_ast_hash(text: &str) -> String {
     hex.as_str()[..16].to_string()
 }
 
-fn is_test_rel_path(rel: &str) -> bool {
+pub fn is_test_rel_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
     let base = lower.rsplit('/').next().unwrap_or(&lower);
     let stem = base.rsplit_once('.').map_or(base, |(s, _)| s);
@@ -392,6 +399,7 @@ fn is_test_rel_path(rel: &str) -> bool {
         || lower.contains("/tests/")
         || lower.starts_with("test/")
         || lower.contains("/test/")
+        || lower.starts_with("__tests__/")
         || lower.contains("/__tests__/")
         || base.starts_with("test_")
         || base.starts_with("test-")
@@ -401,100 +409,200 @@ fn is_test_rel_path(rel: &str) -> bool {
         || base.contains(".spec.")
 }
 
-fn detect_standalone_test_kind(rel: &str, raw_source: &str) -> Option<StandaloneTestKind> {
-    let lower = rel.to_ascii_lowercase();
-    // Never execute static web frontend files under public/static/assets as CLI test runners!
-    if lower.starts_with("public/")
-        || lower.contains("/public/")
-        || lower.starts_with("static/")
-        || lower.contains("/static/")
-        || lower.starts_with("assets/")
-        || lower.contains("/assets/")
-    {
-        return None;
-    }
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    let (stem, ext) = base.rsplit_once('.')?;
-    let is_named_test = base.starts_with("test_")
-        || base.starts_with("test-")
-        || stem.ends_with("_test")
-        || stem.ends_with("-test")
-        || base.contains(".test.")
-        || base.contains(".spec.");
-    if !is_named_test {
-        return None;
-    }
-    match ext {
-        "mjs" | "js" | "cjs" => {
-            static EXT_RUNNER_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r#"['"](?:@?vitest(?:/[^'"]*)?|jest(?:/[^'"]*)?|@jest/[^'"]+|@playwright/[^'"]+|playwright(?:-[^'"]+|/[^'"]*)?|mocha(?:/[^'"]*)?|cypress(?:/[^'"]*)?|ava(?:/[^'"]*)?|tape(?:/[^'"]*)?)['"]"#,
-                )
-                .unwrap()
-            });
-            static GLOBAL_DSL_RE: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new(r"\b(?:describe|it|cy)\s*\(").unwrap());
-            static CUSTOM_DSL_DEF_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"\b(?:function|const|let|var)\s+(?:describe|it)\b").unwrap()
-            });
-            static NODE_SELF_TEST_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r#"(?:node:assert|node:test|['"]assert(?:/strict)?['"]|\bassert\s*[.(]|\bconsole\.assert\s*\(|\bprocess\.exit(?:Code)?\b)"#,
-                )
-                .unwrap()
-            });
-            if EXT_RUNNER_RE.is_match(raw_source) {
-                return None;
-            }
-            if !raw_source.contains("node:test")
-                && GLOBAL_DSL_RE.is_match(raw_source)
-                && !CUSTOM_DSL_DEF_RE.is_match(raw_source)
-            {
-                return None;
-            }
-            if !NODE_SELF_TEST_SIGNAL_RE.is_match(raw_source) {
-                return None;
-            }
-            Some(StandaloneTestKind::Node)
-        }
-        "py" if base != "conftest.py" && base != "__init__.py" => {
-            static PY_TEST_SIGNAL_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r#"(?:\b(?:async\s+)?def\s+test_|\bTestCase\b|\bimport\s+unittest\b|\bimport\s+pytest\b|\bfrom\s+pytest\b|__name__\s*==\s*['"]__main__['"])"#,
-                )
-                .unwrap()
-            });
-            if !PY_TEST_SIGNAL_RE.is_match(raw_source) {
-                return None;
-            }
-            static PYTEST_IMPORT_RE: LazyLock<Regex> =
-                LazyLock::new(|| Regex::new(r"\b(?:import\s+pytest|from\s+pytest)\b").unwrap());
-            Some(StandaloneTestKind::Python {
-                uses_pytest: PYTEST_IMPORT_RE.is_match(raw_source),
-            })
-        }
-        _ => None,
-    }
+fn is_static_asset_path(rel: &str) -> bool {
+    let (dirs, _) = rel.rsplit_once('/').unwrap_or(("", rel));
+    dirs.split('/').any(|d| {
+        ["public", "static", "assets"]
+            .iter()
+            .any(|name| d.eq_ignore_ascii_case(name))
+    })
 }
 
-fn detect_e2e_browser_runner(rel: &str, raw_source: &str) -> bool {
+fn is_e2e_browser_path(rel: &str) -> bool {
     let lower = rel.to_ascii_lowercase();
-    if lower.contains("/browser/")
-        || lower.starts_with("browser/")
-        || lower.contains("/e2e/")
-        || lower.starts_with("e2e/")
+    lower
+        .split('/')
+        .any(|part| matches!(part, "browser" | "e2e"))
         || lower.contains("playwright")
         || lower.contains("cypress")
-    {
-        return true;
+}
+
+fn is_named_test_file(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
+    let stem = base
+        .rsplit_once('.')
+        .map_or(base.as_str(), |(stem, _)| stem);
+    is_test_rel_path(&base) || matches!(stem, "test" | "spec")
+}
+
+fn test_syntax_signals(
+    rel: &str,
+    lang: BuiltinLang,
+    root: Node<'_>,
+    code: &str,
+) -> (bool, Option<StandaloneTestKind>) {
+    let browser_path = is_e2e_browser_path(rel);
+    let named_test = is_named_test_file(rel);
+    let test_path = is_test_rel_path(rel);
+    let can_run_standalone = named_test && !is_static_asset_path(rel) && !root.has_error();
+    let mut browser_test = browser_path;
+    let mut standalone_test = None;
+    let mut local_runner_signal = false;
+    match lang {
+        BuiltinLang::JavaScript | BuiltinLang::TypeScript | BuiltinLang::Tsx
+            if test_path || named_test =>
+        {
+            let mut builtin_runner = false;
+            let mut external_runner = false;
+            let mut calls = BTreeSet::new();
+            let mut local_bindings = BTreeSet::new();
+            let mut queue = vec![root];
+            while let Some(node) = queue.pop() {
+                let text = |n: Node<'_>| &code[n.byte_range()];
+                let module = match node.kind() {
+                    "import_statement" | "export_statement" => node
+                        .child_by_field_name("source")
+                        .and_then(|n| js_string_literal(n, code)),
+                    "call_expression" => {
+                        let callee = node.child_by_field_name("function").map(text).unwrap_or("");
+                        if let Some(dsl) = callee
+                            .split('.')
+                            .next()
+                            .filter(|name| matches!(*name, "it" | "describe" | "test" | "cy"))
+                        {
+                            calls.insert(dsl);
+                        }
+                        local_runner_signal |= matches!(callee, "assert" | "console.assert")
+                            || callee.starts_with("assert.");
+                        if matches!(callee, "require" | "import") {
+                            node.child_by_field_name("arguments")
+                                .filter(|args| args.named_child_count() == 1)
+                                .and_then(|args| args.named_child(0))
+                                .and_then(|arg| js_string_literal(arg, code))
+                        } else {
+                            None
+                        }
+                    }
+                    "function_declaration" | "variable_declarator" => {
+                        if let Some(name) = node
+                            .child_by_field_name("name")
+                            .filter(|n| n.kind() == "identifier")
+                        {
+                            local_bindings.insert(text(name));
+                        }
+                        None
+                    }
+                    "member_expression" => {
+                        local_runner_signal |=
+                            matches!(text(node), "process.exit" | "process.exitCode");
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(module) = module {
+                    let mut parts = module.split('/');
+                    let first = parts.next().unwrap_or("");
+                    let browser_framework = matches!(
+                        first,
+                        "@playwright" | "playwright" | "cypress" | "puppeteer" | "puppeteer-core"
+                    ) || first.starts_with("playwright-")
+                        || matches!(module, "@vitest/browser" | "vitest/browser");
+                    browser_test |= browser_framework;
+                    external_runner |= browser_framework
+                        || matches!(
+                            first,
+                            "vitest" | "@vitest" | "jest" | "@jest" | "mocha" | "ava" | "tape"
+                        );
+                    builtin_runner |= module == "node:test";
+                    local_runner_signal |= matches!(
+                        module,
+                        "node:assert" | "node:assert/strict" | "assert" | "assert/strict"
+                    );
+                }
+                queue.extend(node.named_children(&mut node.walk()));
+            }
+            let unbound_runner = calls.iter().any(|name| !local_bindings.contains(name));
+            if can_run_standalone
+                && lang == BuiltinLang::JavaScript
+                && !browser_test
+                && !external_runner
+                && (builtin_runner || (!unbound_runner && local_runner_signal))
+            {
+                standalone_test = Some(StandaloneTestKind::Node);
+            }
+        }
+        BuiltinLang::Python if can_run_standalone => {
+            let mut uses_pytest = false;
+            let mut queue = vec![root];
+            while let Some(node) = queue.pop() {
+                let text = |n: Node<'_>| &code[n.byte_range()];
+                match node.kind() {
+                    "function_definition" => {
+                        local_runner_signal |= node
+                            .child_by_field_name("name")
+                            .is_some_and(|n| text(n).starts_with("test_"));
+                    }
+                    "import_statement" | "import_from_statement" => {
+                        let mut cursor = node.walk();
+                        for module in node.named_children(&mut cursor).filter_map(|child| {
+                            match child.kind() {
+                                "dotted_name"
+                                    if node.kind() == "import_statement"
+                                        || Some(child)
+                                            == node.child_by_field_name("module_name") =>
+                                {
+                                    Some(child)
+                                }
+                                "aliased_import" if node.kind() == "import_statement" => {
+                                    child.child_by_field_name("name")
+                                }
+                                _ => None,
+                            }
+                        }) {
+                            let first = text(module).split('.').next().unwrap_or("");
+                            uses_pytest |= first == "pytest";
+                            local_runner_signal |= matches!(first, "pytest" | "unittest");
+                        }
+                    }
+                    "class_definition" => {
+                        if let Some(bases) = node.child_by_field_name("superclasses") {
+                            for base in bases.named_children(&mut bases.walk()) {
+                                local_runner_signal |=
+                                    matches!(text(base), "TestCase" | "unittest.TestCase");
+                            }
+                        }
+                    }
+                    "comparison_operator" => {
+                        local_runner_signal |= node.child_count() == 3
+                            && node
+                                .child(0)
+                                .is_some_and(|n| n.kind() == "identifier" && text(n) == "__name__")
+                            && node.child(1).is_some_and(|n| n.kind() == "==")
+                            && node.child(2).is_some_and(|n| {
+                                n.kind() == "string"
+                                    && matches!(text(n), "'__main__'" | "\"__main__\"")
+                            });
+                    }
+                    _ => {}
+                }
+                queue.extend(node.named_children(&mut node.walk()));
+            }
+            if local_runner_signal {
+                standalone_test = Some(StandaloneTestKind::Python { uses_pytest });
+            }
+        }
+        _ => {}
     }
-    static E2E_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r#"['"](?:@playwright/[^'"]+|playwright(?:-[^'"]+|/[^'"]*)?|cypress(?:/[^'"]*)?|puppeteer(?:-core)?)['"]"#,
-        )
-        .unwrap()
-    });
-    E2E_RE.is_match(raw_source)
+    (browser_test, standalone_test)
+}
+
+fn js_string_literal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if node.kind() != "string" || node.has_error() {
+        return None;
+    }
+    let text = &source[node.byte_range()];
+    let delimiter = text.as_bytes().first().copied()? as char;
+    text.strip_prefix(delimiter)?.strip_suffix(delimiter)
 }
 
 fn is_js_ts_rel_path(rel: &str) -> bool {
@@ -534,96 +642,322 @@ fn is_node_manifest_rel_path(rel: &str) -> bool {
         || base.starts_with("cloudflare.config.")
 }
 
-fn find_local_node_bin(ws_root: &Path, zone_dir: &Path, tool: &str) -> Option<String> {
-    let bin_name = if cfg!(windows) {
-        format!("{tool}.cmd")
-    } else {
-        tool.to_string()
-    };
-    if zone_dir.join("node_modules/.bin").join(&bin_name).is_file() {
-        return Some(if cfg!(windows) {
-            format!(".\\node_modules\\.bin\\{bin_name}")
-        } else {
-            format!("./node_modules/.bin/{bin_name}")
-        });
-    }
-    let root_p = ws_root.join("node_modules/.bin").join(&bin_name);
-    if root_p.is_file() {
-        return Some(root_p.to_string_lossy().into_owned());
-    }
-    None
+#[derive(Debug)]
+struct NodeSuite {
+    name: String,
+    program: String,
+    args: Vec<String>,
+    selectors: Vec<NodeSelector>,
+    input_files: Vec<String>,
 }
 
-fn detect_node_per_file_runner(
-    ws_root: &Path,
-    zone_dir: &Path,
-) -> Option<(String, String, Vec<String>)> {
-    let pkg_path = zone_dir.join("package.json");
-    let raw = fs::read_to_string(pkg_path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    let scripts_obj = val.get("scripts").and_then(serde_json::Value::as_object);
+#[derive(Debug)]
+enum NodeSelector {
+    Literal(String),
+    Glob(Regex),
+}
 
-    let mut unit_scripts = String::new();
-    if let Some(map) = scripts_obj {
-        for (k, v) in map {
-            let kl = k.to_ascii_lowercase();
-            if (kl == "test" || kl.starts_with("test:"))
-                && !kl.contains("browser")
-                && !kl.contains("e2e")
-                && !kl.contains("playwright")
-                && !kl.contains("cypress")
-                && !kl.contains("load")
-                && !kl.contains("k6")
-            {
-                if let Some(s) = v.as_str() {
-                    unit_scripts.push_str(s);
-                    unit_scripts.push('\n');
-                }
+impl NodeSelector {
+    fn is_match(&self, rel: &str) -> bool {
+        match self {
+            Self::Literal(path) => path == rel,
+            Self::Glob(pattern) => {
+                !rel.split('/').any(|part| part.starts_with('.')) && pattern.is_match(rel)
             }
         }
     }
-    let has_dep = |dep: &str| {
-        val.get("devDependencies")
-            .and_then(|d| d.get(dep))
-            .is_some()
-            || val.get("dependencies").and_then(|d| d.get(dep)).is_some()
+}
+
+impl NodeSuite {
+    fn includes(&self, rel: &str) -> bool {
+        if !self.selectors.is_empty() {
+            return self.selectors.iter().any(|pattern| pattern.is_match(rel));
+        }
+        let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+        let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+        matches!(ext, "js" | "mjs" | "cjs")
+            && !file.starts_with('.')
+            && !dir.split('/').any(|part| part.starts_with('.'))
+            && (dir.split('/').any(|part| part == "test")
+                || stem == "test"
+                || stem.starts_with("test-")
+                || [".test", "-test", "_test"]
+                    .iter()
+                    .any(|suffix| stem.ends_with(suffix)))
+    }
+}
+
+#[derive(Default)]
+struct NodeProjectTests {
+    suites: Vec<NodeSuite>,
+    isolated: Vec<NodeSuite>,
+    opaque_entry: bool,
+    standalone_entry: Option<String>,
+}
+
+const NODE_TEST_CHAIN: &str = r#"
+const { spawn } = require('node:child_process');
+const runs = JSON.parse(process.argv[1]);
+
+async function run(program, args) {
+  const child = spawn(program, args, { stdio: ['ignore', 'pipe', 'inherit'] });
+  let tail = '';
+  child.stdout.on('data', chunk => {
+    tail = (tail + chunk.toString()).slice(-16384);
+    process.stdout.write(chunk);
+  });
+  return new Promise(resolve => {
+    child.on('error', error => {
+      console.error(error);
+      resolve(1);
+    });
+    child.on('close', code => {
+      if (code === 0 && !/^# pass [1-9][0-9]*\r?$/m.test(tail)) {
+        console.error('Node test group did not report any passing tests');
+        resolve(1);
+      } else {
+        resolve(code ?? 1);
+      }
+    });
+  });
+}
+
+(async () => {
+  for (const [index, [program, args]] of runs.entries()) {
+    const group = `[muninn-node-group ${index + 1}/${runs.length}]`;
+    console.log(`${group} started`);
+    const status = await run(program, args);
+    console.log(`${group} ${status === 0 ? 'passed' : 'failed'}`);
+    if (status !== 0) {
+      process.exitCode = status;
+      return;
+    }
+  }
+})();
+"#;
+
+fn requires_explicit_node_suite(name: &str) -> bool {
+    name.split([':', '-', '_']).any(|part| {
+        matches!(
+            part,
+            "db" | "database"
+                | "integration"
+                | "e2e"
+                | "browser"
+                | "playwright"
+                | "cypress"
+                | "load"
+                | "k6"
+        )
+    })
+}
+
+fn node_selector(token: &str) -> Option<NodeSelector> {
+    let quoted = token.starts_with('\'');
+    let token = if quoted {
+        token.strip_prefix('\'')?.strip_suffix('\'')?
+    } else {
+        token
     };
-
-    if (unit_scripts.contains("--import tsx") || unit_scripts.contains("tsx --test"))
-        && unit_scripts.contains("--test")
-        && (zone_dir.join("node_modules/tsx").exists()
-            || ws_root.join("node_modules/tsx").exists()
-            || has_dep("tsx"))
-        && executable_on_path("node")
+    let rel = token.trim_start_matches("./");
+    if rel.is_empty()
+        || rel.starts_with(['/', '-'])
+        || rel.split('/').any(|part| part == ".." || part.is_empty())
     {
-        return Some((
-            "tsx".to_string(),
-            "node".to_string(),
-            vec!["--import".into(), "tsx".into(), "--test".into()],
-        ));
+        return None;
     }
+    if rel
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+    {
+        return Some(NodeSelector::Literal(rel.to_string()));
+    }
+    let mut pattern = String::from("^");
+    let mut rest = rel;
+    while let Some(c) = rest.chars().next() {
+        if rest.starts_with("[[]") || rest.starts_with("[]]") {
+            pattern.push_str(if rest.starts_with("[[]") {
+                "\\["
+            } else {
+                "\\]"
+            });
+            rest = &rest[3..];
+            continue;
+        }
+        match c {
+            '*' if !quoted && !rest.starts_with("**") => pattern.push_str("[^/]*"),
+            '[' | ']' if quoted => pattern.push_str(&regex::escape(&c.to_string())),
+            c if c.is_ascii_alphanumeric() || "/_-.".contains(c) => {
+                pattern.push_str(&regex::escape(&c.to_string()));
+            }
+            _ => return None,
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    pattern.push('$');
+    Regex::new(&pattern).ok().map(NodeSelector::Glob)
+}
 
-    if unit_scripts.contains("vitest") || (has_dep("vitest") && !unit_scripts.is_empty()) {
-        if let Some(bin) = find_local_node_bin(ws_root, zone_dir, "vitest") {
-            return Some(("vitest".to_string(), bin, vec!["run".into()]));
+fn parse_node_suite(zone_dir: &Path, name: &str, script: &str) -> Option<NodeSuite> {
+    if script.contains(['\n', '\r']) {
+        return None;
+    }
+    let words: Vec<&str> = script.split_ascii_whitespace().collect();
+    let (program, words) = words.split_first()?;
+    if !matches!(*program, "node" | "tsx") {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut input_files = Vec::new();
+    let mut test = false;
+    let mut rest = words;
+    while let Some((arg, tail)) = rest.split_first() {
+        let word = *arg;
+        if word == "--test" && !test {
+            test = true;
+        } else if matches!(
+            word,
+            "--import" | "--require" | "-r" | "--loader" | "--experimental-loader"
+        ) || word == "--test-concurrency"
+        {
+            let (value, after) = tail.split_first()?;
+            if word == "--test-concurrency" {
+                value.parse::<u16>().ok().filter(|n| *n > 0)?;
+            } else if matches!(
+                *value,
+                "tsx" | "tsx/esm" | "tsx/cjs" | "ts-node/register" | "ts-node/esm"
+            ) {
+                // Preserve the configured package loader.
+            } else {
+                let rel = value.strip_prefix("./")?;
+                if rel.contains(['*', '[', ']']) || !zone_dir.join(rel).is_file() {
+                    return None;
+                }
+                node_selector(rel)?;
+                input_files.push(rel.to_string());
+            }
+            args.push(word.to_string());
+            args.push(value.to_string());
+            rest = after;
+            continue;
+        } else if let Some(value) = word.strip_prefix("--test-concurrency=") {
+            value.parse::<u16>().ok().filter(|n| *n > 0)?;
+        } else {
+            break;
+        }
+        args.push(word.to_string());
+        rest = tail;
+    }
+    if !test {
+        return None;
+    }
+    let rest = rest.strip_prefix(&["--"]).unwrap_or(rest);
+    let selectors = rest
+        .iter()
+        .map(|token| node_selector(token))
+        .collect::<Option<Vec<_>>>()?;
+    Some(NodeSuite {
+        name: name.to_string(),
+        program: program.to_string(),
+        args,
+        selectors,
+        input_files,
+    })
+}
+
+fn node_project_tests(zone_dir: &Path) -> NodeProjectTests {
+    let scripts = fs::read_to_string(zone_dir.join("package.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|doc| doc.get("scripts")?.as_object().cloned())
+        .unwrap_or_default();
+    let mut plan = NodeProjectTests::default();
+    for (name, body) in &scripts {
+        if name.starts_with("test:") && requires_explicit_node_suite(name) {
+            if let Some(suite) = body
+                .as_str()
+                .and_then(|script| parse_node_suite(zone_dir, name, script))
+            {
+                plan.isolated.push(suite);
+            }
         }
     }
 
-    if unit_scripts.contains("jest") || (has_dep("jest") && !unit_scripts.is_empty()) {
-        if let Some(bin) = find_local_node_bin(ws_root, zone_dir, "jest") {
-            return Some(("jest".to_string(), bin, vec!["--runTestsByPath".into()]));
+    let Some(entry) = scripts.get("test").and_then(serde_json::Value::as_str) else {
+        return plan;
+    };
+    if entry.trim().is_empty() || entry.contains("no test specified") {
+        return plan;
+    }
+    let has_lifecycle = |name| {
+        scripts.contains_key(&format!("pre{name}")) || scripts.contains_key(&format!("post{name}"))
+    };
+    if let ["node", rel] = entry
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        let rel = rel.trim_start_matches("./");
+        if !has_lifecycle("test")
+            && !is_static_asset_path(rel)
+            && !is_e2e_browser_path(rel)
+            && is_named_test_file(rel)
+            && node_selector(rel).is_some()
+            && !rel.contains(['*', '[', ']'])
+            && zone_dir.join(rel).is_file()
+        {
+            plan.standalone_entry = Some(rel.to_string());
+            return plan;
         }
     }
-
-    if unit_scripts.contains("node --test") && executable_on_path("node") {
-        return Some((
-            "node_test".to_string(),
-            "node".to_string(),
-            vec!["--test".into()],
-        ));
+    let direct = parse_node_suite(zone_dir, "test", entry).map(|suite| vec![suite]);
+    let groups = || {
+        if entry.contains(['\n', '\r']) {
+            return None;
+        }
+        entry
+            .split("&&")
+            .map(|part| {
+                let words: Vec<_> = part.split_ascii_whitespace().collect();
+                let name = match words.as_slice() {
+                    ["pnpm" | "yarn" | "npm" | "bun", "run", name] | ["pnpm" | "yarn", name]
+                        if name.starts_with("test:") =>
+                    {
+                        *name
+                    }
+                    _ => return None,
+                };
+                if has_lifecycle(name) || requires_explicit_node_suite(name) {
+                    return None;
+                }
+                parse_node_suite(zone_dir, name, scripts.get(name)?.as_str()?)
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    if !has_lifecycle("test") {
+        if let Some(suites) = direct.or_else(groups) {
+            plan.suites = suites;
+            return plan;
+        }
     }
+    plan.opaque_entry = true;
+    plan
+}
 
-    None
+fn node_isolated_suite<'a>(plan: &'a NodeProjectTests, rel: &str) -> Option<&'a str> {
+    plan.isolated
+        .iter()
+        .find(|suite| suite.includes(rel))
+        .map(|suite| suite.name.as_str())
+}
+
+fn node_separate_test_file(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".integration.test.")
+        || lower.contains(".integration.spec.")
+        || lower.contains(".db.test.")
+        || lower.contains(".db.spec.")
 }
 
 fn is_watched_manifest_name(file_name: &str) -> bool {
@@ -664,12 +998,14 @@ fn hash_manifests(mut manifests: Vec<(String, u64, u64)>) -> String {
     hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
+pub const CAUSAL_RULES_VERSION: &str = "MUNCSL06";
+
 impl CausalWorkspaceGraph {
     pub fn load_or_refresh(ws_root: &Path, git_dir: Option<&Path>) -> Self {
         if let Some(gd) = git_dir {
             let cache_path = gd.join("muninn").join("causal.bin");
             if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.starts_with(b"MUNCSL05") {
+                if bytes.starts_with(CAUSAL_RULES_VERSION.as_bytes()) {
                     if let Ok(mut cached) = postcard::from_bytes::<Self>(&bytes[8..]) {
                         let changed = cached.refresh_incremental(ws_root);
                         if changed > 0 {
@@ -692,7 +1028,7 @@ impl CausalWorkspaceGraph {
         if fs::create_dir_all(&dir).is_ok() {
             if let Ok(body) = postcard::to_stdvec(self) {
                 let mut out = Vec::with_capacity(8 + body.len());
-                out.extend_from_slice(b"MUNCSL05");
+                out.extend_from_slice(CAUSAL_RULES_VERSION.as_bytes());
                 out.extend_from_slice(&body);
                 let p = dir.join("causal.bin");
                 let tmp = dir.join(format!("causal.bin.tmp.{}", std::process::id()));
@@ -1335,144 +1671,50 @@ impl CausalWorkspaceGraph {
                         Some("json" | "wasm" | "graphql")
                     )
                 });
-                let per_file_runner = is_node_ts_zone
-                    .then(|| detect_node_per_file_runner(ws_root, &zone_dir))
-                    .flatten();
-
-                // Do NOT wake Node/TS whole-repo checks when a pure Markdown doc, Python script, or SQL query changed!
                 if is_node_ts_zone
                     && !node_manifest_changed
                     && !has_js_ts_in_cone
-                    && (per_file_runner.is_some() || !has_node_fixture_in_cone)
+                    && !has_node_fixture_in_cone
                 {
                     continue;
                 }
 
-                if is_node_ts_zone && !node_manifest_changed {
-                    if let Some((runner_tag, prog, mut base_args)) = per_file_runner {
-                        let affected_unit_tests: Vec<String> = zone_cone
-                            .iter()
-                            .filter(|f| {
-                                is_js_ts_rel_path(f)
-                                    && is_test_rel_path(f)
-                                    && ws_root.join(f).is_file()
-                                    && self
-                                        .files
-                                        .get(*f)
-                                        .is_none_or(|n| !n.uses_e2e_browser_runner)
-                            })
-                            .cloned()
-                            .collect();
-
-                        let affected_arg_bytes: usize =
-                            affected_unit_tests.iter().map(|s| s.len() + 3).sum();
-                        let max_arg_bytes = if cfg!(windows) { 24_000 } else { 131_072 };
-                        if !affected_unit_tests.is_empty() && affected_arg_bytes <= max_arg_bytes {
-                            if matches!(runner_tag.as_str(), "tsx" | "node_test")
-                                && affected_unit_tests.len() >= 4
-                            {
-                                base_args.push("--test-concurrency=4".to_string());
-                            }
-                            let mut closure = BTreeSet::new();
-                            for tf in &affected_unit_tests {
-                                for cf in self.collect_script_closure_files(ws_root, tf) {
-                                    closure.insert(cf);
-                                }
-                                let sub = tf.strip_prefix(&z_prefix).unwrap_or(tf);
-                                let safe_arg = if sub.starts_with('-') {
-                                    format!("./{sub}")
-                                } else {
-                                    sub.to_string()
-                                };
-                                base_args.push(safe_arg);
-                            }
-                            let id = format!(
-                                "node.{runner_tag}:{cwd_rel}:{}",
-                                affected_unit_tests.join(",")
-                            );
-                            verifiers.insert(
-                                id.clone(),
-                                AffectedVerifier {
-                                    id,
-                                    kind: VerifierKind::NodeTestFiles,
-                                    cwd_rel: cwd_rel.clone(),
-                                    program: prog,
-                                    args: base_args,
-                                    reason: format!(
-                                        "Affected TypeScript/JS unit test(s) ({}) in causal cone",
-                                        affected_unit_tests.len()
-                                    ),
-                                    cone_files: closure.into_iter().collect(),
-                                },
-                            );
-                            // Always run `zone.check_cmd` (`tsc --noEmit` / `typecheck`) alongside unit tests too,
-                            // because `tsx --test` and `vitest` erase TypeScript types without validating them!
-                            if let Some(c) = zone.check_cmd.as_deref() {
-                                if zone.test_cmd.as_deref() != Some(c) {
-                                    let parts: Vec<String> =
-                                        c.split_whitespace().map(str::to_string).collect();
-                                    if let Some((cprog, crest)) = parts.split_first() {
-                                        let cid =
-                                            format!("zone.{}.check:{cwd_rel}", zone.ecosystem);
-                                        verifiers.insert(
-                                            cid.clone(),
-                                            AffectedVerifier {
-                                                id: cid,
-                                                kind: VerifierKind::ZoneCommand,
-                                                cwd_rel: cwd_rel.clone(),
-                                                program: cprog.clone(),
-                                                args: crest.to_vec(),
-                                                reason: format!(
-                                                    "Affected {} typecheck",
-                                                    zone.ecosystem
-                                                ),
-                                                cone_files: full_zone_inputs.clone(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            continue;
-                        } else if affected_unit_tests.is_empty() {
-                            // 0 unit tests cover this edit: skip 500+ unrelated unit tests,
-                            // but ALWAYS run `zone.check_cmd` (`typecheck` / `tsc --noEmit`) fail-closed so uncovered TS edits never get a false green!
-                            if let Some(c) = zone.check_cmd.as_deref() {
-                                if zone.test_cmd.as_deref() != Some(c) {
-                                    let parts: Vec<String> =
-                                        c.split_whitespace().map(str::to_string).collect();
-                                    if let Some((cprog, crest)) = parts.split_first() {
-                                        let cid =
-                                            format!("zone.{}.check:{cwd_rel}", zone.ecosystem);
-                                        verifiers.insert(
-                                            cid.clone(),
-                                            AffectedVerifier {
-                                                id: cid,
-                                                kind: VerifierKind::ZoneCommand,
-                                                cwd_rel: cwd_rel.clone(),
-                                                program: cprog.clone(),
-                                                args: crest.to_vec(),
-                                                reason: format!(
-                                                    "Affected {} typecheck (no unit tests cover modified module)",
-                                                    zone.ecosystem
-                                                ),
-                                                cone_files: full_zone_inputs.clone(),
-                                            },
-                                        );
-                                    }
-                                }
-                            }
-                            continue;
-                        }
+                let plan = is_node_ts_zone.then(|| node_project_tests(&zone_dir));
+                if let Some(plan) = &plan {
+                    if let Some(verifier) = self.node_project_verifier(
+                        ws_root,
+                        &z_prefix,
+                        &cwd_rel,
+                        &zone_cone,
+                        node_manifest_changed,
+                        plan,
+                    ) {
+                        verifiers.insert(verifier.id.clone(), verifier);
                     }
                 }
-
+                let test_entry_allowed = plan.as_ref().is_none_or(|p| {
+                    p.standalone_entry.as_ref().is_some_and(|entry| {
+                        let rel = format!("{z_prefix}{entry}");
+                        (node_manifest_changed
+                            || has_node_fixture_in_cone
+                            || zone_cone.contains(&rel))
+                            && !node_separate_test_file(entry)
+                            && self.files.get(&rel).is_some_and(|node| {
+                                node.standalone_test == Some(StandaloneTestKind::Node)
+                            })
+                    })
+                });
                 let mut zone_cmds: Vec<(&str, &str)> = Vec::new();
                 if let Some(c) = zone.check_cmd.as_deref() {
-                    zone_cmds.push(("check", c));
+                    if test_entry_allowed || zone.test_cmd.as_deref() != Some(c) {
+                        zone_cmds.push(("check", c));
+                    }
                 }
-                if let Some(t) = zone.test_cmd.as_deref() {
-                    if zone.check_cmd.as_deref() != Some(t) {
-                        zone_cmds.push(("test", t));
+                if test_entry_allowed {
+                    if let Some(t) = zone.test_cmd.as_deref() {
+                        if zone.check_cmd.as_deref() != Some(t) {
+                            zone_cmds.push(("test", t));
+                        }
                     }
                 }
                 for (slot, cmd_str) in zone_cmds {
@@ -1513,7 +1755,10 @@ impl CausalWorkspaceGraph {
             }
             match st_kind {
                 StandaloneTestKind::Node => {
-                    if !has_node || self.is_covered_by_configured_node_test_zone(rel) {
+                    if !has_node
+                        || node_separate_test_file(rel)
+                        || self.is_covered_by_configured_node_test_zone(rel)
+                    {
                         continue;
                     }
                     let id = format!("node.script:{rel}");
@@ -1574,6 +1819,213 @@ impl CausalWorkspaceGraph {
         }
 
         verifiers.into_values().collect()
+    }
+
+    fn node_project_verifier(
+        &self,
+        ws_root: &Path,
+        prefix: &str,
+        cwd_rel: &str,
+        cone: &[String],
+        manifest_changed: bool,
+        plan: &NodeProjectTests,
+    ) -> Option<AffectedVerifier> {
+        let zone_dir = ws_root.join(cwd_rel);
+        let cone: BTreeSet<&str> = cone.iter().map(String::as_str).collect();
+        let mut runs = Vec::new();
+        let mut files = Vec::new();
+        let mut inputs = BTreeSet::new();
+        for suite in &plan.suites {
+            if suite.input_files.iter().any(|rel| {
+                resolve_confined_workspace_file(ws_root, &format!("{prefix}{rel}")).is_none()
+            }) {
+                continue;
+            }
+            let full_suite = manifest_changed
+                || suite.input_files.iter().any(|rel| {
+                    let full_rel = format!("{prefix}{rel}");
+                    cone.contains(full_rel.as_str())
+                });
+            let mut selected = self
+                .files
+                .iter()
+                .filter_map(|(rel, node)| {
+                    let sub = rel.strip_prefix(prefix)?;
+                    if (full_suite || cone.contains(rel.as_str()))
+                        && is_js_ts_rel_path(sub)
+                        && !node.uses_e2e_browser_runner
+                        && !is_static_asset_path(sub)
+                        && !node_separate_test_file(sub)
+                        && node_isolated_suite(plan, sub).is_none()
+                        && suite.includes(sub)
+                        && resolve_confined_workspace_file(ws_root, rel).is_some()
+                    {
+                        Some((rel, sub))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            selected.sort_by_cached_key(|(_, sub)| {
+                suite
+                    .selectors
+                    .iter()
+                    .position(|pattern| pattern.is_match(sub))
+                    .unwrap_or_default()
+            });
+            if selected.is_empty() {
+                continue;
+            }
+            let program = if suite.program == "node" && executable_on_path("node") {
+                "node".to_string()
+            } else if suite.program == "tsx"
+                && zone_dir.join("node_modules/.bin/tsx").is_file()
+                && !cfg!(windows)
+            {
+                "./node_modules/.bin/tsx".to_string()
+            } else {
+                continue;
+            };
+            let mut args = suite.args.clone();
+            for setup in &suite.input_files {
+                inputs.extend(
+                    self.collect_script_closure_files(ws_root, &format!("{prefix}{setup}")),
+                );
+            }
+            for (rel, sub) in selected {
+                inputs.extend(self.collect_script_closure_files(ws_root, rel));
+                files.push(rel.clone());
+                args.push(if sub.starts_with('-') {
+                    format!("./{sub}")
+                } else {
+                    sub.to_string()
+                });
+            }
+            runs.push((program, args));
+        }
+        let count = runs.len();
+        let tags_use_tsx = runs.iter().any(|(program, args)| {
+            program.ends_with("/tsx") || args.iter().any(|arg| arg == "tsx")
+        });
+        let (tag, program, args) = match count {
+            0 => return None,
+            1 => {
+                let (program, args) = runs.pop()?;
+                (
+                    if tags_use_tsx { "tsx" } else { "node_test" },
+                    program,
+                    args,
+                )
+            }
+            _ => (
+                "groups",
+                "node".to_string(),
+                vec![
+                    "-e".to_string(),
+                    NODE_TEST_CHAIN.to_string(),
+                    serde_json::to_string(&runs).ok()?,
+                ],
+            ),
+        };
+        let max_arg_bytes = if cfg!(windows) { 24_000 } else { 122_880 };
+        if args.iter().map(|arg| arg.len() + 1).sum::<usize>() > max_arg_bytes {
+            return None;
+        }
+        Some(AffectedVerifier {
+            id: format!("node.{tag}:{cwd_rel}:{}", files.join(",")),
+            kind: VerifierKind::NodeTestFiles,
+            cwd_rel: cwd_rel.to_string(),
+            program,
+            args,
+            reason: format!(
+                "{} affected test file(s) in {} configured Node test group(s)",
+                files.len(),
+                count
+            ),
+            cone_files: inputs.into_iter().collect(),
+        })
+    }
+
+    pub fn node_test_selection_gaps(
+        &self,
+        ws_root: &Path,
+        changed_files: &[String],
+    ) -> Vec<String> {
+        let cone = self.transitive_affected_files(changed_files);
+        let mut gaps = BTreeSet::new();
+        for zone in &self.report.zones {
+            if !matches!(zone.ecosystem.as_str(), "node/ts" | "typescript") {
+                continue;
+            }
+            let cwd = if zone.rel_root.is_empty() {
+                "."
+            } else {
+                zone.rel_root.as_str()
+            };
+            let prefix = if cwd == "." {
+                String::new()
+            } else {
+                format!("{cwd}/")
+            };
+            let zone_cone: Vec<_> = cone
+                .iter()
+                .filter(|f| {
+                    f.starts_with(&prefix) && (is_js_ts_rel_path(f) || is_node_manifest_rel_path(f))
+                })
+                .cloned()
+                .collect();
+            if zone_cone.is_empty() {
+                continue;
+            }
+            let plan = node_project_tests(&ws_root.join(cwd));
+            let manifest_changed = zone_cone.iter().any(|f| is_node_manifest_rel_path(f));
+            let selected = self
+                .node_project_verifier(ws_root, &prefix, cwd, &zone_cone, manifest_changed, &plan)
+                .map(|verifier| {
+                    verifier
+                        .display_target_labels()
+                        .into_iter()
+                        .collect::<BTreeSet<String>>()
+                })
+                .unwrap_or_default();
+            if plan.opaque_entry
+                || plan.standalone_entry.as_ref().is_some_and(|entry| {
+                    self.files
+                        .get(&format!("{prefix}{entry}"))
+                        .is_none_or(|node| {
+                            node.standalone_test != Some(StandaloneTestKind::Node)
+                                || node_separate_test_file(entry)
+                        })
+                })
+            {
+                let entry = zone.test_cmd.as_deref().unwrap_or("test");
+                gaps.insert(format!("{cwd}: project entry `{entry}` requires its original setup and authorization for a full run"));
+            }
+            for rel in zone_cone {
+                let sub = rel.strip_prefix(&prefix).unwrap_or(&rel);
+                if let Some(name) = node_isolated_suite(&plan, sub) {
+                    gaps.insert(format!("{rel}: requires the separate project entry `{name}` and its verified test environment"));
+                } else if node_separate_test_file(sub) {
+                    gaps.insert(format!(
+                        "{rel}: requires a verified integration-test environment"
+                    ));
+                } else if plan.standalone_entry.is_none()
+                    && !plan.opaque_entry
+                    && !selected.contains(&rel)
+                    && is_js_ts_rel_path(sub)
+                    && is_named_test_file(sub)
+                    && !is_static_asset_path(sub)
+                    && self
+                        .files
+                        .get(&rel)
+                        .is_some_and(|node| !node.uses_e2e_browser_runner)
+                    && zone.test_cmd.is_some()
+                {
+                    gaps.insert(format!("{rel}: no equivalent file execution could be established from the project test entry"));
+                }
+            }
+        }
+        gaps.into_iter().collect()
     }
 
     pub fn all_workspace_verifiers(&self, ws_root: &Path) -> Vec<AffectedVerifier> {
@@ -1663,15 +2115,21 @@ impl CausalWorkspaceGraph {
                     ws_root.join(&zone.rel_root)
                 };
                 let is_node_ts = matches!(zone.ecosystem.as_str(), "node/ts" | "typescript");
-                if is_node_ts && detect_node_per_file_runner(ws_root, &zone_dir).is_some() {
+                let node_plan = is_node_ts.then(|| node_project_tests(&zone_dir));
+                if let Some(plan) = node_plan.as_ref().filter(|plan| !plan.suites.is_empty()) {
                     let unit_count = self
                         .files
                         .iter()
                         .filter(|(f, n)| {
                             (z_prefix.is_empty() || f.starts_with(&z_prefix))
                                 && is_js_ts_rel_path(f)
-                                && is_test_rel_path(f)
                                 && !n.uses_e2e_browser_runner
+                                && !is_static_asset_path(f)
+                                && !node_separate_test_file(f)
+                                && f.strip_prefix(&z_prefix).is_some_and(|sub| {
+                                    node_isolated_suite(plan, sub).is_none()
+                                        && plan.suites.iter().any(|suite| suite.includes(sub))
+                                })
                         })
                         .count();
                     count += unit_count.max(1);
@@ -1691,7 +2149,8 @@ impl CausalWorkspaceGraph {
         for (rel, fnode) in &self.files {
             match fnode.standalone_test {
                 Some(StandaloneTestKind::Node)
-                    if !self.is_covered_by_configured_node_test_zone(rel) =>
+                    if !node_separate_test_file(rel)
+                        && !self.is_covered_by_configured_node_test_zone(rel) =>
                 {
                     count += 1;
                 }
@@ -3589,6 +4048,9 @@ fn format_concise_verifier_hint(
     av: &AffectedVerifier,
     direct_test_rels: &[String],
 ) -> Option<String> {
+    if av.is_grouped_node_test() {
+        return None;
+    }
     if matches!(
         av.kind,
         VerifierKind::NodeTestFiles | VerifierKind::PytestFiles | VerifierKind::GoPackages
@@ -3610,7 +4072,7 @@ fn format_concise_verifier_hint(
                 let prefix_flags: Vec<&str> = av
                     .args
                     .iter()
-                    .take_while(|a| a.starts_with('-') || *a == "tsx" || a.contains("tsx"))
+                    .take(av.args.len().saturating_sub(targets.len()))
                     .map(String::as_str)
                     .collect();
                 let files_str = matching_direct
@@ -4212,8 +4674,8 @@ fn parse_causal_file(
 ) -> CausalFileNode {
     let blake3_hex = blake3::hash(raw_source.as_bytes()).to_hex().to_string();
     let is_test_file = is_test_rel_path(rel_path);
-    let uses_e2e_browser_runner = detect_e2e_browser_runner(rel_path, raw_source);
-    let standalone_test = detect_standalone_test_kind(rel_path, raw_source);
+    let mut uses_e2e_browser_runner = is_e2e_browser_path(rel_path);
+    let mut standalone_test = None;
     let Some(lang) = BuiltinLang::from_path(full_path) else {
         return CausalFileNode {
             rel_path: rel_path.to_string(),
@@ -4253,6 +4715,8 @@ fn parse_causal_file(
     let mut parser = Parser::new();
     if parser.set_language(&lang.ts_language()).is_ok() {
         if let Some(tree) = parser.parse(&code, None) {
+            (uses_e2e_browser_runner, standalone_test) =
+                test_syntax_signals(rel_path, lang, tree.root_node(), &code);
             collect_symbols_and_calls(
                 tree.root_node(),
                 code.as_bytes(),

@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use muninn_polyglot::causal::{CausalSliceReport, CausalWorkspaceGraph};
+use muninn_polyglot::causal::{CausalSliceReport, CausalWorkspaceGraph, CAUSAL_RULES_VERSION};
 use muninn_recorder::cochange::{load_or_update_cochange, naming_mapped_partners, CochangeCache};
 use muninn_recorder::git_store::{discover_git_repo, read_head_and_branch, GitRepoPaths};
 use muninn_rules::contract::{
@@ -30,9 +30,18 @@ pub struct KernelEndpoint {
     pub port: u16,
     pub token: String,
     pub version: String,
+    #[serde(default)]
+    pub causal_rules_version: String,
     pub ws_root_canon: String,
     pub started_ms: i64,
     pub idle_timeout_ms: u64,
+}
+
+impl KernelEndpoint {
+    fn matches_current_binary(&self) -> bool {
+        self.version == env!("CARGO_PKG_VERSION")
+            && self.causal_rules_version == CAUSAL_RULES_VERSION
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,7 +296,7 @@ pub fn query_or_spawn_kernel(
     let op = bound_op_payload(op);
     let expected_ws = canon_ws_string(ws_root);
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
-        if ep.version == env!("CARGO_PKG_VERSION") {
+        if ep.matches_current_binary() {
             if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
                 return Some(resp);
             }
@@ -305,10 +314,21 @@ pub fn query_or_spawn_kernel(
     // Serialize cold-start spawning with `kernel.lock` so concurrent batches never spawn duplicate kernels!
     let _lock = acquire_kernel_lock(&repo.git_dir, 500)?;
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
-        if ep.version == env!("CARGO_PKG_VERSION") {
+        if ep.matches_current_binary() {
             if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
                 return Some(resp);
             }
+            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
+            if !matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
+                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+            ) {
+                return None;
+            }
+        } else if !matches!(
+            send_rpc(&ep, KernelOp::Stop, Duration::from_millis(500)),
+            Some(KernelResponse::Stopped)
+        ) {
             let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
             if !matches!(
                 TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
@@ -359,7 +379,7 @@ pub fn query_or_spawn_kernel(
     let wait_start = Instant::now();
     while wait_start.elapsed() < Duration::from_millis(800) {
         if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
-            if ep.version == env!("CARGO_PKG_VERSION") {
+            if ep.matches_current_binary() {
                 if let Some(resp) = send_rpc(&ep, op, Duration::from_millis(15_000)) {
                     return Some(resp);
                 }
@@ -374,7 +394,9 @@ pub fn query_or_spawn_kernel(
 pub fn inspect_kernel_status(ws_root: &Path, repo: Option<&GitRepoPaths>) -> KernelStatusInfo {
     let expected_ws = canon_ws_string(ws_root);
     if let Some(r) = repo {
-        if let Some(ep) = read_endpoint_for_ws(&r.git_dir, &expected_ws) {
+        if let Some(ep) = read_endpoint_for_ws(&r.git_dir, &expected_ws)
+            .filter(KernelEndpoint::matches_current_binary)
+        {
             if let Some(KernelResponse::Pong(info)) =
                 send_rpc(&ep, KernelOp::Ping, Duration::from_millis(1500))
             {
@@ -523,6 +545,7 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
         port,
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
+        causal_rules_version: CAUSAL_RULES_VERSION.to_string(),
         ws_root_canon: canon_ws_string(ws_root),
         started_ms,
         idle_timeout_ms: idle_ms,
