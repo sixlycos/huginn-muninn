@@ -1051,7 +1051,7 @@ fn hash_manifests(ws_root: &Path, mut manifests: Vec<(String, u64, u64)>) -> Str
     hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
-pub const CAUSAL_RULES_VERSION: &str = "MUNCSL07";
+pub const CAUSAL_RULES_VERSION: &str = "MUNCSL08";
 
 impl CausalWorkspaceGraph {
     /// Load without pruning. Verification needs the old reverse edges for
@@ -1153,7 +1153,7 @@ impl CausalWorkspaceGraph {
             {
                 return None;
             }
-            let node = parse_causal_file(
+            let mut node = parse_causal_file(
                 ws_root,
                 rel,
                 path,
@@ -1164,6 +1164,7 @@ impl CausalWorkspaceGraph {
                 &self.ts_aliases,
                 &self.rust_packages,
             );
+            expand_directory_loads(&raw, &seen, &mut node.embedded_assets);
             Some((rel.clone(), Some(node)))
         };
         // Keep parsing bounded and independent. Apply in BTreeMap order after
@@ -1238,26 +1239,23 @@ impl CausalWorkspaceGraph {
 
     /// Compute the transitive set of files affected by changes to `seed_files`.
     pub fn transitive_affected_files(&self, seed_files: &[String]) -> BTreeSet<String> {
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
+        self.extend_affected_files(seed_files, BTreeSet::new())
+    }
 
+    /// Keep dependencies from the previous snapshot (including deleted inputs)
+    /// without treating every importer as a physical change in its directory.
+    pub fn extend_affected_files(
+        &self,
+        seed_files: &[String],
+        mut visited: BTreeSet<String>,
+    ) -> BTreeSet<String> {
         for raw in seed_files {
             let tmp = raw.trim().replace('\\', "/");
             let norm = tmp.strip_prefix("./").unwrap_or(&tmp).to_string();
             if norm.is_empty() {
                 continue;
             }
-            if visited.insert(norm.clone()) {
-                queue.push_back(norm.clone());
-            }
-            if let Some(embedders) = self.asset_embedders.get(&norm) {
-                for emb in embedders {
-                    if visited.insert(emb.clone()) {
-                        queue.push_back(emb.clone());
-                    }
-                }
-            }
-            // Also wake embedders watching an ancestor directory (e.g. `dir:worker/migrations` when a new `.sql` file is added!)
+            // Only a changed path can add or remove a directory entry.
             let mut anc = norm.as_str();
             while let Some((parent, _)) = anc.rsplit_once('/') {
                 if parent.is_empty() {
@@ -1265,17 +1263,24 @@ impl CausalWorkspaceGraph {
                 }
                 let dir_key = format!("dir:{parent}");
                 if let Some(embedders) = self.asset_embedders.get(&dir_key) {
-                    for emb in embedders {
-                        if visited.insert(emb.clone()) {
-                            queue.push_back(emb.clone());
-                        }
-                    }
+                    visited.extend(embedders.iter().cloned());
                 }
                 anc = parent;
             }
+            visited.insert(norm);
         }
 
+        // Exact file references can occur at any depth, including after
+        // imports. Follow them on the first scan just as on a cached scan.
+        let mut queue: VecDeque<_> = visited.iter().cloned().collect();
         while let Some(cur) = queue.pop_front() {
+            if let Some(embedders) = self.asset_embedders.get(&cur) {
+                for emb in embedders {
+                    if visited.insert(emb.clone()) {
+                        queue.push_back(emb.clone());
+                    }
+                }
+            }
             if let Some(importers) = self.reverse_importers.get(&cur) {
                 for imp in importers {
                     if visited.insert(imp.clone()) {
@@ -1312,10 +1317,17 @@ impl CausalWorkspaceGraph {
         ws_root: &Path,
         changed_files: &[String],
     ) -> Vec<AffectedVerifier> {
-        if changed_files.is_empty() {
+        self.verifiers_for_cone(ws_root, &self.transitive_affected_files(changed_files))
+    }
+
+    pub fn verifiers_for_cone(
+        &self,
+        ws_root: &Path,
+        cone: &BTreeSet<String>,
+    ) -> Vec<AffectedVerifier> {
+        if cone.is_empty() {
             return Vec::new();
         }
-        let cone = self.transitive_affected_files(changed_files);
         let mut verifiers = BTreeMap::<String, AffectedVerifier>::new();
 
         // Check if root Cargo.toml or Cargo.lock changed -> full workspace check/test fallback
@@ -1990,7 +2002,10 @@ impl CausalWorkspaceGraph {
         ws_root: &Path,
         changed_files: &[String],
     ) -> Vec<String> {
-        let cone = self.transitive_affected_files(changed_files);
+        self.node_gaps_for_cone(ws_root, &self.transitive_affected_files(changed_files))
+    }
+
+    pub fn node_gaps_for_cone(&self, ws_root: &Path, cone: &BTreeSet<String>) -> Vec<String> {
         let mut gaps = BTreeSet::new();
         for zone in &self.report.zones {
             if !matches!(zone.ecosystem.as_str(), "node/ts" | "typescript") {
@@ -5601,6 +5616,37 @@ fn collect_inner_callees(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>)
             collect_inner_callees(child, src, out);
         }
     }
+}
+
+// A directory consumer may execute discovered modules. Include those files
+// in both reverse selection and forward proof inputs. A plain directory
+// reference (e.g. mkdir in a test fixture) does not imply module execution.
+fn expand_directory_loads(code: &str, sources: &BTreeSet<&str>, assets: &mut Vec<String>) {
+    if !assets.iter().any(|a| a.starts_with("dir:")) {
+        return;
+    }
+    static LOAD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(?:(?:import|require)\s*\(\s*(?:[^\s'"]|['"][^'"\n]*['"]\s*\+)|(?:import_module|__import__|spec_from_file_location|run_path)\s*\()"#).unwrap()
+    });
+    if !LOAD.is_match(code) {
+        return;
+    }
+    // The sorted index already excludes symlinks, ignored directories and
+    // oversized sources. A change in file membership rebuilds these edges.
+    let dirs: Vec<_> = assets
+        .iter()
+        .filter_map(|a| a.strip_prefix("dir:").map(|d| format!("{d}/")))
+        .collect();
+    for prefix in dirs {
+        assets.extend(
+            sources
+                .range(prefix.as_str()..)
+                .take_while(|p| p.starts_with(&prefix))
+                .map(|p| (*p).to_owned()),
+        );
+    }
+    assets.sort();
+    assets.dedup();
 }
 
 fn extract_embedded_assets(

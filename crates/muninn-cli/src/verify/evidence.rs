@@ -51,13 +51,26 @@ pub struct PreflightPreview {
     pub tests: Vec<String>,
     pub typechecks: Vec<String>,
     pub other_checks: Vec<String>,
+    #[serde(skip)]
+    direct: BTreeSet<String>,
 }
 
 impl PreflightPreview {
-    pub fn from_plan(graph: &CausalWorkspaceGraph, verifiers: &[AffectedVerifier]) -> Self {
+    pub fn from_plan(
+        graph: &CausalWorkspaceGraph,
+        verifiers: &[AffectedVerifier],
+        inspected: &[String],
+    ) -> Self {
         let mut plan = Self::default();
         for v in verifiers {
-            if test_kind(v) {
+            if v.kind == VerifierKind::GoPackages {
+                plan.tests.extend(
+                    v.args
+                        .iter()
+                        .skip(1)
+                        .map(|pkg| format!("go.test:{}:{pkg}", v.cwd_rel)),
+                );
+            } else if test_kind(v) {
                 let paths = targets(v, graph);
                 if paths.is_empty() {
                     plan.tests.extend(v.display_target_labels());
@@ -68,6 +81,17 @@ impl PreflightPreview {
                 plan.typechecks.push(v.id.clone());
             } else {
                 plan.other_checks.push(v.id.clone());
+            }
+        }
+        // The terminal has room for three tests. Keep direct importers visible
+        // without reordering the project command or serializing extra paths.
+        if plan.tests.len() > 3 {
+            let tests: BTreeSet<_> = plan.tests.iter().collect();
+            for path in inspected {
+                if let Some(importers) = graph.reverse_importers.get(path) {
+                    plan.direct
+                        .extend(importers.iter().filter(|f| tests.contains(f)).cloned());
+                }
             }
         }
         plan
@@ -93,7 +117,10 @@ impl PreflightPreview {
             names.sort_by_key(|s| {
                 let stem = Path::new(s).file_stem().unwrap_or_default();
                 let bare = Path::new(stem).file_stem().unwrap_or_default();
-                !stems.contains(stem) && !stems.contains(bare)
+                (
+                    !self.direct.contains(*s),
+                    !stems.contains(stem) && !stems.contains(bare),
+                )
             });
         }
         for name in names.iter().take(3) {
@@ -157,17 +184,22 @@ fn named_groups(v: &AffectedVerifier, labels: &[String]) -> Option<Vec<AffectedV
             if format!("{prefix}{}", arg.trim_start_matches("./")) != *file {
                 return None;
             }
-            let mut item = v.clone();
-            item.program = program.clone();
-            item.args = args[..start].to_vec();
-            item.args.push(arg.clone());
-            item.id = format!(
-                "node.ordered.{}.{}:{}:{file}",
-                &key[..16],
-                result.len(),
-                v.cwd_rel
-            );
-            result.push(item);
+            let mut one = args[..start].to_vec();
+            one.push(arg.clone());
+            result.push(AffectedVerifier {
+                id: format!(
+                    "node.ordered.{}.{}:{}:{file}",
+                    &key[..16],
+                    result.len(),
+                    v.cwd_rel
+                ),
+                program: program.clone(),
+                args: one,
+                kind: v.kind.clone(),
+                cwd_rel: v.cwd_rel.clone(),
+                reason: v.reason.clone(),
+                cone_files: v.cone_files.clone(),
+            });
         }
     }
     pending.next().is_none().then_some(result)
@@ -190,7 +222,7 @@ pub fn isolate_named(
     }
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    for v in verifiers {
+    for mut v in verifiers {
         let labels = v.display_target_labels();
         if v.is_grouped_node_test() && labels.iter().any(|f| named.contains(f)) {
             if let Some(chain) = named_groups(&v, &labels) {
@@ -213,12 +245,13 @@ pub fn isolate_named(
                     path == file || path == &format!("{}/{file}", v.cwd_rel)
                 });
         if split {
-            let prefix = v.id.rsplit_once(':').unwrap().0;
-            for (path, arg) in labels.iter().zip(&v.args[v.args.len() - n..]) {
+            let batch_id = std::mem::take(&mut v.id);
+            let prefix = batch_id.rsplit_once(':').unwrap().0;
+            let files = v.args.split_off(v.args.len() - n);
+            for (path, arg) in labels.iter().zip(files) {
                 let mut single = v.clone();
                 single.id = format!("{prefix}:{path}");
-                single.args.truncate(v.args.len() - n);
-                single.args.push(arg.clone());
+                single.args.push(arg);
                 if seen.insert(single.id.clone()) {
                     out.push(single);
                 }
@@ -372,14 +405,11 @@ impl Evidence {
         &mut self,
         graph: &CausalWorkspaceGraph,
         origin: &str,
-        seeds: &[String],
+        traced: Vec<String>,
         verifiers: &[AffectedVerifier],
         declared: &BTreeSet<String>,
     ) {
-        if BuiltinLang::from_path(Path::new(origin)).is_none() && seeds.is_empty() {
-            return;
-        }
-        let cone = graph.transitive_affected_files(seeds);
+        let cone = graph.extend_affected_files(&[origin.to_owned()], traced.into_iter().collect());
         let mut links = BTreeSet::new();
         for v in verifiers.iter().filter(|v| test_kind(v)) {
             let paths = targets(v, graph);

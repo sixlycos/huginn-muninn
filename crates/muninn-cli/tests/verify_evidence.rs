@@ -394,3 +394,231 @@ fn preflight_previews_the_real_plan_without_running_or_claiming_tests() {
     assert_eq!(check(root, &["--fast", "price.mjs"], 0)["cached_hits"], 0);
     assert_eq!(check(root, &["price.mjs"], 0)["cached_hits"], 1);
 }
+
+#[test]
+fn preflight_counts_go_packages_not_the_number_of_test_sources() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("backend/cart")).unwrap();
+    fs::write(
+        root.join("backend/go.mod"),
+        "module example.invalid/app\n\ngo 1.20\n",
+    )
+    .unwrap();
+    for file in ["sum.go", "sum_test.go", "tax_test.go"] {
+        fs::write(root.join("backend/cart").join(file), "package cart\n").unwrap();
+    }
+    let report = check(root, &["--fast", "backend/cart"], 0);
+    assert_eq!(
+        report["preview"]["tests"].as_array().unwrap().len(),
+        1,
+        "{report}"
+    );
+}
+
+#[test]
+fn overlapping_named_tests_and_a_contract_have_one_shared_preview() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join(".muninn")).unwrap();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join(".muninn/contracts.toml"),
+        r#"
+[[verifiers]]
+anchor = "a.test.mjs"
+target = "b.test.mjs"
+reason = "paired case"
+"#,
+    )
+    .unwrap();
+    for file in ["a.test.mjs", "b.test.mjs"] {
+        fs::write(
+            root.join(file),
+            "import test from 'node:test'; test('ok',()=>{});",
+        )
+        .unwrap();
+    }
+    let report = check(root, &["a.test.mjs", "b.test.mjs", "--fast"], 4);
+    let actual = check(root, &["a.test.mjs", "b.test.mjs"], 0);
+    assert_eq!(actual["executed_runs"], 2);
+    assert_eq!(
+        report["preview"]["tests"],
+        serde_json::json!(["a.test.mjs", "b.test.mjs"])
+    );
+}
+
+#[test]
+fn first_verify_reaches_a_test_that_loads_the_importer_via_a_path() {
+    if !node() {
+        return;
+    }
+    for preview_first in [false, true] {
+        let tmp = fixture();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"node --test"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("src/price.mjs"), "export const price=13;").unwrap();
+        fs::write(
+            root.join("src/page.mjs"),
+            "import {price} from './price.mjs'; export const total=price*2;",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cart.test.mjs"),
+            r#"
+import test from 'node:test';
+import assert from 'node:assert/strict';
+const page = './src/page.mjs';
+test('total', async () => assert.equal((await import(page)).total, 24));"#,
+        )
+        .unwrap();
+        fs::write(root.join("unrelated.test.mjs"), "throw Error('unrelated')").unwrap();
+        let want = serde_json::json!(["cart.test.mjs"]);
+        if preview_first {
+            for _ in 0..2 {
+                let p = check(root, &["--fast", "src/price.mjs"], 0);
+                assert_eq!(p["preview"]["tests"], want);
+                assert_eq!(p["test_links"]["src/price.mjs"], want);
+            }
+        }
+        for _ in 0..2 {
+            let fail = check(root, &["src/price.mjs"], 1);
+            assert_eq!(fail["test_targets"], 1);
+            assert_eq!(fail["test_links"]["src/price.mjs"], want);
+        }
+        fs::write(root.join("src/price.mjs"), "export const price=12;").unwrap();
+        assert_eq!(check(root, &["src/price.mjs"], 0)["executed_runs"], 1);
+        assert_eq!(check(root, &["src/price.mjs"], 0)["cached_hits"], 1);
+        fs::write(root.join("src/price.mjs"), "export const price=13;").unwrap();
+        assert_eq!(check(root, &["src/price.mjs"], 1)["executed_runs"], 1);
+    }
+}
+
+#[test]
+fn a_directory_watch_needs_a_real_change_under_that_directory() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/app/login")).unwrap();
+    for (path, content) in [
+        ("package.json", r#"{"scripts":{"test":"node --test"}}"#),
+        ("src/helper.mjs", "export const n=1;"),
+        ("src/app/layout.mjs", "export const main=1;"),
+        ("src/app/login/page.mjs", "import {n} from '../../helper.mjs'; export const value=n;"),
+        ("page.test.mjs", "import test from 'node:test'; const p='./src/app/login/page.mjs'; test('value',()=>import(p));"),
+        ("scaffold.test.mjs", "import test from 'node:test'; test('mkdir',()=>{'src/app'});"),
+    ] { fs::write(root.join(path), content).unwrap(); }
+    for _ in 0..2 {
+        let report = check(root, &["--fast", "src/helper.mjs"], 0);
+        assert_eq!(
+            report["preview"]["tests"],
+            serde_json::json!(["page.test.mjs"])
+        );
+        assert_eq!(
+            report["test_links"]["src/helper.mjs"],
+            report["preview"]["tests"]
+        );
+    }
+    let report = check(root, &["--fast", "src/app/login/page.mjs"], 0);
+    assert_eq!(
+        report["preview"]["tests"],
+        serde_json::json!(["page.test.mjs", "scaffold.test.mjs"])
+    );
+}
+
+#[test]
+fn the_short_preview_keeps_direct_importers_visible_in_a_long_plan() {
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    fs::write(root.join("redirect.mjs"), "export const url='home';").unwrap();
+    fs::write(
+        root.join("page.mjs"),
+        "import {url} from './redirect.mjs'; export const page=url;",
+    )
+    .unwrap();
+    for name in ["a", "b", "c"] {
+        fs::write(
+            root.join(format!("{name}.test.mjs")),
+            "import {page} from './page.mjs'; import test from 'node:test'; test('page',()=>page);",
+        )
+        .unwrap();
+    }
+    fs::write(
+        root.join("z-auth.test.mjs"),
+        "import {url} from './redirect.mjs'; import test from 'node:test'; test('url',()=>url);",
+    )
+    .unwrap();
+    let plan = check(root, &["--fast", "redirect.mjs"], 0);
+    assert_eq!(
+        plan["preview"]["tests"],
+        serde_json::json!(["a.test.mjs", "b.test.mjs", "c.test.mjs", "z-auth.test.mjs"])
+    );
+    let msg = run(root, &["verify", "--fast", "redirect.mjs"], 0);
+    assert!(
+        msg.contains("z-auth.test.mjs")
+            && msg.contains("more in --json")
+            && !msg.contains("c.test.mjs"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn a_directory_loader_can_execute_a_nested_importer_on_first_or_later_runs() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src/app/login")).unwrap();
+    for (path, content) in [
+        ("package.json", r#"{"scripts":{"test":"node --test"}}"#),
+        ("src/helper.mjs", "export const n=1;"),
+        ("src/app/layout.mjs", "export const main=1;"),
+        (
+            "src/app/login/page.mjs",
+            "import {n} from '../../helper.mjs'; export const value=n;",
+        ),
+        (
+            "loader.test.mjs",
+            r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readdirSync} from 'node:fs';
+const dir='src/app';
+test('route values',async()=>{
+  for (const f of readdirSync(dir,{recursive:true})) {
+    if (f.endsWith('page.mjs')) assert.equal((await import('./'+dir+'/'+f)).value,1);
+  }
+});"#,
+        ),
+    ] {
+        fs::write(root.join(path), content).unwrap();
+    }
+    let behind = ["--fast", "src/helper.mjs"];
+    for _ in 0..2 {
+        assert_eq!(
+            check(root, &behind, 0)["preview"]["tests"],
+            serde_json::json!(["loader.test.mjs"])
+        );
+    }
+    let verify = ["src/helper.mjs"];
+    assert_eq!(check(root, &verify, 0)["executed_runs"], 1);
+    assert_eq!(check(root, &verify, 0)["cached_hits"], 1);
+    fs::write(root.join("src/helper.mjs"), "export const n=2;").unwrap();
+    assert_eq!(check(root, &verify, 1)["executed_runs"], 1);
+}

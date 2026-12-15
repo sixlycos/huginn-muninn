@@ -1382,15 +1382,10 @@ pub fn execute_verify(
         .unwrap_or_default();
     let mut footprints_dirty = false;
 
-    let mut combined_seeds: BTreeSet<String> = raw_inspected.iter().cloned().collect();
-    for item in pre_refresh_cone {
-        combined_seeds.insert(item);
-    }
-    for dyn_seed in dynamic_footprints.seeds_for_dynamic_inputs(&raw_inspected) {
-        combined_seeds.insert(dyn_seed);
-    }
+    let mut inherited = pre_refresh_cone;
+    inherited.extend(dynamic_footprints.seeds_for_dynamic_inputs(&raw_inspected));
+    let cone = graph.extend_affected_files(&raw_inspected, inherited);
     let inspected = raw_inspected;
-    let verifier_seeds: Vec<String> = combined_seeds.into_iter().collect();
 
     let (shared_contracts, manifest_err) =
         muninn_rules::contract::load_shared_contracts_checked(ws_root);
@@ -1514,7 +1509,7 @@ pub fn execute_verify(
     let mut verifiers = if clean_tree_fallback_all {
         graph.all_workspace_verifiers(ws_root)
     } else {
-        graph.affected_verifiers(ws_root, &verifier_seeds)
+        graph.verifiers_for_cone(ws_root, &cone)
     };
 
     let mut declared_links = BTreeMap::<String, BTreeSet<String>>::new();
@@ -1557,22 +1552,30 @@ pub fn execute_verify(
     let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
 
     // Resolve per-file provenance before execution, using the *previous* traces.
-    evidence.project_gaps = graph.node_test_selection_gaps(ws_root, &verifier_seeds);
-    let verifiers = evidence::isolate_named(verifiers, &evidence.requested_tests);
+    evidence.project_gaps = graph.node_gaps_for_cone(ws_root, &cone);
     let no_links = BTreeSet::new();
     for path in &inspected {
-        let mut seeds = dynamic_footprints.seeds_for_dynamic_inputs(std::slice::from_ref(path));
-        seeds.push(path.clone());
+        let traced = dynamic_footprints.seeds_for_dynamic_inputs(std::slice::from_ref(path));
         evidence.link(
             graph,
             path,
-            &seeds,
+            traced,
             &verifiers,
             declared_links.get(path).unwrap_or(&no_links),
         );
     }
+    // The two modes share splitting and deduplication. Only execution needs
+    // proof inputs, which may be a whole workspace for each named test.
+    if fast_in_memory_only && !evidence.requested_tests.is_empty() {
+        for v in &mut verifiers {
+            v.cone_files = Vec::new();
+        }
+    }
+    let verifiers = evidence::isolate_named(verifiers, &evidence.requested_tests);
     if fast_in_memory_only {
-        evidence.preview = Some(evidence::PreflightPreview::from_plan(graph, &verifiers));
+        evidence.preview = Some(evidence::PreflightPreview::from_plan(
+            graph, &verifiers, &inspected,
+        ));
         evidence.finish(graph, &[], &[], true);
         let status = evidence.status(has_blocking_contract || !caller_breaks.is_empty(), true);
         let ok = status.exit() == 0;
