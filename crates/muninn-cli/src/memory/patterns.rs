@@ -74,7 +74,7 @@ pub(crate) struct Index {
     local: Local,
     known: BTreeSet<Kind>,
 }
-fn load<T: Default + DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
+pub(crate) fn load<T: Default + DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
     let p = dir.join(name);
     match p.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(T::default()),
@@ -85,7 +85,7 @@ fn load<T: Default + DeserializeOwned>(dir: &Path, name: &str) -> Option<T> {
 }
 
 // On contention, corruption or an unavailable directory, skip the optional update.
-fn update<T: Default + DeserializeOwned + Serialize>(
+pub(crate) fn update<T: Default + DeserializeOwned + Serialize>(
     dir: &Path,
     name: &str,
     f: impl FnOnce(&mut T),

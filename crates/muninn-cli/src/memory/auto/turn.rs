@@ -6,6 +6,10 @@ use std::collections::VecDeque;
 #[derive(Default, Serialize, Deserialize)]
 struct Checks {
     passed: usize,
+    #[serde(default)]
+    test_commands_passed: usize,
+    #[serde(default)]
+    static_commands_passed: usize,
     failed: usize,
     #[serde(default)]
     incomplete: usize,
@@ -78,7 +82,13 @@ fn change<T>(dir: &Path, f: impl FnOnce(&mut StateFile) -> T) -> Result<T> {
     Ok(result)
 }
 
-pub(crate) fn focused(repo: &GitRepoPaths, home: &Path, turn: &str, row: &Outcome) -> Result<()> {
+pub(crate) fn focused(
+    repo: &GitRepoPaths,
+    home: &Path,
+    turn: &str,
+    command: &[String],
+    row: &Outcome,
+) -> Result<()> {
     change(&directory(repo, home)?, |state| {
         let turns = &mut state.active;
         let mut checks = remove(turns, turn).unwrap_or_default();
@@ -90,6 +100,16 @@ pub(crate) fn focused(repo: &GitRepoPaths, home: &Path, turn: &str, row: &Outcom
             checks.inconclusive = checks.inconclusive.saturating_add(1);
         } else {
             checks.passed = checks.passed.saturating_add(1);
+            // Only the already validated literal or Cargo target can reach here.
+            // Categorize invocations, never infer individual test coverage.
+            let is_test = super::super::recipe::literal(&command.join(" "))
+                .is_none_or(|r| r.key.ends_with(".test"));
+            let counter = if is_test {
+                &mut checks.test_commands_passed
+            } else {
+                &mut checks.static_commands_passed
+            };
+            *counter = counter.saturating_add(1);
             checks.hidden_bytes = checks.hidden_bytes.saturating_add(row.bytes);
         }
         if row.history_hint {

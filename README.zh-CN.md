@@ -120,6 +120,8 @@ muninn verify
 
 **核对数据能否读回。** 如果同一文件里的生成和解析逻辑原本一一对应，改动后字段错位或分隔符不一致，双鸦会给出[往返检查提示](docs/CLI.md#local-relationship-checks)。检查在本地完成，不执行项目代码。
 
+**看清测试验证了什么。** 例如改了排序结果，测试却只核对编号。双鸦会把改动行和断言行放在一起，指出还要核对哪个结果。如果输入是测试自己构造的，也会提醒确认上游实际会不会给出这个值。首批支持 Python、JavaScript 和 TypeScript 的部分写法，复用现有检查，不额外跑测试。[查看证据和限制](docs/CLI.md#what-the-assertion-checks)。
+
 **检查测试有没有漏检。** 如果补丁把非空检查改成了空结果也能通过的断言，编辑钩子会提示具体位置。在可信项目里，[`muninn verify path/to/file.test.js --mutate`](docs/CLI.md#challenging-a-passing-test) 会优先挑战这类样本，也能指出上下游分别跑过、却没观察到数据传递的地方。只有显式请求才会在临时副本里额外运行同一份 Node 测试，最多两次。
 
 **经验逐步积累。** 切片会指出可能需要核对的文案或共同修改过的文件。独立验证可增强提醒，反例会降低其优先级。`muninn contract export` 现在只供审阅。负责人逐项确认后才能用 `muninn contract twin ... --shared` 写入项目强制规则。

@@ -92,6 +92,7 @@ pub(super) fn edit_hint(
     scope: &str,
     paths: &[&str],
     original: Option<&HashMap<String, String>>,
+    track: bool,
 ) -> Option<String> {
     let edits = patch_lines(repo, ev);
     let prior = |rel: &str, raw: &str| {
@@ -112,6 +113,7 @@ pub(super) fn edit_hint(
         edits.as_ref(),
         &prior,
         original.is_none(),
+        track.then_some(scope),
     ) {
         return deliver(repo, home, ev, scope, note);
     }
@@ -222,12 +224,17 @@ pub(super) fn diff_hint(
     if let Some(note) = regression::checked(repo, home, scope_kind, &status) {
         return deliver(repo, home, ev, scope, note);
     }
-    if matches!(scope_kind, Delivery::Staged) {
+    if !matches!(scope_kind, Delivery::Staged) {
+        let reviews =
+            locales::checked_diff(repo, matches!(scope_kind, Delivery::Head), &status.entries);
+        if !reviews.is_empty() {
+            return first_hint(repo, home, ev, scope, reviews);
+        }
+    }
+    if !primary || scope.len() != 32 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let reviews =
-        locales::checked_diff(repo, matches!(scope_kind, Delivery::Head), &status.entries);
-    first_hint(repo, home, ev, scope, reviews)
+    regression::questions::delivery_check(repo, home, scope, &status.entries, scope_kind)
 }
 
 fn first_hint(

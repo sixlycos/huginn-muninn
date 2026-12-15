@@ -1,11 +1,30 @@
 //! Project-scoped Codex integration. Never enter the recording or undo hooks.
 use super::*;
 use crate::memory::auto::turn;
+use advice::regression::questions;
 
 fn id<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload[key]
         .as_str()
         .filter(|s| !s.trim().is_empty() && s.len() <= 256)
+}
+
+pub(super) fn turn_key(payload: &Value) -> Option<String> {
+    let key = serde_json::to_vec(&(id(payload, "session_id")?, id(payload, "turn_id")?)).ok()?;
+    Some(blake3::hash(&key).to_hex()[..32].to_string())
+}
+
+pub(super) fn full_turn(payload: &Value, harness: HarnessKind) -> Option<String> {
+    if harness == HarnessKind::Codex {
+        return turn_key(payload);
+    }
+    let key = serde_json::to_vec(&(
+        harness.as_str(),
+        id(payload, "session_id")?,
+        id(payload, "turn_id").or_else(|| id(payload, "prompt_id"))?,
+    ))
+    .ok()?;
+    Some(blake3::hash(&key).to_hex()[..32].to_string())
 }
 
 pub(crate) fn invocation(path: &str) -> Option<String> {
@@ -59,9 +78,8 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
     }
     let repo = discover_git_repo(cwd).filter(|r| r.repo_top == cwd)?;
     let session = id(payload, "session_id")?;
-    let key = serde_json::to_vec(&(session, id(payload, "turn_id")?)).ok()?;
-    let hash = blake3::hash(&key).to_hex();
-    let turn = &hash[..32];
+    let key = turn_key(payload)?;
+    let turn = key.as_str();
     match event {
         "PreToolUse" if ev.tool_name == "Bash" => {
             id(payload, "tool_use_id")?;
@@ -70,14 +88,22 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
             if input.len() != 1 {
                 return None;
             }
-            let mut output = if memory::codex_check(cmd, cwd) {
+            let mut output = if advice::main_agent(payload) && memory::codex_check(cmd, cwd) {
                 rewrite(cmd, turn)
             } else {
                 None
             };
-            if let Some(hint) = turn::notice(&repo, home, session).or_else(|| {
-                advice::diff_hint(&repo, home, &ev, turn, cmd, advice::main_agent(payload))
-            }) {
+            if let Some(hint) = turn::notice(&repo, home, session)
+                .or_else(|| {
+                    advice::diff_hint(&repo, home, &ev, turn, cmd, advice::main_agent(payload))
+                })
+                .or_else(|| {
+                    if output.is_some() || !advice::main_agent(payload) {
+                        return None;
+                    }
+                    questions::inspect(&repo, home, turn, cmd)?.deliver(&repo, home, turn, false)
+                })
+            {
                 let value = output.get_or_insert_with(
                     || json!({"hookSpecificOutput":{"hookEventName":"PreToolUse"}}),
                 );
@@ -112,11 +138,21 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                 })
                 .collect();
             let rel: Vec<_> = rel.iter().map(String::as_str).collect();
-            let note = advice::workflow_twins(&repo, home, turn, &paths, &ev)
-                .or_else(|| advice::edit_hint(&repo, home, &ev, turn, &rel, None))?;
+            let note = advice::workflow_twins(&repo, home, turn, &paths, &ev).or_else(|| {
+                advice::edit_hint(
+                    &repo,
+                    home,
+                    &ev,
+                    turn,
+                    &rel,
+                    None,
+                    advice::main_agent(payload),
+                )
+            })?;
             Some(format_post_tool_context(ev.harness, Some(&note)))
         }
-        "Stop" if payload["stop_hook_active"] != true => {
+        "Stop" if payload["stop_hook_active"] != true && advice::main_agent(payload) => {
+            questions::finish(&repo, home, turn);
             turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
         }
         _ => None,

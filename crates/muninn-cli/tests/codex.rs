@@ -387,6 +387,7 @@ fn codex_run_is_quiet_only_on_success_and_receipt_is_scoped_and_consumed() {
     assert_eq!(p.stop("first-turn"), json!({}));
     let last = p.receipt();
     assert_eq!(last["checks"]["passed"], 1);
+    assert_eq!(last["checks"]["test_commands_passed"], 1);
     assert_eq!(last["checks"]["failed"], 1);
     assert_eq!(last["checks"]["inconclusive"], 1);
     assert!(last["at_ms"].as_i64().unwrap() > 0);
@@ -1996,4 +1997,268 @@ fn retaining_a_nonempty_guard_suppresses_the_passive_hint() {
     baseline(&p);
     save(&p, path, &body(new));
     assert_eq!(p.workflow(saved(&p, path, old, new)), json!({}));
+}
+
+fn intent(p: &Project, cmd: &str) -> Value {
+    let mut e = p.bash(cmd);
+    e["session_id"] = json!("local");
+    e["turn_id"] = json!("turn");
+    e
+}
+
+#[test]
+fn gap_follows_the_changed_case_only_at_a_relevant_check() {
+    for full in [true, false] {
+        let p = Project::new();
+        let emit = |v| if full { p.hook(v) } else { p.workflow(v) };
+        let old = "export function view(msg) { return null; }";
+        let new =
+            "export function view(msg) { if (msg.kind === 'pending') return 1; return null; }";
+        let f = "src/view.js";
+        save(&p, f, old);
+        baseline(&p);
+        save(&p, f, new);
+        let e = saved(&p, f, old, new);
+        let cmd = "node --test tests/view.test.js";
+        let test =
+            "import { view } from '../src/view.js';\nassert.equal(view({kind:'pending'}),1);";
+        save(&p, "tests/view.test.js", test);
+        assert_eq!(emit(e), json!({}));
+        assert_eq!(emit(p.bash(cmd)), json!({}));
+        for c in [
+            "git status",
+            "node --check src/other.js",
+            "node --test tests/view.test.js && true",
+            "node --test ../test.js",
+            "node --test tests/unrelated.test.js",
+        ] {
+            assert_eq!(emit(intent(&p, c)), json!({}), "{c}");
+        }
+        for key in ["tool_target_is_remote", "is_subagent", "is_interrupt"] {
+            let mut event = intent(&p, cmd);
+            event[key] = json!(true);
+            assert_eq!(emit(event), json!({}));
+        }
+        save(&p, f, old);
+        assert_eq!(emit(intent(&p, cmd)), json!({}));
+        save(&p, f, new);
+        let reply = emit(intent(&p, cmd));
+        let h = &reply["hookSpecificOutput"];
+        let note = h["additionalContext"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("supplies this case itself")
+                && note.contains("planned check")
+                && note.contains("src/view.js:1")
+                && note.contains("tests/view.test.js:2"),
+            "{reply}"
+        );
+        assert!(!note.contains("pending") && !note.contains("passed"));
+        assert!(h.get("permissionDecision").is_none() && h.get("updatedInput").is_none());
+        assert_eq!(emit(intent(&p, "node --check src/view.js")), json!({}));
+    }
+}
+
+#[test]
+fn inline_comparison_of_the_changed_field_suppresses_a_gap_and_stop_clears_it() {
+    let p = Project::new();
+    let f = "src/pair.py";
+    let old = "def read(n): return {'left': n, 'right': 0}";
+    let new = "def read(n): return {'left': n, 'right': n+1}";
+    save(&p, f, new);
+    let edit = saved(&p, f, old, new);
+    assert_eq!(p.workflow(edit.clone()), json!({}));
+    let weak = "python3 -c \"from src.pair import read; assert read(1)['left'] == 1\"";
+    let strong = weak.replace("left", "right").replace("== 1", "== 2");
+    assert_eq!(p.workflow(intent(&p, &strong)), json!({}));
+    assert_eq!(
+        p.workflow(
+            json!({"hook_event_name":"Stop","cwd":p.root,"session_id":"local","turn_id":"turn"})
+        ),
+        json!({})
+    );
+    assert_eq!(p.workflow(intent(&p, weak)), json!({}));
+    p.workflow(edit);
+    assert!(p
+        .workflow(intent(&p, weak))
+        .to_string()
+        .contains("another field"));
+}
+
+#[test]
+fn tracked_branch_survives_another_patch_but_not_a_revert_or_a_different_stage() {
+    for revert in [false, true] {
+        let p = Project::new();
+        let file = "src/result.ts";
+        let old = "export function show(msg) { return 0; }";
+        let new = "export function show(msg) { if (msg.phase === 'open') return 1; return 0; }";
+        save(&p, file, old);
+        baseline(&p);
+        save(&p, file, new);
+        assert_eq!(p.workflow(saved(&p, file, old, new)), json!({}));
+        let next = if revert {
+            old.to_string()
+        } else {
+            format!("// comment\n{new}")
+        };
+        save(&p, file, &next);
+        let mut event = saved(&p, file, new, &next.replace('\n', "\n+"));
+        event["tool_use_id"] = json!("later");
+        assert_eq!(p.workflow(event), json!({}));
+        git(&p.root, &["add", file]);
+        assert_eq!(p.workflow(intent(&p, "git diff --check")), json!({}));
+        let r = p.workflow(intent(&p, "git diff --check HEAD"));
+        assert_eq!(r.to_string().contains("src/result.ts:2"), !revert, "{r}");
+        if revert {
+            assert_eq!(p.workflow(intent(&p, "tsc --noEmit")), json!({}));
+        }
+    }
+}
+
+#[test]
+fn a_planned_direct_comparison_quiets_weaker_checks_only_for_the_same_revision() {
+    let p = Project::new();
+    let file = "src/view.js";
+    let old = "export function view(x) { return {a:x,b:0}; }";
+    let new = "export function view(x) { return {a:x,b:x+1}; }";
+    save(&p, file, new);
+    p.workflow(saved(&p, file, old, new));
+    let test = "import {view} from './view.js';\nassert.equal(view(7).b,8);";
+    save(&p, "src/a.test.js", test);
+    save(&p, "src/b.test.js", &test.replace(".b,8", ".a,7"));
+    let weak = || p.workflow(intent(&p, "node --test src/b.test.js"));
+    assert_eq!(
+        p.workflow(intent(&p, "node --test src/a.test.js")),
+        json!({})
+    );
+    assert_eq!(weak(), json!({}));
+    assert!(p.receipt().is_null());
+    save(&p, "src/a.test.js", "// test removed");
+    assert!(weak().to_string().contains("another field"));
+}
+
+#[test]
+fn wrapped_success_uses_stable_sources_and_never_equates_a_suite_with_one_assertion() {
+    if Command::new("npm").arg("--version").output().is_err() {
+        return;
+    }
+    let p = Project::new();
+    let file = "src/view.js";
+    let old = "export function view(x) { return {a:x,b:0}; }";
+    let new = "export function view(x) { return {a:x,b:x+1}; }";
+    save(&p, file, new);
+    save(&p, "package-lock.json", "{}");
+    let test="import assert from 'node:assert/strict';\nimport {view} from './view.js';\nassert.equal(view(3).a,3);";
+    save(&p, "src/view.test.js", test);
+    let run = |script: &str| {
+        save(
+            &p,
+            "package.json",
+            &json!({"type":"module","scripts":{"test":script}}).to_string(),
+        );
+        let mut child = intent(&p, "npm test");
+        child["agent_id"] = json!("another");
+        assert_eq!(p.workflow(child), json!({}));
+        let decision = p.workflow(intent(&p, "npm test"));
+        assert!(decision["hookSpecificOutput"]["additionalContext"].is_null());
+        let cmd = decision["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap();
+        let args = cmd.split_once(" run ").unwrap().1;
+        let out = p
+            .cli()
+            .arg("run")
+            .args(args.split_ascii_whitespace())
+            .env("HOME", p.temp.path())
+            .env("npm_config_offline", "true")
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    p.workflow(saved(&p, file, old, new));
+    let (passed, out) = run("node -e \"process.exit(1)\"");
+    assert!(!passed && !out.contains("verification gap"));
+    let (passed, out) = run("node -e \"require('node:fs').appendFileSync('src/view.js',' ')\"");
+    assert!(passed && !out.contains("verification gap"), "{out}");
+    save(&p, file, new);
+    let (passed, out) = run("node --test src/view.test.js");
+    assert!(
+        passed
+            && out.contains("command passed")
+            && out.contains("nearby src/view.test.js:3")
+            && out.contains("another field"),
+        "{out}"
+    );
+    assert!(run("node --test src/view.test.js").1.is_empty());
+    p.workflow(
+        json!({"hook_event_name":"Stop","cwd":p.root,"session_id":"local","turn_id":"turn"}),
+    );
+    assert_eq!(p.receipt()["checks"]["test_commands_passed"], 3);
+    assert_eq!(p.receipt()["checks"]["static_commands_passed"], 0);
+}
+
+#[test]
+fn successful_static_check_does_not_establish_a_producer_value() {
+    let p = Project::new();
+    let source = "src/update.js";
+    let old = "export async function update(){const signal=await read();return null;}";
+    let new="export async function update(){const signal=await read();if(signal.phase==='deferred')return 2;return null;}";
+    save(&p, source, new);
+    save(
+        &p,
+        "package.json",
+        r#"{"scripts":{"typecheck":"node --check src/update.js"}}"#,
+    );
+    save(&p, "package-lock.json", "{}");
+    let patch = saved(&p, source, old, new);
+    assert_eq!(p.workflow(patch), json!({}));
+    let decision = p.workflow(intent(&p, "npm run typecheck"));
+    let cmd = decision["hookSpecificOutput"]["updatedInput"]["command"]
+        .as_str()
+        .unwrap();
+    assert!(decision["hookSpecificOutput"]["additionalContext"].is_null());
+    if Command::new("npm").arg("--version").output().is_err() {
+        return;
+    }
+    let out = p
+        .cli()
+        .arg("run")
+        .args(cmd.split_once(" run ").unwrap().1.split_ascii_whitespace())
+        .env("HOME", p.temp.path())
+        .env("npm_config_offline", "true")
+        .output()
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        out.status.success()
+            && text.contains("command passed")
+            && text.contains("Static checks")
+            && !text.contains("deferred"),
+        "{text}"
+    );
+    let dir = fs::read_dir(p.temp.path().join("home/auto-v2"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.path().join("questions-v1.json").is_file())
+        .unwrap()
+        .path();
+    let state = fs::read_to_string(dir.join("questions-v1.json")).unwrap();
+    for raw in [
+        "deferred",
+        "signal",
+        "local",
+        "phase",
+        "async function",
+        "npm run",
+    ] {
+        assert!(!state.contains(raw));
+    }
+    p.workflow(
+        json!({"hook_event_name":"Stop","cwd":p.root,"session_id":"local","turn_id":"turn"}),
+    );
+    assert_eq!(p.receipt()["checks"]["static_commands_passed"], 1);
+    assert_eq!(p.receipt()["checks"]["test_commands_passed"], 0);
+    assert_eq!(
+        fs::read_to_string(dir.join("questions-v1.json")).unwrap(),
+        "[]"
+    );
 }

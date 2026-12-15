@@ -410,17 +410,17 @@ pub fn handle_hook_command_full(
             }
 
             if is_shell_tool(&ev.tool_name)
-                && caps.can_capture_shell_failure
                 && ev.tool_args["run_in_background"].as_bool() != Some(true)
             {
                 if let (Some(repo), Some(cmd)) = (
                     discover_git_repo(&cwd).filter(|r| r.repo_top == cwd),
                     extract_shell_command(&ev.tool_args),
                 ) {
-                    memory::observe_shell(&repo, cm_home, &ev, &cmd);
+                    if caps.can_capture_shell_failure {
+                        memory::observe_shell(&repo, cm_home, &ev, &cmd);
+                    }
                     if matches!(ev.harness, HarnessKind::Claude | HarnessKind::Codex)
                         && ev.tool_name == "Bash"
-                        && advice::delivery(&cmd).is_some()
                         && ev.cwd.as_deref() == Some(cwd.as_path())
                         && ev.session_id.is_some()
                         && ev.tool_use_id.is_some()
@@ -428,14 +428,16 @@ pub fn handle_hook_command_full(
                         && eligibility::local_edit(&payload, &ev)
                         && advice::main_agent(&payload)
                     {
+                        let turn = codex::full_turn(&payload, ev.harness);
+                        let scope = turn.clone().unwrap_or_else(|| resolve_session_key(&ev));
                         if let Some(note) = advice::diff_hint(
-                            &repo,
-                            cm_home,
-                            &ev,
-                            &resolve_session_key(&ev),
-                            &cmd,
-                            true,
-                        ) {
+                            &repo, cm_home, &ev, &scope, &cmd, true,
+                        )
+                        .or_else(|| {
+                            let turn = turn.as_deref()?;
+                            advice::regression::questions::inspect(&repo, cm_home, turn, &cmd)?
+                                .deliver(&repo, cm_home, turn, false)
+                        }) {
                             // Never override a harness permission decision for a read.
                             return HookResponse::ok(json!({"hookSpecificOutput":{
                                "hookEventName":"PreToolUse","additionalContext":note
@@ -840,14 +842,22 @@ pub fn handle_hook_command_full(
                     Vec::new()
                 };
                 if cochange_notes.is_empty() && eligibility::local_edit(&payload, &ev) {
-                    let scope = format!(
-                        "{}:{}",
-                        session_key,
-                        payload["turn_id"].as_str().unwrap_or_default()
-                    );
-                    if let Some(note) =
-                        advice::edit_hint(repo, cm_home, &ev, &scope, &paths, Some(&old_sources))
-                    {
+                    let turn = codex::full_turn(&payload, ev.harness);
+                    let scope = turn.as_deref().unwrap_or(&session_key);
+                    let track = turn.is_some()
+                        && advice::main_agent(&payload)
+                        && cwd == repo.repo_top
+                        && ev.tool_use_id.is_some()
+                        && matches!(ev.harness, HarnessKind::Codex | HarnessKind::Claude);
+                    if let Some(note) = advice::edit_hint(
+                        repo,
+                        cm_home,
+                        &ev,
+                        scope,
+                        &paths,
+                        Some(&old_sources),
+                        track,
+                    ) {
                         cochange_notes.push(note);
                     }
                 }
@@ -1063,7 +1073,19 @@ pub fn handle_hook_command_full(
             ))
         }
 
-        HookLifecycle::Stop => HookResponse::ok(format_stop_allow(ev.harness)),
+        HookLifecycle::Stop => {
+            if advice::main_agent(&payload)
+                && eligibility::local_edit(&payload, &ev)
+                && ev.cwd.as_deref() == Some(cwd.as_path())
+            {
+                if let Some(turn) = codex::full_turn(&payload, ev.harness) {
+                    if let Some(repo) = discover_git_repo(&cwd).filter(|r| r.repo_top == cwd) {
+                        advice::regression::questions::finish(&repo, cm_home, &turn);
+                    }
+                }
+            }
+            HookResponse::ok(format_stop_allow(ev.harness))
+        }
 
         _ => HookResponse::ok(json!({})),
     }

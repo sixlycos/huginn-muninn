@@ -8,6 +8,7 @@ use regex::Regex;
 use std::sync::{LazyLock, OnceLock};
 
 mod facts;
+pub(crate) mod questions;
 mod routes;
 mod signals;
 use crate::memory::patterns::{digest, Index};
@@ -431,7 +432,12 @@ pub(super) fn edited(
     edits: Option<&BTreeMap<String, Vec<&str>>>,
     prior: &Prior<'_>,
     check_rules: bool,
+    turn: Option<&str>,
 ) -> Option<String> {
+    let pending = turn
+        .filter(|_| paths.iter().any(|f| script(f) || f.ends_with(".py")))
+        .and_then(|id| questions::pending(repo, home, id))
+        .unwrap_or_default();
     // The full recorder already reports project invariants.
     let rules = if check_rules {
         rules(repo)
@@ -446,38 +452,43 @@ pub(super) fn edited(
             edits.is_none_or(|map| {
                 map.get(*f).is_some_and(|lines| {
                     let js = script(f);
+                    let watch = pending.contains_key(*f)
+                        || (turn.is_some() && questions::relevant(f, lines));
                     lines.len() <= 4096
-                        && lines.iter().any(|l| {
-                            (js && l.starts_with(['+', '-'])
-                                && (l.contains("const ")
-                                    || l.contains("let ")
-                                    || l.contains("var ")
-                                    || l.contains("function ")
-                                    || l.contains("import ")
-                                    || l.contains("class ")
-                                    || l.contains('`')
-                                    || l.contains(".slice(")
-                                    || l.contains(".substring(")
-                                    || l.contains("JSON.stringify(")
-                                    || l.contains("===")
-                                    || l.contains("!==")
-                                    || l.contains("(null)")
-                                    || l.contains("(undefined)")
-                                    || l.contains("('')")
-                                    || l.contains("(\"\")")
-                                    || l.contains(':')))
-                                || (f.ends_with(".json") && l.starts_with('+') && l.contains(':'))
-                                || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
-                                || (l.starts_with('+')
-                                    && (l.contains("\\n")
-                                        || l.contains("\\t")
-                                        || l.contains("data-")
-                                        || l.contains("sku")))
-                                || (l.starts_with('-')
-                                    && (l.contains(['<', '>', '"', '\''])
-                                        || l.contains("||")
-                                        || l.contains("??")))
-                        })
+                        && (watch
+                            || lines.iter().any(|l| {
+                                (js && l.starts_with(['+', '-'])
+                                    && (l.contains("const ")
+                                        || l.contains("let ")
+                                        || l.contains("var ")
+                                        || l.contains("function ")
+                                        || l.contains("import ")
+                                        || l.contains("class ")
+                                        || l.contains('`')
+                                        || l.contains(".slice(")
+                                        || l.contains(".substring(")
+                                        || l.contains("JSON.stringify(")
+                                        || l.contains("===")
+                                        || l.contains("!==")
+                                        || l.contains("(null)")
+                                        || l.contains("(undefined)")
+                                        || l.contains("('')")
+                                        || l.contains("(\"\")")
+                                        || l.contains(':')))
+                                    || (f.ends_with(".json")
+                                        && l.starts_with('+')
+                                        && l.contains(':'))
+                                    || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
+                                    || (l.starts_with('+')
+                                        && (l.contains("\\n")
+                                            || l.contains("\\t")
+                                            || l.contains("data-")
+                                            || l.contains("sku")))
+                                    || (l.starts_with('-')
+                                        && (l.contains(['<', '>', '"', '\''])
+                                            || l.contains("||")
+                                            || l.contains("??")))
+                            }))
                 })
             })
         })
@@ -498,14 +509,20 @@ pub(super) fn edited(
                     .is_some_and(|lines| text_only(f, lines))
         })
         .filter(|f| {
-            related.relevant(
-                repo,
-                &rules,
-                f,
-                !edits
-                    .and_then(|m| m.get(*f))
-                    .is_some_and(|lines| literal_only(lines)),
-            )
+            pending.contains_key(*f)
+                || (turn.is_some()
+                    && f.ends_with(".py")
+                    && edits.is_some_and(|m| {
+                        m.get(*f).is_some_and(|lines| questions::relevant(f, lines))
+                    }))
+                || related.relevant(
+                    repo,
+                    &rules,
+                    f,
+                    !edits
+                        .and_then(|m| m.get(*f))
+                        .is_some_and(|lines| literal_only(lines)),
+                )
         })
         .collect();
     let changes: Vec<_> = read(repo, files)
@@ -519,7 +536,11 @@ pub(super) fn edited(
             .then_some((file, old, after))
         })
         .collect();
-    review(&related, repo, &rules, &changes).or_else(test_gap)
+    let note = review(&related, repo, &rules, &changes).or_else(test_gap);
+    if let Some(turn) = turn.filter(|_| note.is_none()) {
+        questions::track(repo, home, turn, &changes, edits, pending);
+    }
+    note
 }
 
 pub(super) fn checked(
@@ -587,9 +608,10 @@ pub(crate) fn verification(
     repo: &GitRepoPaths,
     inspected: &[String],
     dirty: &[String],
-    links: &BTreeMap<String, BTreeSet<String>>,
+    evidence: &mut crate::verify::evidence::Evidence,
     preview: bool,
 ) -> Vec<String> {
+    let links = &evidence.test_links;
     let dirty: BTreeSet<_> = dirty.iter().map(String::as_str).collect();
     let roots = inspected
         .iter()
@@ -599,7 +621,7 @@ pub(crate) fn verification(
                 || script(f)
                 || matches!(
                     f.rsplit('.').next(),
-                    Some("htm" | "html" | "json" | "jsx" | "tsx")
+                    Some("htm" | "html" | "json" | "jsx" | "tsx" | "py")
                 )
         })
         .take(LIMIT)
@@ -614,17 +636,18 @@ pub(crate) fn verification(
         return vec![];
     }
     let mut paths = roots.clone();
-    if !preview && index.enabled() {
-        for f in &roots {
-            if let Some(tests) = links.get(*f) {
-                for t in tests
-                    .iter()
-                    .filter(|s| safe(s) && is_test_rel_path(s))
-                    .take(3)
-                {
-                    if paths.len() < LIMIT * 2 && !paths.contains(&t.as_str()) {
-                        paths.push(t);
-                    }
+    for f in &roots {
+        if (preview || !index.enabled()) && !dirty.contains(f) {
+            continue;
+        }
+        if let Some(tests) = links.get(*f) {
+            for t in tests
+                .iter()
+                .filter(|s| safe(s) && is_test_rel_path(s))
+                .take(3)
+            {
+                if paths.len() < LIMIT * 2 && !paths.contains(&t.as_str()) {
+                    paths.push(t);
                 }
             }
         }
@@ -645,9 +668,33 @@ pub(crate) fn verification(
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("");
         let mut r = facts::Review::inspect(file, old, new);
+        let questions = muninn_polyglot::observation::changed(Path::new(file), old, new);
+        if !questions.is_empty() {
+            evidence.observation_inputs.insert(file.into(), digest(new));
+        }
+        evidence
+            .questions
+            .extend(questions.iter().enumerate().map(|(slot, q)| {
+                crate::verify::evidence::ReviewPoint {
+                    source: file.into(),
+                    line: q.line,
+                    subject: q.subject,
+                    slot,
+                }
+            }));
         if let Some(tests) = links.get(file) {
             for t in tests {
                 if let Some(raw) = input.get(t).filter(|_| is_test_rel_path(t)) {
+                    if !questions.is_empty() {
+                        evidence.observation_inputs.insert(t.clone(), digest(raw));
+                        crate::verify::evidence::observe(
+                            &mut evidence.observations,
+                            file,
+                            &questions,
+                            t,
+                            raw,
+                        );
+                    }
                     r.entry.tests.insert(t.clone(), digest(raw));
                 }
             }
@@ -695,4 +742,23 @@ pub(crate) fn verification(
                 .or_else(|| r.message(&index).map(|(_, note)| note))
         }))
         .collect()
+}
+
+// Test code and other editors can change either side during verification.
+// Drop uncertain associations without changing any test receipt.
+pub(crate) fn revalidate(repo: &GitRepoPaths, evidence: &mut crate::verify::evidence::Evidence) {
+    let inputs = std::mem::take(&mut evidence.observation_inputs);
+    if inputs.is_empty() {
+        return;
+    }
+    let current = read(repo, inputs.keys().map(String::as_str).collect());
+    let unchanged = |path: &str| {
+        current
+            .get(path)
+            .is_some_and(|text| inputs.get(path) == Some(&digest(text)))
+    };
+    evidence.questions.retain(|q| unchanged(&q.source));
+    evidence
+        .observations
+        .retain(|s| unchanged(&s.source) && unchanged(&s.test));
 }

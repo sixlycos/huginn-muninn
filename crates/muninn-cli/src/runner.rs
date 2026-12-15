@@ -509,7 +509,13 @@ A missing match in truncated output does not prove absence."
                 && crate::memory::codex_check(&commands[0].join(" "), &cwd),
             "Expected a single recognized Codex check"
         );
-        Some((repo, turn))
+        let candidate = crate::hook::advice::regression::questions::inspect(
+            &repo,
+            &muninn_protocol::resolve_muninn_home(),
+            turn,
+            &commands[0].join(" "),
+        );
+        Some((repo, turn, candidate))
     } else {
         None
     };
@@ -541,16 +547,31 @@ A missing match in truncated output does not prove absence."
             break;
         }
     }
-    if let Some((repo, turn)) = codex {
+    if let Some((repo, turn, candidate)) = codex {
         let row = &results[0];
         // Receipt storage may be read-only in the host sandbox.
         let _ = crate::memory::auto::turn::focused(
             &repo,
             &muninn_protocol::resolve_muninn_home(),
             turn,
+            commands[0],
             row,
         );
         if row.exit == 0 && !row.inconclusive {
+            if let Some(before) = candidate.filter(|_| !row.incomplete) {
+                let home = muninn_protocol::resolve_muninn_home();
+                let after = crate::hook::advice::regression::questions::inspect(
+                    &repo,
+                    &home,
+                    turn,
+                    &commands[0].join(" "),
+                );
+                if after.as_ref() == Some(&before) {
+                    if let Some(note) = before.deliver(&repo, &home, turn, true) {
+                        println!("{note}");
+                    }
+                }
+            }
             return Ok(exit);
         }
     }

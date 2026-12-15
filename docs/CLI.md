@@ -28,6 +28,19 @@ A directory or a changed production file requests impact analysis. A test file n
 
 Where a Node project specifies test groups, loaders and ordering, Muninn narrows only understood file selection. An opaque setup, a separate database suite or a file outside those selectors may require the original project entry point. Review its prerequisites and authorization before running it. Keep your release checks. An exit of 0 alone does not establish business coverage.
 
+### What the assertion checks
+
+Suppose a function returns an ID and a rank. The patch changes the rank calculation. A passing test compares the ID. Muninn can point to both lines and suggest checking the changed field. For a changed branch on an input field, a hand-built example tells us which input the test supplied. Whether the upstream code actually produces it remains a separate question.
+
+In `verify --json`, join `questions` to `observations` by `source` and `slot` within one report. A question identifies a changed input comparison or returned field and its line. A missing observation means no matching direct assertion was recognized in the inspected tests. For each test and question, the strongest recognized comparison carries two separate kinds of evidence.
+
+- `observes` describes syntax. `other_field` compares another result field. `other_case` supplies a different literal for the compared input field. `fixture` supplies the literal in the branch. `call_input` passes a call result whose actual value is unknown. `field_comparison` checks the changed field. None establishes execution of that line.
+- `target` reports the linked test target's own `planned`, `passed`, `cached`, `group_only`, `failed` or `not_run` status. An individual pass can surface one comparison gap in the terminal. Associations are discarded if the source or test changed during the run. The check plan, proofs and exit status stay independent.
+
+With the Codex project workflow or full Codex/Claude hooks, a successful local edit can leave a question for a later check in the same turn. The host must supply stable session and turn identifiers (a matching prompt ID also works for full Claude hooks). Direct Node and pytest test paths, simple quoted inline checks, selected static checks and standalone delivery checks can receive a short advisory before execution. A planned comparison can suppress redundant advice without recording a pass. For a project check wrapped by Huginn, a hint waits for a successful, conclusive command and matching source and test snapshots. A nearby assertion is a reading suggestion. A suite or typecheck result cannot establish that the nearby test ran. The new review sends at most one gap per turn under ordinary use, adds no commands and never blocks completion. Sessions that finish without an observed check can stay silent.
+
+The parser handles a subset of JavaScript, TypeScript and Python. It looks for named functions, direct field comparisons against literals, returned object or dictionary entries, named imports and simple equality assertions. Dynamic calls, aliases through other modules, complex fixtures and framework setup can hide relevant evidence. The edit path tracks up to four eligible sources per patch and eight questions per source. Parsing skips files over 96 KiB and has local time and node limits. Hook checks read at most ten eligible files, including current sources and nearby tests. The CLI can use the existing verifier's test links. No coverage instrumentation or extra project execution is involved.
+
 ### Challenging a passing test
 
 Use `muninn verify path/to/file.test.ts --mutate --json` only when the project and test are trusted and safe to repeat. Choose one file selected by a direct `node --test` project command. The configured `--import tsx` loader and test concurrency are supported. Opaque scripts, custom setup, chained groups and multiple eligible files can leave the diagnostic skipped. Ordinary verification and hooks never enable it automatically. It cannot be combined with `--fast` or saved logs.
@@ -175,12 +188,13 @@ Changing the test, branch, relevant manifests, root lockfile, build or Cargo con
 
 ### Codex turn receipt
 
-The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at Stop for a turn with recorded activity. There is no success message in the model context. A repeated Stop or a turn with no work is silent. `muninn receipt` reads the last recorded turn in this worktree with its UTC timestamp. Reading it again has no side effects. `muninn receipt --json` returns `null` before the first receipt.
+The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at Stop for a turn with recorded activity. Stop adds no success message to the model context. A repeated Stop or a turn with no work is silent. `muninn receipt` reads the last recorded turn in this worktree with its UTC timestamp. Reading it again has no side effects. `muninn receipt --json` returns `null` before the first receipt.
 
 | JSON field | Evidence |
 | --- | --- |
 | `at_ms` | UTC time of the Stop snapshot in Unix milliseconds |
 | `checks.passed`, `failed`, `incomplete`, `inconclusive` | Foreground checks completed by the runner. A zero exit with a recognized empty suite or error is inconclusive |
+| `checks.test_commands_passed`, `checks.static_commands_passed` | Successful test invocations and successful compilation, type, lint or format checks respectively. These count commands across the turn, including checks before later edits |
 | `checks.hidden_bytes` | Sum of stdout and stderr bytes withheld from successful foreground checks. This measures output volume only |
 | `checks.hints` | History hints actually included with a diagnostic |
 | `auto` | Batch counters from the worktree receipt, restricted to the same session and turn. `queued` counts distinct commands waiting to start, `unfinished` counts started batches with no recorded outcome and `unverified` counts queued sources that could not proceed |

@@ -1056,3 +1056,47 @@ export function submit(x){return take(give(x));}
     assert_eq!(b["status"], "passed");
     assert!(b["mutation"].get("unobserved").is_none());
 }
+
+#[test]
+fn assertions_and_execution_are_independent_axes_of_evidence() {
+    if !node() {
+        return;
+    }
+    let tmp = fixture();
+    let root = tmp.path();
+    fs::write(
+        root.join("package.json"),
+        r#"{"type":"module","scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    let src = "export function rank(n) { return { id: n, position: n + 1 }; }";
+    fs::write(root.join("rank.js"), src).unwrap();
+    commit_fixture(root, "rank.js");
+    fs::write(root.join("rank.js"), src.replace("+ 1", "+ 2")).unwrap();
+    let body="import assert from 'node:assert/strict';\nimport { rank } from './rank.js';\nassert.equal(rank(5).id,5);\n";
+    let test = root.join("rank.test.js");
+    fs::write(&test, body).unwrap();
+    let review = |args: &[&str], code, observation: &str, receipt: &str| {
+        let report = check(root, args, code);
+        let site = &report["observations"][0];
+        let point = &report["questions"][0];
+        assert_eq!(point["source"], "rank.js");
+        assert_eq!(point["slot"], site["slot"]);
+        assert_eq!(site["observes"], observation, "{report}");
+        assert_eq!(site["target"], receipt, "{report}");
+        assert_eq!(site["assertion_line"], 3);
+        assert_eq!(site["subject"], "result_field");
+        assert!(!site.to_string().contains("position"));
+    };
+    review(&["rank.js", "--fast"], 0, "other_field", "planned");
+    review(&["rank.js"], 0, "other_field", "passed");
+    review(&["rank.js"], 0, "other_field", "cached");
+    fs::write(&test, body.replace(".id,5", ".position,6")).unwrap();
+    review(&["rank.js"], 1, "field_comparison", "failed");
+    fs::write(&test, body.replace(".id,5", ".position,7")).unwrap();
+    review(&["rank.js"], 0, "field_comparison", "passed");
+    fs::write(&test, format!("{body}import fs from 'node:fs'; fs.appendFileSync(new URL('./rank.js',import.meta.url), ' ');")).unwrap();
+    let report = check(root, &["rank.js"], 0);
+    assert!(report.get("observations").is_none() && report.get("questions").is_none());
+    assert_eq!(report["test_evidence"]["rank.test.js"], "passed");
+}

@@ -33,7 +33,7 @@ use crate::trace_audit::{
     attach_runtime_file_auditors, harvest_confined_reads, DynamicFootprintStore,
 };
 
-mod evidence;
+pub(crate) mod evidence;
 pub(crate) mod locales;
 mod mutation;
 use evidence::{Evidence, Status};
@@ -1585,7 +1585,7 @@ pub fn execute_verify(
             repo,
             &inspected,
             dirty_files,
-            &evidence.test_links,
+            &mut evidence,
             fast_in_memory_only,
         );
     }
@@ -1856,6 +1856,9 @@ pub fn execute_verify(
         }
     }
 
+    if let Some(repo) = repo {
+        crate::hook::advice::regression::revalidate(repo, &mut evidence);
+    }
     evidence.finish(graph, &verifiers, &outcomes, false);
     if all_verifiers_ok && evidence.incomplete_tests.is_empty() {
         for (v, out) in verifiers.iter().zip(&outcomes) {
@@ -1913,6 +1916,9 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
     }
     if let Some(m) = &e.mutation {
         lines.push(m.summary());
+    }
+    if let Some(note) = e.observation_gap() {
+        lines.push(format!("  {note}"));
     }
     for review in e.transition_reviews.iter().take(3) {
         lines.push(format!("  {review}"));

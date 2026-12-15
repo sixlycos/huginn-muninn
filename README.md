@@ -120,6 +120,8 @@ Partial test runs are only useful if they don't hide breakage. `muninn verify` c
 
 **Check both ends of a format change.** When a writer and reader in one file previously agreed, a [round trip hint](docs/CLI.md#local-relationship-checks) can flag swapped fields or mismatched delimiters. The check runs locally without executing project code.
 
+**See what the assertion checks.** A test can pass by comparing an unchanged field. For supported Python, JavaScript and TypeScript changes, Muninn can point from the changed line to the assertion and identify a missing comparison or a case supplied by the test itself. [Read the evidence](docs/CLI.md#what-the-assertion-checks). This uses existing checks and adds no test runs.
+
 **Challenge a passing test.** When a patch replaces a nonempty check with one that accepts empty results, the edit hook can point to the assertion. In a trusted checkout, [`muninn verify path/to/file.test.js --mutate`](docs/CLI.md#challenging-a-passing-test) prioritizes those weak spots and can flag two functions tested separately. Only this explicit request runs up to two extra copies of the Node test.
 
 **Review before sharing.** Related copy and co-edits appear as suggestions. Independent checks can strengthen or weaken a reminder. `muninn contract export` now reviews candidates without changing shared rules. Only use `muninn contract twin ... --shared` after the project owner approves that specific pair.

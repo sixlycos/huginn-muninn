@@ -6,6 +6,7 @@ pub mod flow;
 pub mod graph;
 pub mod index_cache;
 pub mod languages;
+pub mod observation;
 pub mod resolver;
 pub mod transition;
 

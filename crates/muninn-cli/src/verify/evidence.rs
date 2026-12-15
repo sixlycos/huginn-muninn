@@ -3,6 +3,7 @@
 use super::*;
 use crate::trace_audit::is_typecheck_verifier;
 use muninn_polyglot::causal::is_test_rel_path;
+use muninn_polyglot::observation::{observations, Observation, Question, Subject};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +56,12 @@ pub struct Evidence {
     pub locale_reviews: Vec<locales::LocaleReview>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transition_reviews: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observations: Vec<AssertionSite>,
+    #[serde(skip)]
+    pub(crate) observation_inputs: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<ReviewPoint>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub test_evidence: BTreeMap<String, Receipt>,
     pub requested_tests: BTreeSet<String>,
@@ -437,6 +444,13 @@ impl Evidence {
                 }
             }
         }
+        for site in &mut self.observations {
+            site.target = self
+                .test_evidence
+                .get(&site.test)
+                .copied()
+                .unwrap_or(Receipt::NotRun);
+        }
         for path in self.requested_tests.difference(&accounted) {
             let reason = missing.remove(path).unwrap_or_else(|| {
                 if fast {
@@ -556,4 +570,100 @@ pub fn not_run(root: &Path, v: &AffectedVerifier, exit: i32, raw: &str) -> Optio
         });
     (empty || skipped || empty_rust)
         .then(|| "runner reported zero active tests (empty, skipped or pending)".to_owned())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewPoint {
+    pub source: String,
+    pub line: usize,
+    pub slot: usize,
+    pub subject: Subject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssertionSite {
+    pub source: String,
+    pub line: usize,
+    pub subject: Subject,
+    pub test: String,
+    pub assertion_line: usize,
+    pub observes: Observation,
+    pub target: Receipt,
+    // Two changed keys may occupy the same source line.
+    pub slot: usize,
+}
+
+pub(crate) fn observe(
+    sites: &mut Vec<AssertionSite>,
+    source: &str,
+    questions: &[Question],
+    test: &str,
+    raw: &str,
+) {
+    if sites.len() >= 64 {
+        return;
+    }
+    for (slot, hit) in observations(Path::new(source), questions, Path::new(test), raw)
+        .into_iter()
+        .enumerate()
+    {
+        if sites.len() >= 64 {
+            break;
+        }
+        if let Some((observes, assertion_line)) = hit {
+            let q = &questions[slot];
+            sites.push(AssertionSite {
+                source: source.into(),
+                line: q.line,
+                subject: q.subject,
+                test: test.into(),
+                assertion_line,
+                observes,
+                target: Receipt::Planned,
+                slot,
+            });
+        }
+    }
+}
+
+impl AssertionSite {
+    pub fn gap(&self) -> Option<&'static str> {
+        match self.observes {
+            Observation::OtherField => {
+                Some("assertion compares another field. Check the changed return field.")
+            }
+            Observation::OtherCase => Some(
+                "assertion supplies a different case. Check the changed branch with real input.",
+            ),
+            Observation::Fixture => {
+                Some("assertion supplies this case itself. Check whether the producer emits it.")
+            }
+            Observation::CallInput | Observation::FieldComparison => None,
+        }
+    }
+    pub fn strongest(&self, sites: &[Self]) -> bool {
+        !sites.iter().any(|s| {
+            s.source == self.source
+                && s.slot == self.slot
+                && s.target == self.target
+                && s.observes > self.observes
+        })
+    }
+}
+impl Evidence {
+    pub(super) fn observation_gap(&self) -> Option<String> {
+        self.observations
+            .iter()
+            .filter(|s| s.target == Receipt::Passed && s.strongest(&self.observations))
+            .find_map(|s| {
+                Some(format!(
+                    "? verification gap · {}:{} · {}:{} target passed · {}",
+                    s.source,
+                    s.line,
+                    s.test,
+                    s.assertion_line,
+                    s.gap()?
+                ))
+            })
+    }
 }
