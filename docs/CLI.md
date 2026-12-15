@@ -141,6 +141,7 @@ This narrow rule covers recognized assertions in diagnostics. Plain output and u
 | --- | --- |
 | `muninn guide` | Print the agent skill without discovering a repo or installing anything |
 | `muninn demo` | Time two local commands and replay simulated IDE events in temporary projects |
+| `muninn replay PACK.json [BASELINE [CANDIDATE]] [--json]` | [Evaluate the project hook offline](./REPLAY.md) with optional trusted absolute binary paths. Reports event differences and label accuracy by source |
 | `muninn demo --html demo.html` | Create a stand-alone, interactive example with the same learning logic |
 | `muninn recall --html project.html` | Snapshot active local compiler recoveries and current and archived project command revisions |
 

@@ -53,6 +53,8 @@ cargo run --quiet --locked --bin muninn -- demo
 
 The demo creates two temporary projects so you can watch a verified fix in the first project turn into a one-line hint in the second. Your editor settings stay untouched.
 
+To measure when the project hook intervenes, run `cargo run --quiet --locked --bin muninn -- replay examples/replay.json`. These six labelled examples run offline without a model. [Compare two builds on the same events](./docs/REPLAY.md) to see added, lost or changed hints and how often quiet controls stayed quiet.
+
 Once you've [installed the `muninn` binary](./docs/ADE_SETUP.md#1-install-the-muninn-binary), try this read-only prompt in any repo — no hooks required:
 
 > Read the output of `muninn guide`. Use `muninn slice` to inspect a symbol's implementation, types, callers, and covering tests in one turn, or use one `muninn run` call to check the current branch, staged and unstaged changes, and the latest commit. Leave the files untouched.

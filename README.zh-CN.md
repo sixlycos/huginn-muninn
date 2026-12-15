@@ -53,6 +53,8 @@ cargo run --quiet --locked --bin muninn -- demo
 
 演示会在两个临时项目里重现同一类编译错误，让你直观看到第一个项目里验证过的改法如何变成第二个项目里的一行提示，全程不触碰任何编辑器配置。
 
+要看双鸦何时主动提醒，可在源码目录运行 `cargo run --quiet --locked --bin muninn -- replay examples/replay.json`。这 6 个带标注的示例全程离线，无需调用模型。还可以[用相同事件对照两个版本](./docs/REPLAY.md)，查看新增、消失或改变的提醒，以及哪些本应安静的操作受到了打扰。
+
 [装好 `muninn` 可执行文件](./docs/ADE_SETUP.md#1-install-the-muninn-binary)后，无需配置 Hook，在任意仓库里对编程助手发这句只读指令即可上手：
 
 > 先读一遍 `muninn guide` 的输出，再用 `muninn slice` 一轮看清目标符号的实现、跨文件类型、调用现场与守护测试，或用一条 `muninn run` 同时查完当前分支、已暂存和未暂存的改动、最近一次提交。只看，不改文件。

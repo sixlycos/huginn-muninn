@@ -8,6 +8,7 @@ mod impact;
 mod init;
 mod kernel;
 mod memory;
+mod replay;
 mod runner;
 mod status;
 mod trace_audit;
@@ -67,6 +68,7 @@ CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + REPO IMPACT REPLAY):
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn guide                             Print the portable agent skill
+  muninn replay PACK.json [BASELINE [CANDIDATE]] [--json]   Compare project hooks offline using trusted absolute binary paths
   muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
@@ -329,6 +331,9 @@ fn run() -> Result<i32> {
     if matches!(args[0].as_str(), "-V" | "--version" | "version") {
         println!("muninn {}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
+    }
+    if args[0] == "replay" {
+        return replay::run(&args[1..]);
     }
     if args[0] == "run" {
         return runner::run(&args[1..]);

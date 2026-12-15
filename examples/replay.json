@@ -1,0 +1,198 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": 1,
+      "source": "simulated",
+      "base": {
+        "clock.js": "export function read(n){return {id:n, ms:n};}\n",
+        "clock.test.js": "import assert from 'node:assert/strict';\nimport {read} from './clock.js';\nassert.equal(read(2).id,2);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: clock.js\n@@\n-export function read(n){return {id:n, ms:n};}\n+export function read(n){return {id:n, ms:n*1000};}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test clock.test.js",
+          "expect": {
+            "gap": {
+              "file": "clock.js",
+              "line": 1
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "node --test clock.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "source": "simulated",
+      "base": {
+        "clock.js": "export function read(n){return {id:n, ms:n};}\n",
+        "clock.test.js": "import assert from 'node:assert/strict';\nimport {read} from './clock.js';\nassert.equal(read(2).ms,2000);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: clock.js\n@@\n-export function read(n){return {id:n, ms:n};}\n+export function read(n){return {id:n, ms:n*1000};}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test clock.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test clock.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "source": "simulated",
+      "base": {
+        "line.py": "def label(x): return 0\n",
+        "test_line.py": "from line import label\nfrom factory import produce\ndef test_label():\n    assert label({'stage':'ready'})==1\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: line.py\n@@\n-def label(x): return 0\n+def label(x): return 1 if x['stage']=='ready' else 0\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_line.py",
+          "expect": {
+            "gap": {
+              "file": "line.py",
+              "line": 1
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_line.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "source": "simulated",
+      "base": {
+        "line.py": "def label(x): return 0\n",
+        "test_line.py": "from line import label\nfrom factory import produce\ndef test_label():\n    assert label(produce())==1\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: line.py\n@@\n-def label(x): return 0\n+def label(x): return 1 if x['stage']=='ready' else 0\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_line.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_line.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "source": "simulated",
+      "base": {
+        "read.ts": "export function view(x){return 0;}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: read.ts\n@@\n-export function view(x){return 0;}\n+export function view(x){if(x.mode==='detail')return 1;return 0;}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "tsc --noEmit",
+          "expect": {
+            "gap": {
+              "file": "read.ts",
+              "line": 1
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "tsc --noEmit",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "source": "simulated",
+      "base": {
+        "read.ts": "export function view(x){return 0;}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: read.ts\n@@\n-export function view(x){return 0;}\n+export function view(x){return 0;} // unit\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "tsc --noEmit",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "tsc --noEmit",
+          "expect": "quiet"
+        }
+      ]
+    }
+  ]
+}
