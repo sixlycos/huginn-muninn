@@ -20,7 +20,7 @@
 When you already know the edit and its test, use the project's own command. Use Muninn when the scope is uncertain, tests are hard to select, or related files are easy to miss. These tools run locally.
 
 - **Trace an unfamiliar change (`muninn slice`)** — Inspect code, types, callers, co-changes and checks within a default budget of about 1,400 tokens. Follow up where evidence is missing.
-- **Check affected work (`muninn verify`)** — Run affected tests and type checks or reuse valid proofs. Use `muninn verify --fast` for a preview without running tests. Both modes can flag new differences between locale files for review. With a supported edit hook enabled, a missed partner or changed locale field can also surface after an edit, without a separate command.
+- **Check affected work (`muninn verify`)** — Run affected tests and type checks or reuse valid proofs. Use `muninn verify --fast` for a preview without running tests. Both modes can flag new differences between locale files for review. With a supported edit hook enabled, Muninn can point out lost navigation or form fields, an expectation that still uses a removed value, or a boundary change with a related test. [These optional reminders](./docs/CLI.md#previewing-checks-and-reviewing-locale-changes) also cover declared partners and locale differences.
 - **Batch commands and remember fixes (`muninn run` & `muninn recall`)** — Run independent reads in parallel with `:::`, pick failing assertions out of noisy logs with `--focus`, and surface compiler fixes already verified on your machine.
 
 `git diff` doesn't need to wait for `git status`. In one shell call, an agent checks the current branch, staged and unstaged changes, and the latest commit:

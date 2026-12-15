@@ -206,7 +206,8 @@ pub(crate) fn local_git(root: &Path) -> Command {
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+        .env_remove("GIT_INDEX_FILE")
+        .env("GIT_NO_LAZY_FETCH", "1");
     cmd
 }
 
@@ -247,7 +248,7 @@ pub(crate) fn status_without_filters(root: &Path) -> bool {
 // A fresh checkout can require a slow stat refresh. Limit the optional
 // discovery process, never the user's own Git command. Treat a full pipe,
 // a slow repository or a large change as insufficient evidence.
-fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
+pub(crate) fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
     if !status_without_filters(root) {
         return None;
     }
@@ -263,6 +264,15 @@ fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
             "--",
             "*.html",
             "*.json",
+            "*.htm",
+            "*.ts",
+            "*.tsx",
+            "*.js",
+            "*.jsx",
+            "*.mjs",
+            "*.py",
+            "*.rs",
+            "*.go",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -295,10 +305,7 @@ fn diff_candidates(root: &Path) -> Option<Vec<u8>> {
 
 // A whole-diff check can include changes by other tools. Only inspect groups
 // with at least two modified members, and never mix index and worktree bases.
-pub(crate) fn checked_diff(repo: &GitRepoPaths, head: bool) -> Vec<LocaleReview> {
-    let Some(bytes) = diff_candidates(&repo.repo_top) else {
-        return vec![];
-    };
+pub(crate) fn checked_diff(repo: &GitRepoPaths, head: bool, bytes: &[u8]) -> Vec<LocaleReview> {
     let mut groups = BTreeMap::<_, Vec<String>>::new();
     let mut excluded = BTreeSet::new();
     for entry in bytes.split(|&b| b == 0).filter(|e| e.len() > 3) {
@@ -374,7 +381,7 @@ fn siblings(
 
 // Only request already eligible files. Tree modes and sizes are checked
 // before reading any blob. Up to 24 OIDs fit in a single small stdin write.
-fn previous(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<u8>>> {
+pub(crate) fn previous(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<u8>>> {
     use std::io::Write;
     if paths.is_empty() {
         return Some(BTreeMap::new());

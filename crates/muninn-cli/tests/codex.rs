@@ -1137,3 +1137,212 @@ fn workflow_diff_check_skips_external_content_filters() {
     assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
     assert!(!p.root.join("filter-invoked").exists());
 }
+
+#[test]
+fn continuity_reports_disappearing_structure_and_deduplicates_across_events() {
+    let p = Project::new();
+    let sections = "<div id='a'></div><div id='b'></div><div id='c'></div>";
+    let from =
+        format!("<nav><a href='#a'>A</a><a href='#b'>B</a><a href='#c'>C</a></nav>{sections}");
+    save(&p, "manual.html", &from);
+    baseline(&p);
+    save(&p, "manual.html", sections);
+    let e = saved(&p, "manual.html", &from, sections);
+    let result = p.workflow(e.clone());
+    assert!(result.to_string().contains("3 local links"), "{result}");
+    assert_eq!(p.workflow(e), json!({}));
+    let mut check = p.bash("git diff --check");
+    check["session_id"] = json!("local");
+    check["turn_id"] = json!("turn");
+    assert_eq!(p.workflow(check), json!({}));
+    let check = p.workflow(p.bash("git diff --check"));
+    assert!(check.to_string().contains("3 local links"), "{check}");
+    assert!(check["hookSpecificOutput"].get("updatedInput").is_none());
+    git(&p.root, &["add", "manual.html"]);
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    let mut staged = p.bash("git diff --check HEAD");
+    staged["turn_id"] = json!("next");
+    assert!(p.workflow(staged).to_string().contains("3 local links"));
+}
+
+#[test]
+fn continuity_observes_project_requirements_without_echoing_values_or_running_checks() {
+    let p = Project::new();
+    let from = "export const caption = 'Reserved for reviewers';";
+    let to = "export const caption = 'Temporary';";
+    save(&p, "src/badge.ts", from);
+    save(
+        &p,
+        "src/badge.test.ts",
+        "assert.equal(caption, 'Reserved for reviewers');",
+    );
+    baseline(&p);
+    save(&p, "src/badge.ts", to);
+    let result = p.workflow(saved(&p, "src/badge.ts", from, to)).to_string();
+    assert!(
+        result.contains("src/badge.test.ts:1") && result.contains("expectation"),
+        "{result}"
+    );
+    assert!(!result.contains("Reserved") && !result.contains("Temporary"));
+    save(
+        &p,
+        "src/badge.test.ts",
+        "assert.equal(caption, 'Temporary');",
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+    save(&p,".muninn/contracts.toml","[[invariants]]\nid='wording'\nanchor='src/*.ts'\nmust_contain=['Reserved for reviewers']\nreason='not for prompts'\n");
+    let mut e = saved(&p, "src/badge.ts", from, to);
+    e["turn_id"] = json!("second");
+    let result = p.workflow(e).to_string();
+    assert!(
+        result.contains("wording")
+            && !result.contains("Reserved")
+            && !result.contains("not for prompts"),
+        "{result}"
+    );
+}
+
+#[test]
+fn continuity_targets_boundary_cases_only_on_verified_local_changes() {
+    let p = Project::new();
+    let from = "def visible(size): return size >= 3";
+    let to = "def visible(size): return size > 3";
+    save(&p, "src/shelf.py", from);
+    save(
+        &p,
+        "tests/test_shelf.py",
+        "def test_visible(): assert visible(4)",
+    );
+    baseline(&p);
+    save(&p, "src/shelf.py", to);
+    let event = saved(&p, "src/shelf.py", from, to);
+    let mut failed = event.clone();
+    failed["tool_response"] = json!("Exit code: 1");
+    assert_eq!(p.workflow(failed), json!({}));
+    let mut remote = event.clone();
+    remote["tool_target_is_remote"] = json!(true);
+    assert_eq!(p.workflow(remote), json!({}));
+    let result = p.workflow(event);
+    let text = result.to_string();
+    assert!(
+        text.contains("equality") && text.contains("tests/test_shelf.py"),
+        "{text}"
+    );
+    assert!(result["hookSpecificOutput"]
+        .get("permissionDecision")
+        .is_none());
+    save(
+        &p,
+        "tests/test_shelf.py",
+        "def test_visible(): assert not visible(3)",
+    );
+    assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
+}
+
+#[test]
+fn continuity_skips_ignored_private_and_mismatched_content() {
+    let p = Project::new();
+    save(&p, ".gitignore", "build/\n");
+    let from = r#"{"values":{"u":0,"v":0,"w":0},"other":1}"#;
+    let to = r#"{"values":{},"other":1}"#;
+    for rel in ["build/data.json", "credentials.json", "a.json"] {
+        save(&p, rel, to);
+        let e = saved(
+            &p,
+            rel,
+            from,
+            if rel == "a.json" { "unrelated" } else { to },
+        );
+        assert_eq!(p.workflow(e), json!({}), "{rel}");
+    }
+    let out = p.workflow(saved(&p, "a.json", from, to));
+    assert!(out.to_string().contains("3 keys"), "{out}");
+}
+
+#[test]
+fn continuity_handles_pure_insertions_and_keeps_one_invariant_diagnostic() {
+    let p = Project::new();
+    save(&p,".muninn/contracts.toml","[[invariants]]\nid='retired'\nanchor='src/*.ts'\nmust_not_contain=['oldName()']\nreason='Use current API'\n");
+    save(&p, "src/entry.ts", "start();");
+    baseline(&p);
+    save(&p, "src/entry.ts", "start();\noldName();");
+    let mut e = saved(&p, "src/entry.ts", "a", "b");
+    e["tool_input"]["command"] = json!(
+        "*** Begin Patch\n*** Update File: src/entry.ts\n@@\n start();\n+oldName();\n*** End Patch"
+    );
+    let hint = p.workflow(e.clone()).to_string();
+    assert!(
+        hint.contains("retired") && !hint.contains("oldName"),
+        "{hint}"
+    );
+    let full = p.hook(e).to_string();
+    assert!(
+        full.contains("retired") && !full.contains("project invariant"),
+        "{full}"
+    );
+}
+
+#[test]
+fn continuity_fallback_only_points_to_existing_project_tests() {
+    let p = Project::new();
+    let a = "const count = input ?? 5;";
+    let b = "const count = input || 5;";
+    save(&p, "src/count.js", a);
+    save(&p, "src/count.spec.js", "assert.equal(count, 5);");
+    baseline(&p);
+    save(&p, "src/count.js", b);
+    let r = p.workflow(saved(&p, "src/count.js", a, b)).to_string();
+    assert!(r.contains("fallback") && r.contains("count.spec.js"), "{r}");
+}
+
+#[cfg(unix)]
+#[test]
+fn continuity_does_not_follow_a_linked_test_directory() {
+    let p = Project::new();
+    let outside = p.temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(
+        outside.join("test_shelf.py"),
+        "assert name == 'Northern station'",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(&outside, p.root.join("tests")).unwrap();
+    let old = "name='Northern station'";
+    let new = "name='Other'";
+    save(&p, "src/shelf.py", old);
+    baseline(&p);
+    save(&p, "src/shelf.py", new);
+    assert_eq!(p.workflow(saved(&p, "src/shelf.py", old, new)), json!({}));
+}
+
+#[test]
+fn continuity_uses_cached_history_only_as_a_pointer_to_live_evidence() {
+    let p = Project::new();
+    let old = "const label = 'Personal settings';";
+    let new = "const label = 'Preferences';";
+    save(&p, "web/menu.ts", old);
+    save(
+        &p,
+        "tests/sidebar.spec.ts",
+        "expect(actual).toEqual('Personal settings');",
+    );
+    baseline(&p);
+    let head = git(&p.root, &["rev-parse", "HEAD"]);
+    let cache = |id: &str| {
+        save(
+            &p,
+            ".git/muninn/cochange.bin",
+            &json!({"head_oid":id,"partners":{"web/menu.ts":["tests/sidebar.spec.ts"]}})
+                .to_string(),
+        )
+    };
+    save(&p, "web/menu.ts", new);
+    let e = saved(&p, "web/menu.ts", old, new);
+    cache("stale");
+    assert_eq!(p.workflow(e.clone()), json!({}));
+    cache(head.trim());
+    assert!(p
+        .workflow(e)
+        .to_string()
+        .contains("tests/sidebar.spec.ts:1"));
+}

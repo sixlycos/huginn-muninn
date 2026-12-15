@@ -113,7 +113,7 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                 .collect();
             let rel: Vec<_> = rel.iter().map(String::as_str).collect();
             let note = advice::workflow_twins(&repo, home, turn, &paths, &ev)
-                .or_else(|| advice::locale_hint(&repo, home, &ev, turn, &rel, None))?;
+                .or_else(|| advice::edit_hint(&repo, home, &ev, turn, &rel, None))?;
             Some(format_post_tool_context(ev.harness, Some(&note)))
         }
         "Stop" if payload["stop_hook_active"] != true => {

@@ -1,5 +1,6 @@
-//! Advisory feedback on successful edits. No test discovery, graph builds,
+//! Advisory feedback on successful edits. No project scan, graph builds,
 //! command execution from project configuration or changes to the exit code.
+mod regression;
 use super::*;
 use crate::verify::locales;
 use muninn_rules::contract::{anchor_matches_any_path, SharedContractManifest};
@@ -84,7 +85,7 @@ fn remember(
     memory::auto::turn::remember_notice(repo, home, &keys)
 }
 
-pub(super) fn locale_hint(
+pub(super) fn edit_hint(
     repo: &GitRepoPaths,
     home: &Path,
     ev: &NormalizedEvent,
@@ -92,6 +93,22 @@ pub(super) fn locale_hint(
     paths: &[&str],
     original: Option<&HashMap<String, String>>,
 ) -> Option<String> {
+    let edits = patch_lines(repo, ev);
+    let prior = |rel: &str, raw: &str| {
+        if let Some(map) = &edits {
+            return restore(raw, map.get(rel)?);
+        }
+        if let Some(text) = original.and_then(|o| o.get(&canon_path(repo.repo_top.join(rel)))) {
+            return Some(text.clone());
+        }
+        let post = ev.tool_args["new_string"].as_str()?;
+        let old = ev.tool_args["old_string"].as_str()?;
+        (!post.is_empty() && raw.matches(post).count() == 1).then(|| raw.replacen(post, old, 1))
+    };
+    if let Some(note) = regression::edited(repo, paths, edits.as_ref(), &prior, original.is_none())
+    {
+        return deliver(repo, home, ev, scope, note);
+    }
     let mut candidates: Vec<_> = paths
         .iter()
         .filter(|p| locales::family(p).is_some())
@@ -100,7 +117,6 @@ pub(super) fn locale_hint(
     if candidates.is_empty() {
         return None;
     }
-    let edits = patch_lines(repo, ev);
     if let Some(edits) = &edits {
         candidates.retain(|rel| {
             edits.get(rel).is_some_and(|lines| {
@@ -129,17 +145,6 @@ pub(super) fn locale_hint(
     if candidates.is_empty() {
         return None;
     }
-    let prior = |rel: &str, raw: &str| {
-        if let Some(map) = &edits {
-            return restore(raw, map.get(rel)?);
-        }
-        if let Some(text) = original.and_then(|o| o.get(&canon_path(repo.repo_top.join(rel)))) {
-            return Some(text.clone());
-        }
-        let post = ev.tool_args["new_string"].as_str()?;
-        let old = ev.tool_args["old_string"].as_str()?;
-        (!post.is_empty() && raw.matches(post).count() == 1).then(|| raw.replacen(post, old, 1))
-    };
     first_hint(
         repo,
         home,
@@ -147,6 +152,20 @@ pub(super) fn locale_hint(
         scope,
         locales::after_edit(repo, &candidates, &prior),
     )
+}
+
+fn deliver(
+    repo: &GitRepoPaths,
+    home: &Path,
+    ev: &NormalizedEvent,
+    scope: &str,
+    note: String,
+) -> Option<String> {
+    (note.len() <= 360
+        && !note.chars().any(char::is_control)
+        && !muninn_rules::local_safety::contains_secret(&note)
+        && remember(repo, home, scope, ev, &note))
+    .then_some(note)
 }
 
 pub(super) fn diff_hint(
@@ -161,7 +180,17 @@ pub(super) fn diff_hint(
         "git diff --check HEAD" => true,
         _ => return None,
     };
-    first_hint(repo, home, ev, scope, locales::checked_diff(repo, head))
+    let status = locales::diff_candidates(&repo.repo_top)?;
+    if let Some(note) = regression::checked(repo, head, &status) {
+        return deliver(repo, home, ev, scope, note);
+    }
+    first_hint(
+        repo,
+        home,
+        ev,
+        scope,
+        locales::checked_diff(repo, head, &status),
+    )
 }
 
 fn first_hint(

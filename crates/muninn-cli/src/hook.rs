@@ -822,7 +822,7 @@ pub fn handle_hook_command_full(
                         payload["turn_id"].as_str().unwrap_or_default()
                     );
                     if let Some(note) =
-                        advice::locale_hint(repo, cm_home, &ev, &scope, &paths, Some(&old_sources))
+                        advice::edit_hint(repo, cm_home, &ev, &scope, &paths, Some(&old_sources))
                     {
                         cochange_notes.push(note);
                     }

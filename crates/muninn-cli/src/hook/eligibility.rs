@@ -112,6 +112,11 @@ fn candidate(root: &Path, path: &Path) -> Option<String> {
     (!rel.as_os_str().is_empty()).then(|| rel.to_string_lossy().replace('\\', "/"))
 }
 
+// Reject linked parents before even probing for a related test.
+pub(super) fn existing_candidate(root: &Path, path: &Path) -> bool {
+    candidate(root, path).is_some() && path.symlink_metadata().is_ok_and(|m| m.is_file())
+}
+
 fn clean_text(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     File::open(path)?
