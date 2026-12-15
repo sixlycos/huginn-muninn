@@ -16,7 +16,8 @@ use tempfile::NamedTempFile;
 
 const DEFAULT_COMMITS: usize = 12;
 const MAX_COMMITS: usize = 40;
-const MAX_FILES_IN_REPLAY_COMMIT: usize = 25;
+const MAX_FILES_IN_REPLAY_COMMIT: usize = 60;
+const DEFAULT_SLICE_BUDGET: usize = 1400;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitImpactRow {
@@ -114,8 +115,9 @@ pub fn build_repo_impact_report(
     repo: Option<&GitRepoPaths>,
     commit_limit: usize,
 ) -> Result<RepoImpactReport> {
-    let graph = CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
-    let cochange = repo.map(load_or_update_cochange);
+    let git_repo = repo.context("Run `muninn impact` inside a Git worktree")?;
+    let graph = CausalWorkspaceGraph::load_or_refresh(ws_root, Some(git_repo.git_dir.as_path()));
+    let cochange = Some(load_or_update_cochange(git_repo));
     let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
 
     let repo_name = ws_root
@@ -126,11 +128,32 @@ pub fn build_repo_impact_report(
         .to_string();
 
     let causal_edges: usize = graph.files.values().map(|f| f.imports.len()).sum();
-    let cochange_twins: usize = cochange
-        .as_ref()
-        .map(|c| c.partners.values().map(Vec::len).sum::<usize>() / 2)
-        .unwrap_or(0);
-    let twin_contracts = shared.twins.len() + cochange_twins;
+    let mut unique_twin_pairs = BTreeSet::<(String, String)>::new();
+    for tw in &shared.twins {
+        for s in &tw.sync {
+            let pair = if tw.anchor <= *s {
+                (tw.anchor.clone(), s.clone())
+            } else {
+                (s.clone(), tw.anchor.clone())
+            };
+            unique_twin_pairs.insert(pair);
+        }
+    }
+    if let Some(cc) = &cochange {
+        for (a, partners) in &cc.partners {
+            for b in partners {
+                if a != b {
+                    let pair = if a <= b {
+                        (a.clone(), b.clone())
+                    } else {
+                        (b.clone(), a.clone())
+                    };
+                    unique_twin_pairs.insert(pair);
+                }
+            }
+        }
+    }
+    let twin_contracts = unique_twin_pairs.len();
 
     let total_verifiers = graph.total_verifier_targets_count(ws_root);
 
@@ -143,26 +166,26 @@ pub fn build_repo_impact_report(
     let mut sum_affected_runs = 0usize;
 
     for (oid, subject, files) in raw_commits {
-        let code_file = files.iter().find(|f| graph.files.contains_key(*f));
-        let is_code_commit = code_file.is_some();
-        let primary_target = if let Some(cf) = code_file {
-            graph
-                .files
-                .get(cf)
-                .and_then(|n| {
-                    n.symbols
-                        .iter()
-                        .find(|s| s.exported && !s.is_test)
-                        .or_else(|| n.symbols.iter().find(|s| !s.is_test))
-                        .map(|s| s.name.clone())
-                })
-                .unwrap_or_else(|| cf.clone())
+        let code_files: Vec<&String> = files
+            .iter()
+            .filter(|f| graph.files.contains_key(*f))
+            .collect();
+        let is_code_commit = !code_files.is_empty();
+        let primary_target = if let Some(&cf) = code_files.first() {
+            pick_commit_primary_target(ws_root, &graph, &oid, cf)
         } else {
             files.first().cloned().unwrap_or_else(|| "workspace".into())
         };
 
         let (naive_files, naive_tokens, slice_tokens, token_ratio) = if is_code_commit {
-            let sl = graph.build_slice(ws_root, Some(&primary_target), &files, 650, &[], &[]);
+            let sl = graph.build_slice(
+                ws_root,
+                Some(&primary_target),
+                &files,
+                DEFAULT_SLICE_BUDGET,
+                &[],
+                &[],
+            );
             let s_tok = sl.slice_tokens_est.max(60);
             let n_tok = sl.naive_full_read_tokens_est.max(s_tok);
             let ratio = ((n_tok as f64 / s_tok as f64) * 10.0).round() / 10.0;
@@ -171,8 +194,8 @@ pub fn build_repo_impact_report(
             sum_slice_tokens += s_tok;
             (sl.naive_files_involved.max(1), n_tok, s_tok, ratio)
         } else {
-            // Pure static/config/content commits do not touch AST source nodes:
-            // exclude from code-slice compression totals so static data files NEVER inflate ratios!
+            // Pure static/config/content commits do not touch current AST source nodes:
+            // exclude from BOTH code-slice compression and test-skip ratios!
             (files.len().max(1), 0, 0, 1.0)
         };
 
@@ -198,7 +221,7 @@ pub fn build_repo_impact_report(
                 if let Some(partners) = cc.partners.get(f) {
                     for p in partners
                         .iter()
-                        .filter(|p| !touched_set.contains(p.as_str()))
+                        .filter(|p| !touched_set.contains(p.as_str()) && ws_root.join(p).is_file())
                         .take(2)
                     {
                         twins_guarded.insert(p.clone());
@@ -207,7 +230,7 @@ pub fn build_repo_impact_report(
             }
         }
         for tw in &shared.twins {
-            if files.iter().any(|f| f == &tw.anchor) {
+            if muninn_rules::contract::anchor_matches_any_path(&tw.anchor, &files) {
                 for p in &tw.sync {
                     if !touched_set.contains(p.as_str()) {
                         twins_guarded.insert(p.clone());
@@ -216,8 +239,10 @@ pub fn build_repo_impact_report(
             }
         }
 
-        sum_full_runs += total_verifiers;
-        sum_affected_runs += aff_count;
+        if is_code_commit {
+            sum_full_runs += total_verifiers;
+            sum_affected_runs += aff_count;
+        }
 
         rows.push(CommitImpactRow {
             oid,
@@ -237,14 +262,26 @@ pub fn build_repo_impact_report(
         });
     }
 
-    // If repo has zero commits yet (brand-new git init), synthesize 1 live workspace topology row
-    if rows.is_empty() && !graph.files.is_empty() {
+    // ONLY synthesize 1 live workspace baseline row when the Git repository genuinely has ZERO commits (`!repo_has_head_commit`),
+    // NEVER when commits were filtered out by `--no-merges` or file caps!
+    if rows.is_empty() && !repo_has_head_commit(ws_root) && !graph.files.is_empty() {
         let first_file = graph.files.keys().next().cloned().unwrap_or_default();
-        let sl = graph.build_slice(ws_root, Some(&first_file), &[], 650, &[], &[]);
+        let sl = graph.build_slice(
+            ws_root,
+            Some(&first_file),
+            &[],
+            DEFAULT_SLICE_BUDGET,
+            &[],
+            &[],
+        );
         let s_tok = sl.slice_tokens_est.max(1);
         let n_tok = sl.naive_full_read_tokens_est.max(s_tok);
         let aff = graph.affected_verifiers(ws_root, std::slice::from_ref(&first_file));
-        let aff_count = aff.len().min(total_verifiers);
+        let aff_count = aff
+            .iter()
+            .map(|v| v.target_unit_count())
+            .sum::<usize>()
+            .min(total_verifiers);
         code_commits_count = 1;
         sum_naive_tokens = estimate_tokens(&first_file).max(n_tok);
         sum_slice_tokens = s_tok;
@@ -264,7 +301,11 @@ pub fn build_repo_impact_report(
                 / 10.0,
             total_verifiers,
             affected_verifiers: aff_count,
-            verifier_ids: aff.iter().take(4).map(|v| v.id.clone()).collect(),
+            verifier_ids: aff
+                .iter()
+                .flat_map(|v| v.display_target_labels())
+                .take(4)
+                .collect(),
             twins_guarded: Vec::new(),
         });
     }
@@ -298,6 +339,83 @@ pub fn build_repo_impact_report(
         skipped_suite_pct,
         commits: rows,
     })
+}
+
+fn repo_has_head_commit(ws_root: &Path) -> bool {
+    Command::new("git")
+        .current_dir(ws_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["rev-parse", "--verify", "-q", "HEAD"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Inspect the actual modified hunk of `code_file` in `oid` (`git show --unified=0 <oid> -- <code_file>`)
+/// so `muninn impact` slices the real edited symbol/function rather than the 1st constant at line 1!
+fn pick_commit_primary_target(
+    ws_root: &Path,
+    graph: &CausalWorkspaceGraph,
+    oid: &str,
+    code_file: &str,
+) -> String {
+    let Some(fnode) = graph.files.get(code_file) else {
+        return code_file.to_string();
+    };
+    if let Ok(out) = Command::new("git")
+        .current_dir(ws_root)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "show",
+            "--no-show-signature",
+            "--no-ext-diff",
+            "--unified=0",
+            "--format=",
+            oid,
+            "--",
+            code_file,
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        let diff_txt = String::from_utf8_lossy(&out.stdout);
+        for line in diff_txt.lines() {
+            if let Some(after_plus) = line.strip_prefix("@@ ").and_then(|l| l.split(" +").nth(1)) {
+                let line_str = after_plus.split([',', ' ']).next().unwrap_or("").trim();
+                if let Ok(hunk_ln) = line_str.parse::<usize>() {
+                    if hunk_ln > 0 {
+                        if let Some(sym) = fnode
+                            .symbols
+                            .iter()
+                            .filter(|s| {
+                                !s.is_test && hunk_ln >= s.start_line && hunk_ln <= s.end_line
+                            })
+                            .min_by_key(|s| s.end_line.saturating_sub(s.start_line))
+                        {
+                            return format!("{code_file}::{}", sym.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fnode
+        .symbols
+        .iter()
+        .find(|s| {
+            s.exported
+                && !s.is_test
+                && (s.kind != muninn_polyglot::causal::CausalSymbolKind::Const
+                    || s.end_line > s.start_line)
+        })
+        .or_else(|| fnode.symbols.iter().find(|s| s.exported && !s.is_test))
+        .or_else(|| fnode.symbols.iter().find(|s| !s.is_test))
+        .map(|s| format!("{code_file}::{}", s.name))
+        .unwrap_or_else(|| code_file.to_string())
 }
 
 fn read_recent_commits(ws_root: &Path, limit: usize) -> Result<Vec<(String, String, Vec<String>)>> {

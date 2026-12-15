@@ -63,7 +63,7 @@ Use `muninn recall --auto` to inspect learned facts or `muninn recall --html new
 
 When enabled, `muninn hook` runs synchronously on demand and exits immediately:
 - **PreToolUse**: Stores a pure-Rust loose Git blob of the target file, classifies external drift since the last AI write, **denies once** with a content anchor if unmerged human/external edits are present so the agent re-reads before overwriting, warns once when a sibling Orca worktree has uncommitted edits to the same file, and checks strictly local destructive commands (never `git push`, `ssh`, or remote deploys).
-- **PostToolUse / PostToolUseFailure**: Updates the per-worktree write ledger (`<git-dir>/muninn/writes.json`), checks AST rules + import-proven cross-file caller signature breaks via the incremental `postcard` index cache, verifies external lines were not silently overwritten, tracks shell command failures & repeated wall-hits (only on harnesses that emit deterministic exit codes), and adds one-line co-change reminders.
+- **PostToolUse / PostToolUseFailure**: Updates the per-worktree write ledger (`<git-dir>/muninn/writes.json`), checks AST rules, declarative `.muninn/contracts.toml` obligations, shared worktree counterfactual antibodies, and import-proven cross-file caller signature breaks via the incremental `postcard` index cache, verifies external lines were not silently overwritten, tracks shell command failures & repeated wall-hits (only on harnesses that emit deterministic exit codes), and adds one-line co-change reminders.
 - **SessionStart / UserPromptSubmit / PreInvocation** send the workspace handoff once per session. A prompt can also receive one matching active fact if it fits the remaining 600-character budget. Manual topic keys need at least two characters. Learned hints match a task, source file or compiler code and occupy at most 120 characters. Without signals or a match, the hook adds no context.
 
 `muninn init` skips duplicate registrations and refuses malformed or conflicting settings. Uninstall removes managed hook entries. If the remaining settings match the backup, it restores the original bytes. Otherwise it preserves subsequent edits and keeps the backup.
@@ -136,7 +136,7 @@ Reference config: [`adapters/harnesses/antigravity/hooks.example.json`](../adapt
 
 ## 4. Grammar Plugin Directory (`~/.muninn/grammars`)
 
-The binary includes Tree-sitter support for TypeScript, TSX, JavaScript, Python, Go, Rust and the `<script>` sections of Vue, Svelte and Astro files. Muninn also recognizes languages such as C++, Java and Swift in repository overviews and pattern rules. You can place prebuilt grammars for additional languages in `~/.muninn/grammars`.
+The binary includes Tree-sitter support for TypeScript, TSX, JavaScript, Python, Go, Rust, Astro frontmatter (`---`) and the executable `<script>` sections of Vue, Svelte and Astro files. Muninn also recognizes languages such as C++, Java and Swift in repository overviews and pattern rules. You can place prebuilt grammars for additional languages in `~/.muninn/grammars`.
 
 ```bash
 muninn lang list           # Show 7 built-in AST languages + extended languages

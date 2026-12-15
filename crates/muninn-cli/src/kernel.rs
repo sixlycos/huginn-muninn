@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use muninn_polyglot::causal::{CausalSliceReport, CausalWorkspaceGraph};
-use muninn_recorder::cochange::{load_or_update_cochange, CochangeCache};
+use muninn_recorder::cochange::{load_or_update_cochange, naming_mapped_partners, CochangeCache};
 use muninn_recorder::git_store::{discover_git_repo, read_head_and_branch, GitRepoPaths};
 use muninn_rules::contract::{
     evaluate_contracts, redact_secrets, slice_context_for_files, ContractFinding,
@@ -86,7 +86,11 @@ fn kernel_lock_path(git_dir: &Path) -> PathBuf {
     git_dir.join("muninn").join("kernel.lock")
 }
 
-struct KernelLockGuard(PathBuf);
+fn state_lock_path(git_dir: &Path) -> PathBuf {
+    git_dir.join("muninn").join("state.lock")
+}
+
+pub struct KernelLockGuard(PathBuf);
 
 impl Drop for KernelLockGuard {
     fn drop(&mut self) {
@@ -94,8 +98,7 @@ impl Drop for KernelLockGuard {
     }
 }
 
-fn acquire_kernel_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> {
-    let lock_path = kernel_lock_path(git_dir);
+fn acquire_file_lock(lock_path: PathBuf, wait_ms: u64, stale_secs: u64) -> Option<KernelLockGuard> {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -109,10 +112,12 @@ fn acquire_kernel_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> 
         {
             return Some(KernelLockGuard(lock_path));
         }
-        // Reclaim stale lock older than 5 seconds
         if let Ok(meta) = fs::metadata(&lock_path) {
             if let Ok(modified) = meta.modified() {
-                if modified.elapsed().is_ok_and(|d| d > Duration::from_secs(5)) {
+                if modified
+                    .elapsed()
+                    .is_ok_and(|d| d > Duration::from_secs(stale_secs))
+                {
                     let _ = fs::remove_file(&lock_path);
                     continue;
                 }
@@ -123,6 +128,14 @@ fn acquire_kernel_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> 
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn acquire_kernel_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> {
+    acquire_file_lock(kernel_lock_path(git_dir), wait_ms, 15)
+}
+
+pub fn acquire_state_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> {
+    acquire_file_lock(state_lock_path(git_dir), wait_ms, 30)
 }
 
 fn canon_ws_string(ws_root: &Path) -> String {
@@ -237,6 +250,32 @@ pub fn kernel_enabled() -> bool {
         .is_some_and(|v| matches!(v.as_str(), "0" | "off" | "false"))
 }
 
+fn bound_op_payload(op: KernelOp) -> KernelOp {
+    match op {
+        KernelOp::Slice {
+            target,
+            mut dirty_files,
+            budget,
+        } => {
+            if dirty_files.len() > 512 {
+                dirty_files.truncate(512);
+            }
+            KernelOp::Slice {
+                target,
+                dirty_files,
+                budget,
+            }
+        }
+        KernelOp::ContractCheck { mut dirty_files } => {
+            if dirty_files.len() > 512 {
+                dirty_files.truncate(512);
+            }
+            KernelOp::ContractCheck { dirty_files }
+        }
+        other => other,
+    }
+}
+
 pub fn query_or_spawn_kernel(
     ws_root: &Path,
     repo: &GitRepoPaths,
@@ -245,21 +284,37 @@ pub fn query_or_spawn_kernel(
     if !kernel_enabled() {
         return None;
     }
+    let op = bound_op_payload(op);
     let expected_ws = canon_ws_string(ws_root);
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
         if ep.version == env!("CARGO_PKG_VERSION") {
-            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(2500)) {
+            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
                 return Some(resp);
+            }
+            // If TCP port is still open (just busy serving another request), do NOT spawn a duplicate kernel!
+            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
+            if !matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
+                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+            ) {
+                return None;
             }
         }
     }
 
     // Serialize cold-start spawning with `kernel.lock` so concurrent batches never spawn duplicate kernels!
-    let _lock = acquire_kernel_lock(&repo.git_dir, 400)?;
+    let _lock = acquire_kernel_lock(&repo.git_dir, 500)?;
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
         if ep.version == env!("CARGO_PKG_VERSION") {
-            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(2500)) {
+            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
                 return Some(resp);
+            }
+            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
+            if !matches!(
+                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
+                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
+            ) {
+                return None;
             }
         }
     }
@@ -299,13 +354,16 @@ pub fn query_or_spawn_kernel(
 
     cmd.spawn().ok()?;
 
+    // Because `serve_forever_until_idle` binds `TcpListener` and writes `kernel.json` immediately
+    // BEFORE indexing, the endpoint appears in <20ms and the client waits cleanly on the single cold build!
     let wait_start = Instant::now();
-    while wait_start.elapsed() < Duration::from_millis(400) {
+    while wait_start.elapsed() < Duration::from_millis(800) {
         if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
             if ep.version == env!("CARGO_PKG_VERSION") {
-                if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(2500)) {
+                if let Some(resp) = send_rpc(&ep, op, Duration::from_millis(15_000)) {
                     return Some(resp);
                 }
+                return None;
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -370,31 +428,65 @@ pub fn compute_slice_in_memory(
 ) -> CausalSliceReport {
     if graph.refresh_incremental(ws_root) > 0 {
         if let Some(r) = repo {
+            let _guard = acquire_state_lock(&r.git_dir, 1_500);
             graph.save_cache(&r.git_dir);
         }
     }
     let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
     let mut private = repo
-        .map(|r| PrivateImmunityStore::load(&r.git_dir))
+        .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
     let cur_head = repo.and_then(|r| read_head_and_branch(r).0);
     if private.reconcile_with_graph(graph, ws_root, cur_head.as_deref()) {
         if let Some(r) = repo {
-            let _ = private.save(&r.git_dir);
+            let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
+            let _ = private.save(&r.common_git_dir);
         }
     }
 
     // Preliminary slice pass to identify focal files, then attach exact twins & antibodies!
     let prelim = graph.build_slice(ws_root, target, dirty_files, budget, &[], &[]);
-    let focal_files: Vec<String> = prelim.focal.iter().map(|f| f.file.clone()).collect();
+    let mut focal_set = std::collections::BTreeSet::new();
+    for f in &prelim.focal {
+        focal_set.insert(f.file.clone());
+    }
+    if target.is_none() {
+        for df in dirty_files.iter().take(5) {
+            let norm = df.replace('\\', "/");
+            let clean = norm.strip_prefix("./").unwrap_or(&norm).to_string();
+            if !clean.is_empty() {
+                focal_set.insert(clean);
+            }
+        }
+    }
+    let focal_files: Vec<String> = focal_set.into_iter().collect();
 
     let mut co_notes = Vec::new();
+    if let Some(r) = repo {
+        for ff in &focal_files {
+            for np in naming_mapped_partners(r, ff) {
+                if ws_root.join(&np).is_file() {
+                    let kind_label = if np.contains("test") || np.contains("spec") {
+                        "test partner by naming convention"
+                    } else {
+                        "source partner by naming convention"
+                    };
+                    co_notes.push((np, kind_label.to_string()));
+                }
+            }
+        }
+    }
     if let Some(cc) = cochange {
         for ff in &focal_files {
             if let Some(partners) = cc.partners.get(ff) {
-                for p in partners.iter().take(3) {
-                    let count = cc.together(ff, p);
-                    co_notes.push((p.clone(), format!("co-changed in {count} recent commits")));
+                for p in partners {
+                    if ws_root.join(p).is_file() {
+                        let count = cc.together(ff, p);
+                        co_notes.push((p.clone(), format!("co-changed in {count} recent commits")));
+                        if co_notes.len() >= 12 {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -406,9 +498,13 @@ pub fn compute_slice_in_memory(
         graph.build_slice(ws_root, target, dirty_files, budget, &twins, &antibodies)
     };
     for f in &mut rep.focal {
-        if f.kind == "file" {
-            f.code = redact_secrets(&f.code);
-        }
+        f.code = redact_secrets(&f.code);
+    }
+    for bt in &mut rep.boundary_types {
+        bt.definition = redact_secrets(&bt.definition);
+    }
+    for cs in &mut rep.call_sites {
+        cs.excerpt = redact_secrets(&cs.excerpt);
     }
     rep
 }
@@ -420,10 +516,8 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
     let token = generate_ephemeral_token(ws_root);
     let started_ms = Utc::now().timestamp_millis();
 
-    let mut graph = CausalWorkspaceGraph::load_or_refresh(ws_root, Some(git_dir));
-    let repo = discover_git_repo(ws_root);
-    let mut cochange = repo.as_ref().map(load_or_update_cochange);
-
+    // Publish endpoint immediately after `TcpListener::bind` so the OS accept backlog queues
+    // the spawning caller without a 400ms timeout or duplicate foreground graph build!
     let endpoint = KernelEndpoint {
         pid: std::process::id(),
         port,
@@ -434,6 +528,10 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
         idle_timeout_ms: idle_ms,
     };
     write_endpoint_private(git_dir, &endpoint)?;
+
+    let mut graph = CausalWorkspaceGraph::load_or_refresh(ws_root, Some(git_dir));
+    let repo = discover_git_repo(ws_root);
+    let mut cochange = repo.as_ref().map(load_or_update_cochange);
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let last_active_ms = Arc::new(AtomicI64::new(Utc::now().timestamp_millis()));
@@ -474,8 +572,8 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
 
         let mut line = String::new();
         {
-            // Pre-auth memory DoS cap: bound incoming JSON request line to 64 KiB!
-            let mut reader = BufReader::new((&stream).take(64 * 1024));
+            // Pre-auth memory DoS cap: bound incoming JSON request line to 512 KiB!
+            let mut reader = BufReader::new((&stream).take(512 * 1024));
             if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
                 continue;
             }
@@ -539,14 +637,19 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
             }
             KernelOp::ContractCheck { dirty_files } => {
                 if graph.refresh_incremental(ws_root) > 0 {
+                    let _guard = acquire_state_lock(git_dir, 1_500);
                     graph.save_cache(git_dir);
                 }
-                let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
+                let (shared, manifest_err) =
+                    muninn_rules::contract::load_shared_contracts_checked(ws_root);
                 let private = repo
                     .as_ref()
-                    .map(|r| PrivateImmunityStore::load(&r.git_dir))
+                    .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
                     .unwrap_or_default();
-                let findings = evaluate_contracts(ws_root, &shared, &private, &dirty_files);
+                let mut findings = evaluate_contracts(ws_root, &shared, &private, &dirty_files);
+                if let Some(merr) = manifest_err {
+                    findings.insert(0, merr);
+                }
                 KernelResponse::Contracts { findings }
             }
         };

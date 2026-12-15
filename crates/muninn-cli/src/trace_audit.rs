@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use chrono::Utc;
 use muninn_polyglot::causal::{
@@ -13,15 +14,18 @@ use muninn_polyglot::causal::{
 };
 use serde::{Deserialize, Serialize};
 
-const MAX_FOOTPRINT_VERIFIERS: usize = 128;
-const MAX_FILES_PER_FOOTPRINT: usize = 2048;
-const MAX_TRACE_FILE_BYTES: u64 = 512 * 1024;
+const MAX_FOOTPRINT_VERIFIERS: usize = 256;
+const MAX_FILES_PER_FOOTPRINT: usize = 4096;
+const MAX_TRACE_FILE_BYTES: u64 = 1024 * 1024;
+const OVERFLOW_SENTINEL: &str = "__MUNINN_OVERFLOW__";
 
 const PYTHON_SITECUSTOMIZE: &str = r#"import atexit, importlib.machinery, importlib.util, os, sys
 _ROOT = os.environ.get("MUNINN_AUDIT_WS_ROOT", "")
 _OUT = os.environ.get("MUNINN_AUDIT_TRACE_DIR", "")
 _SELF_DIR = os.path.realpath(os.path.dirname(__file__))
 _SEEN = set()
+_OVERFLOW = False
+_FLUSHED = False
 
 if _ROOT and _OUT and hasattr(sys, "addaudithook"):
     try:
@@ -31,7 +35,11 @@ if _ROOT and _OUT and hasattr(sys, "addaudithook"):
     _PREFIX = _REAL_ROOT if _REAL_ROOT.endswith(os.sep) else _REAL_ROOT + os.sep
 
     def _record_candidate(raw_path):
-        if not raw_path or len(_SEEN) >= 2048:
+        global _OVERFLOW
+        if not raw_path:
+            return
+        if len(_SEEN) >= 4096:
+            _OVERFLOW = True
             return
         try:
             rp = os.path.realpath(raw_path)
@@ -45,17 +53,21 @@ if _ROOT and _OUT and hasattr(sys, "addaudithook"):
             if rp.startswith(_PREFIX):
                 rel = rp[len(_PREFIX):].replace("\\", "/")
                 if (
-                    "/__pycache__/" not in f"/{rel}"
-                    and not rel.startswith((".git/", ".venv/", "venv/", ".muninn/", ".cm/", ".raven/"))
+                    rel
+                    and "/__pycache__/" not in f"/{rel}"
+                    and not rel.startswith((".git/", ".venv/", "venv/", ".muninn/", ".cm/", ".raven/", ".orca/"))
                 ):
-                    _SEEN.add(rel)
+                    if os.path.isdir(rp):
+                        _SEEN.add(f"dir:{rel}")
+                    else:
+                        _SEEN.add(rel)
         except Exception:
             pass
 
     def _muninn_hook(event, args):
-        if event == "open" and args:
+        if event in ("open", "os.listdir", "os.scandir") and args:
             target = args[0]
-            if isinstance(target, int):
+            if target is None or isinstance(target, int):
                 return
             try:
                 _record_candidate(os.fsdecode(target))
@@ -64,8 +76,11 @@ if _ROOT and _OUT and hasattr(sys, "addaudithook"):
 
     sys.addaudithook(_muninn_hook)
 
-    @atexit.register
     def _muninn_flush():
+        global _FLUSHED
+        if _FLUSHED:
+            return
+        _FLUSHED = True
         try:
             for mod in list(sys.modules.values()):
                 if mod is None:
@@ -77,12 +92,26 @@ if _ROOT and _OUT and hasattr(sys, "addaudithook"):
                 orig = getattr(spec, "origin", None) if spec is not None else None
                 if orig and orig not in ("built-in", "frozen"):
                     _record_candidate(orig)
-            if _SEEN:
+            if _SEEN or _OVERFLOW:
                 out_path = os.path.join(_OUT, f"py-{os.getpid()}.txt")
+                lines = ["__MUNINN_OVERFLOW__"] if _OVERFLOW else sorted(_SEEN)
                 with open(out_path, "w", encoding="utf-8") as fh:
-                    fh.write("\n".join(sorted(_SEEN)) + "\n")
+                    fh.write("\n".join(lines) + "\n")
         except Exception:
             pass
+
+    atexit.register(_muninn_flush)
+
+    # Ensure `multiprocessing` worker processes calling `os._exit()` still flush dynamic reads!
+    _orig_os_exit = getattr(os, "_exit", None)
+    if callable(_orig_os_exit):
+        def _muninn_os_exit(code=0):
+            try:
+                _muninn_flush()
+            except Exception:
+                pass
+            _orig_os_exit(code)
+        os._exit = _muninn_os_exit
 
 # Chain-load any downstream user/venv `sitecustomize.py` so coverage/venv hooks remain intact!
 try:
@@ -104,6 +133,7 @@ import fsp from 'node:fs/promises';
 import Module, { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { threadId } from 'node:worker_threads';
 
 const rawRoot = process.env.MUNINN_AUDIT_WS_ROOT || '';
 const outDir = process.env.MUNINN_AUDIT_TRACE_DIR || '';
@@ -112,11 +142,17 @@ if (rawRoot && outDir) {
   try { realRoot = fs.realpathSync(rawRoot); } catch {}
   const prefix = realRoot.endsWith(path.sep) ? realRoot : realRoot + path.sep;
   const origRealpathSync = fs.realpathSync.bind(fs);
+  const origStatSync = fs.statSync.bind(fs);
   const origWriteFileSync = fs.writeFileSync.bind(fs);
   const seen = new Set();
+  let overflow = false;
 
-  const recordPath = (candidate) => {
-    if (!candidate || seen.size >= 2048) return;
+  const recordPath = (candidate, isDirHint = false) => {
+    if (!candidate) return;
+    if (seen.size >= 4096) {
+      overflow = true;
+      return;
+    }
     try {
       let str = '';
       if (typeof candidate === 'string') {
@@ -131,35 +167,59 @@ if (rawRoot && outDir) {
       if (rp.startsWith(prefix)) {
         const rel = rp.slice(prefix.length).split(path.sep).join('/');
         if (
+          rel &&
           !rel.startsWith('.git/') &&
           !rel.startsWith('node_modules/') &&
           !rel.startsWith('.wrangler/') &&
           !rel.startsWith('.cloudflare/') &&
           !rel.startsWith('.muninn/') &&
           !rel.startsWith('.cm/') &&
-          !rel.startsWith('.raven/')
+          !rel.startsWith('.raven/') &&
+          !rel.startsWith('.orca/')
         ) {
-          seen.add(rel);
+          let isDir = isDirHint;
+          if (!isDir) {
+            try { isDir = origStatSync(rp).isDirectory(); } catch {}
+          }
+          seen.add(isDir ? `dir:${rel}` : rel);
         }
       }
     } catch {}
   };
 
-  for (const method of ['readFileSync', 'readFile', 'openSync', 'open', 'createReadStream']) {
+  for (const method of ['readFileSync', 'readFile', 'openSync', 'open', 'createReadStream', 'existsSync', 'statSync']) {
     if (typeof fs[method] === 'function') {
       const orig = fs[method];
       fs[method] = function (file, ...rest) {
-        recordPath(file);
+        recordPath(file, false);
         return orig.call(this, file, ...rest);
       };
     }
   }
-  for (const method of ['readFile', 'open']) {
+  for (const method of ['readdirSync', 'readdir', 'opendirSync', 'opendir']) {
+    if (typeof fs[method] === 'function') {
+      const orig = fs[method];
+      fs[method] = function (dir, ...rest) {
+        recordPath(dir, true);
+        return orig.call(this, dir, ...rest);
+      };
+    }
+  }
+  for (const method of ['readFile', 'open', 'stat']) {
     if (typeof fsp[method] === 'function') {
       const orig = fsp[method];
       fsp[method] = function (file, ...rest) {
-        recordPath(file);
+        recordPath(file, false);
         return orig.call(this, file, ...rest);
+      };
+    }
+  }
+  for (const method of ['readdir', 'opendir']) {
+    if (typeof fsp[method] === 'function') {
+      const orig = fsp[method];
+      fsp[method] = function (dir, ...rest) {
+        recordPath(dir, true);
+        return orig.call(this, dir, ...rest);
       };
     }
   }
@@ -170,7 +230,7 @@ if (rawRoot && outDir) {
     Module._load = function (request, parent, isMain) {
       try {
         const resolved = Module._resolveFilename(request, parent, isMain);
-        if (typeof resolved === 'string') recordPath(resolved);
+        if (typeof resolved === 'string') recordPath(resolved, false);
       } catch {}
       return origLoad.apply(this, arguments);
     };
@@ -178,19 +238,20 @@ if (rawRoot && outDir) {
 
   // Intentionally avoid synchronous `Module.registerHooks({ load / resolve })`:
   // in Node 22.15+, registering any sync ESM hook forces `#loadSync`, bypassing async
-  // `Module.register(...)` TypeScript loaders (`tsx`, `ts-node/esm`) and throwing
-  // `ERR_INVALID_RETURN_PROPERTY_VALUE` on `.ts` / `.tsx` test files.
-
+  // `Module.register(...)` TypeScript loaders (`tsx`, `ts-node/esm`).
+  // Note: include `threadId` in trace filename so `worker_threads` pools (e.g. Vitest)
+  // never overwrite worker file traces when the main coordinator thread exits last!
   process.on('exit', () => {
     try {
       if (Module._cache) {
         for (const cachedPath of Object.keys(Module._cache)) {
-          recordPath(cachedPath);
+          recordPath(cachedPath, false);
         }
       }
-      if (seen.size > 0) {
-        const dest = path.join(outDir, `node-${process.pid}.txt`);
-        origWriteFileSync(dest, Array.from(seen).sort().join('\n') + '\n', 'utf8');
+      if (seen.size > 0 || overflow) {
+        const dest = path.join(outDir, `node-${process.pid}-${threadId}.txt`);
+        const payload = overflow ? '__MUNINN_OVERFLOW__\n' : Array.from(seen).sort().join('\n') + '\n';
+        origWriteFileSync(dest, payload, 'utf8');
       }
     } catch {}
   });
@@ -221,6 +282,15 @@ impl DynamicFootprintStore {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    pub fn load_shared(common_git_dir: &Path, worktree_git_dir: &Path) -> Self {
+        if let Ok(bytes) = fs::read(Self::path(common_git_dir)) {
+            if let Ok(parsed) = serde_json::from_slice(&bytes) {
+                return parsed;
+            }
+        }
+        Self::load(worktree_git_dir)
     }
 
     pub fn save(&self, git_dir: &Path) {
@@ -263,6 +333,13 @@ impl DynamicFootprintStore {
         traced_files: Vec<String>,
         graph: &CausalWorkspaceGraph,
     ) -> bool {
+        if is_typecheck_verifier(verifier) {
+            return self.entries.remove(&verifier.id).is_some();
+        }
+        if traced_files.iter().any(|t| t == OVERFLOW_SENTINEL) {
+            // Trace overflowed >4096 files: remove any shrunk footprint so Merkle falls back fail-closed to full cone!
+            return self.entries.remove(&verifier.id).is_some();
+        }
         if traced_files.is_empty() {
             return false;
         }
@@ -272,7 +349,10 @@ impl DynamicFootprintStore {
                 .split_once(':')
                 .map(|(_, rel)| vec![rel.to_string()])
                 .unwrap_or_default()
-        } else if verifier.kind == VerifierKind::NodeTestFiles {
+        } else if matches!(
+            verifier.kind,
+            VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
+        ) {
             verifier
                 .id
                 .splitn(3, ':')
@@ -340,12 +420,7 @@ impl DynamicFootprintStore {
         ) {
             return None;
         }
-        let is_typecheck = verifier.program == "tsc"
-            || verifier
-                .args
-                .iter()
-                .any(|a| a.contains("tsc") || a.contains("typecheck") || a.contains("type-check"));
-        if is_typecheck {
+        if is_typecheck_verifier(verifier) {
             return None;
         }
 
@@ -368,13 +443,19 @@ impl DynamicFootprintStore {
         } else {
             format!("{}/", verifier.cwd_rel)
         };
-        if matches!(
+        if verifier.kind == VerifierKind::StandaloneScript {
+            if let Some((_, entry_rel)) = verifier.id.split_once(':') {
+                if refined.insert(entry_rel.to_string()) && graph.files.contains_key(entry_rel) {
+                    ast_queue.push_back(entry_rel.to_string());
+                }
+            }
+        } else if matches!(
             verifier.kind,
-            VerifierKind::StandaloneScript | VerifierKind::NodeTestFiles
+            VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
         ) {
-            for cf in &verifier.cone_files {
-                if refined.insert(cf.clone()) && graph.files.contains_key(cf) {
-                    ast_queue.push_back(cf.clone());
+            for target_file in verifier.display_target_labels() {
+                if graph.files.contains_key(&target_file) && refined.insert(target_file.clone()) {
+                    ast_queue.push_back(target_file);
                 }
             }
         } else {
@@ -436,12 +517,81 @@ pub struct AuditHarnessPaths {
     pub trace_dir: PathBuf,
 }
 
+fn node_supports_env_import_option() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let Ok(out) = Command::new("node").arg("--version").output() else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let ver = String::from_utf8_lossy(&out.stdout);
+        let nums: Vec<u32> = ver
+            .trim()
+            .trim_start_matches('v')
+            .split('.')
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        match (nums.first().copied(), nums.get(1).copied()) {
+            (Some(maj), _) if maj >= 19 => true,
+            (Some(18), Some(min)) if min >= 19 => true,
+            _ => false,
+        }
+    })
+}
+
+fn verifier_uses_node(verifier: &AffectedVerifier) -> bool {
+    if matches!(verifier.kind, VerifierKind::NodeTestFiles) {
+        return true;
+    }
+    if verifier.id.starts_with("node.")
+        || verifier.id.starts_with("zone.node/ts.")
+        || verifier.id.starts_with("zone.typescript.")
+    {
+        return true;
+    }
+    let base = verifier
+        .program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&verifier.program)
+        .to_ascii_lowercase();
+    matches!(
+        base.trim_end_matches(".cmd").trim_end_matches(".exe"),
+        "node" | "npm" | "pnpm" | "yarn" | "bun" | "npx" | "vitest" | "jest" | "tsx"
+    )
+}
+
+pub fn is_typecheck_verifier(verifier: &AffectedVerifier) -> bool {
+    let base = verifier
+        .program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&verifier.program)
+        .to_ascii_lowercase();
+    let base_clean = base.trim_end_matches(".cmd").trim_end_matches(".exe");
+    base_clean == "tsc"
+        || verifier.args.iter().any(|a| {
+            let al = a.to_ascii_lowercase();
+            al == "tsc"
+                || al.ends_with("/tsc")
+                || al.ends_with("\\tsc")
+                || al.contains("typecheck")
+                || al.contains("type-check")
+                || al == "--noemit"
+        })
+}
+
 pub fn attach_runtime_file_auditors(
     cmd: &mut Command,
     ws_root: &Path,
     scratch_root: &Path,
     verifier: &AffectedVerifier,
 ) -> Option<AuditHarnessPaths> {
+    if is_typecheck_verifier(verifier) {
+        return None;
+    }
     let is_py_or_node = matches!(
         verifier.kind,
         VerifierKind::PytestFiles
@@ -475,13 +625,15 @@ pub fn attach_runtime_file_auditors(
     };
     cmd.env("PYTHONPATH", new_py_path);
 
-    if let Some(file_url) = path_to_encoded_file_url(&node_hook) {
-        let flag = format!("--import {file_url}");
-        let new_node_opts = match env::var("NODE_OPTIONS") {
-            Ok(prev) if !prev.trim().is_empty() => format!("{prev} {flag}"),
-            _ => flag,
-        };
-        cmd.env("NODE_OPTIONS", new_node_opts);
+    if verifier_uses_node(verifier) && node_supports_env_import_option() {
+        if let Some(file_url) = path_to_encoded_file_url(&node_hook) {
+            let flag = format!("--import {file_url}");
+            let new_node_opts = match env::var("NODE_OPTIONS") {
+                Ok(prev) if !prev.trim().is_empty() => format!("{prev} {flag}"),
+                _ => flag,
+            };
+            cmd.env("NODE_OPTIONS", new_node_opts);
+        }
     }
 
     Some(AuditHarnessPaths { trace_dir })
@@ -548,10 +700,26 @@ pub fn harvest_confined_reads(ws_root: &Path, harness: Option<&AuditHarnessPaths
             continue;
         }
         for line in content.lines() {
-            if verified.len() >= MAX_FILES_PER_FOOTPRINT {
-                break;
+            let trimmed = line.trim();
+            if trimmed == OVERFLOW_SENTINEL {
+                return vec![OVERFLOW_SENTINEL.to_string()];
             }
-            if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, line) {
+            if verified.len() >= MAX_FILES_PER_FOOTPRINT {
+                return vec![OVERFLOW_SENTINEL.to_string()];
+            }
+            if let Some(dir_rel) = trimmed.strip_prefix("dir:") {
+                let clean_dir = dir_rel.trim_start_matches("./").replace('\\', "/");
+                if !clean_dir.is_empty()
+                    && !clean_dir.contains("..")
+                    && !clean_dir.starts_with('/')
+                    && !is_ignored_rel_prefix(&format!("{clean_dir}/"))
+                    && ws_root.join(&clean_dir).is_dir()
+                {
+                    verified.insert(format!("dir:{clean_dir}"));
+                }
+                continue;
+            }
+            if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, trimmed) {
                 if !is_ignored_rel_prefix(&clean_rel) {
                     verified.insert(clean_rel);
                 }

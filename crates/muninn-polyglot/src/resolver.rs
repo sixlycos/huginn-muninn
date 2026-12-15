@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::autosense::find_zone_for_rel_path;
 use crate::languages::BuiltinLang;
 
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TsPathAliases {
     pub zone_dir: PathBuf,
     pub base_url: PathBuf,
@@ -68,57 +68,220 @@ pub fn strip_jsonc_comments(raw: &str) -> String {
     re.replace_all(&out, "$1").into_owned()
 }
 
-pub fn load_tsconfig_aliases(
+fn collect_tsconfig_mappings_recursive(
+    ws_root: &Path,
+    ts_file: &Path,
+    depth: usize,
+    base_url_out: &mut Option<PathBuf>,
+    mappings_out: &mut Vec<(String, PathBuf)>,
+) {
+    if depth > 5 || !ts_file.is_file() {
+        return;
+    }
+    let norm_ws = normalize_lexically(ws_root);
+    let norm_ts = normalize_lexically(ts_file);
+    if !norm_ts.starts_with(&norm_ws) {
+        return;
+    }
+    let Ok(raw) = fs::read_to_string(ts_file) else {
+        return;
+    };
+    let clean = strip_jsonc_comments(&raw);
+    let Ok(val) = serde_json::from_str::<Value>(&clean) else {
+        return;
+    };
+    let ts_dir = ts_file.parent().unwrap_or(ws_root);
+
+    let co = val.get("compilerOptions");
+    let local_base = co
+        .and_then(|c| c.get("baseUrl"))
+        .and_then(Value::as_str)
+        .map(|b| normalize_lexically(&ts_dir.join(b)));
+    if base_url_out.is_none() {
+        if let Some(lb) = &local_base {
+            *base_url_out = Some(lb.clone());
+        }
+    }
+    let effective_base = local_base
+        .or_else(|| base_url_out.clone())
+        .unwrap_or_else(|| normalize_lexically(ts_dir));
+
+    if let Some(paths_obj) = co.and_then(|c| c.get("paths")).and_then(Value::as_object) {
+        for (pat, targets) in paths_obj {
+            let Some(arr) = targets.as_array() else {
+                continue;
+            };
+            let pat_pref = pat.strip_suffix('*').unwrap_or(pat).to_string();
+            for item in arr {
+                let Some(tgt_str) = item.as_str() else {
+                    continue;
+                };
+                let tgt_pref = tgt_str.strip_suffix('*').unwrap_or(tgt_str);
+                let resolved_tgt = normalize_lexically(&effective_base.join(tgt_pref));
+                let pair = (pat_pref.clone(), resolved_tgt);
+                if !mappings_out.contains(&pair) {
+                    mappings_out.push(pair);
+                }
+            }
+        }
+    }
+
+    // Follow `"extends": "./tsconfig.base.json"` or `["./a.json", "./b.json"]`
+    let mut ext_list = Vec::new();
+    if let Some(s) = val.get("extends").and_then(Value::as_str) {
+        ext_list.push(s.to_string());
+    } else if let Some(arr) = val.get("extends").and_then(Value::as_array) {
+        for x in arr.iter().filter_map(Value::as_str) {
+            ext_list.push(x.to_string());
+        }
+    }
+    for ext in ext_list {
+        if ext.starts_with('.') {
+            let mut cand = normalize_lexically(&ts_dir.join(&ext));
+            if !cand.is_file() && cand.extension().is_none() {
+                cand.set_extension("json");
+            }
+            collect_tsconfig_mappings_recursive(
+                ws_root,
+                &cand,
+                depth + 1,
+                base_url_out,
+                mappings_out,
+            );
+        }
+    }
+
+    // Follow Vite/Monorepo `"references": [{ "path": "./tsconfig.app.json" }]`
+    if let Some(refs) = val.get("references").and_then(Value::as_array) {
+        for r in refs {
+            if let Some(rp) = r.get("path").and_then(Value::as_str) {
+                let mut cand = normalize_lexically(&ts_dir.join(rp));
+                if cand.is_dir() {
+                    cand = cand.join("tsconfig.json");
+                } else if !cand.is_file() && cand.extension().is_none() {
+                    cand.set_extension("json");
+                }
+                collect_tsconfig_mappings_recursive(
+                    ws_root,
+                    &cand,
+                    depth + 1,
+                    base_url_out,
+                    mappings_out,
+                );
+            }
+        }
+    }
+}
+
+fn collect_workspace_package_mappings(
     ws_root: &Path,
     report: &PolyglotScanReport,
-) -> HashMap<String, TsPathAliases> {
-    let mut map = HashMap::new();
+) -> Vec<(String, PathBuf)> {
+    let mut pkg_mappings = Vec::new();
     for z in &report.zones {
-        let Some(ts_rel) = &z.tsconfig_path else {
+        if !matches!(z.ecosystem.as_str(), "node/ts" | "typescript") {
             continue;
-        };
-        let ts_full = ws_root.join(ts_rel);
+        }
         let zone_dir = if z.rel_root.is_empty() {
             ws_root.to_path_buf()
         } else {
             ws_root.join(&z.rel_root)
         };
-        if let Ok(raw) = fs::read_to_string(&ts_full) {
-            let clean = strip_jsonc_comments(&raw);
-            if let Ok(val) = serde_json::from_str::<Value>(&clean) {
-                let co = val.get("compilerOptions");
-                let base_rel = co
-                    .and_then(|c| c.get("baseUrl"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(".");
-                let base_url = normalize_lexically(&zone_dir.join(base_rel));
-                let mut mappings = Vec::new();
-                if let Some(paths_obj) = co.and_then(|c| c.get("paths")).and_then(Value::as_object)
-                {
-                    for (pat, targets) in paths_obj {
-                        let Some(first_target) = targets
-                            .as_array()
-                            .and_then(|a| a.first())
-                            .and_then(Value::as_str)
-                        else {
-                            continue;
-                        };
-                        let pat_pref = pat.strip_suffix('*').unwrap_or(pat).to_string();
-                        let tgt_pref = first_target.strip_suffix('*').unwrap_or(first_target);
-                        let resolved_tgt = normalize_lexically(&base_url.join(tgt_pref));
-                        mappings.push((pat_pref, resolved_tgt));
-                    }
-                }
-                map.insert(
-                    z.rel_root.clone(),
-                    TsPathAliases {
-                        zone_dir,
-                        base_url,
-                        mappings,
-                    },
-                );
+        let pkg_json = zone_dir.join("package.json");
+        let Ok(raw) = fs::read_to_string(&pkg_json) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let Some(pkg_name) = val
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+        else {
+            continue;
+        };
+        // Map exact `@scope/pkg` -> entry point (`src/index`, `index`, `exports["."]` or `main`) and `@scope/pkg/` -> `src/` & package root!
+        let mut entry_dirs = Vec::new();
+        if let Some(main_s) = val
+            .get("source")
+            .or_else(|| val.get("module"))
+            .or_else(|| val.get("main"))
+            .and_then(Value::as_str)
+        {
+            entry_dirs.push(normalize_lexically(&zone_dir.join(main_s)));
+        }
+        if zone_dir.join("src").is_dir() {
+            entry_dirs.push(normalize_lexically(&zone_dir.join("src/index")));
+            pkg_mappings.push((
+                format!("{pkg_name}/"),
+                normalize_lexically(&zone_dir.join("src")),
+            ));
+        }
+        entry_dirs.push(normalize_lexically(&zone_dir.join("index")));
+        pkg_mappings.push((format!("{pkg_name}/"), normalize_lexically(&zone_dir)));
+        for ed in entry_dirs {
+            pkg_mappings.push((pkg_name.to_string(), ed));
+        }
+    }
+    pkg_mappings
+}
+
+pub fn load_tsconfig_aliases(
+    ws_root: &Path,
+    report: &PolyglotScanReport,
+) -> HashMap<String, TsPathAliases> {
+    let mut map = HashMap::new();
+    let ws_pkg_mappings = collect_workspace_package_mappings(ws_root, report);
+
+    for z in &report.zones {
+        if !matches!(z.ecosystem.as_str(), "node/ts" | "typescript") && z.tsconfig_path.is_none() {
+            continue;
+        }
+        let zone_dir = if z.rel_root.is_empty() {
+            ws_root.to_path_buf()
+        } else {
+            ws_root.join(&z.rel_root)
+        };
+        let mut base_url_opt = None;
+        let mut mappings = Vec::new();
+        if let Some(ts_rel) = &z.tsconfig_path {
+            let ts_full = ws_root.join(ts_rel);
+            collect_tsconfig_mappings_recursive(
+                ws_root,
+                &ts_full,
+                0,
+                &mut base_url_opt,
+                &mut mappings,
+            );
+        }
+        for wm in &ws_pkg_mappings {
+            if !mappings.contains(wm) {
+                mappings.push(wm.clone());
             }
         }
+        if base_url_opt.is_some() || !mappings.is_empty() {
+            let base_url = base_url_opt.unwrap_or_else(|| normalize_lexically(&zone_dir));
+            map.insert(
+                z.rel_root.clone(),
+                TsPathAliases {
+                    zone_dir,
+                    base_url,
+                    mappings,
+                },
+            );
+        }
+    }
+    if !map.contains_key("") && !ws_pkg_mappings.is_empty() {
+        map.insert(
+            String::new(),
+            TsPathAliases {
+                zone_dir: ws_root.to_path_buf(),
+                base_url: normalize_lexically(ws_root),
+                mappings: ws_pkg_mappings,
+            },
+        );
     }
     map
 }
@@ -240,22 +403,49 @@ pub fn resolve_import_target(
                 let cand = normalize_lexically(&caller_dir.join(spec));
                 return probe_js_ts_candidate(ws_root, &cand);
             }
+            let mut alias_keys = Vec::new();
             if let Some(z) = zone {
-                if let Some(aliases) = ts_aliases.get(&z.rel_root) {
+                alias_keys.push(z.rel_root.as_str());
+            }
+            if !alias_keys.contains(&"") {
+                alias_keys.push("");
+            }
+            for key in alias_keys {
+                if let Some(aliases) = ts_aliases.get(key) {
                     for (pref, target_base) in &aliases.mappings {
-                        if let Some(rest) = spec.strip_prefix(pref) {
-                            let cand = if rest.is_empty() {
-                                target_base.clone()
-                            } else {
-                                let base_s = target_base.to_string_lossy();
-                                if target_base.is_dir() {
-                                    target_base.join(rest)
-                                } else {
-                                    PathBuf::from(format!("{base_s}{rest}"))
-                                }
-                            };
-                            if let Some(hit) = probe_js_ts_candidate(ws_root, &cand) {
+                        if pref == spec {
+                            if let Some(hit) = probe_js_ts_candidate(ws_root, target_base) {
                                 return Some(hit);
+                            }
+                        } else if pref.ends_with('/') || pref.ends_with('@') || !pref.is_empty() {
+                            if let Some(rest) = spec.strip_prefix(pref) {
+                                if !rest.is_empty()
+                                    && (pref.ends_with('/') || rest.starts_with('/'))
+                                {
+                                    let clean_rest = rest.trim_start_matches('/');
+                                    let cand = if target_base.is_dir() {
+                                        target_base.join(clean_rest)
+                                    } else {
+                                        PathBuf::from(format!(
+                                            "{}{}",
+                                            target_base.to_string_lossy(),
+                                            rest
+                                        ))
+                                    };
+                                    if let Some(hit) = probe_js_ts_candidate(ws_root, &cand) {
+                                        return Some(hit);
+                                    }
+                                } else if !rest.is_empty() && !pref.contains('/') {
+                                    // Prefix like `~` mapped to `./src/`
+                                    let cand = PathBuf::from(format!(
+                                        "{}{}",
+                                        target_base.to_string_lossy(),
+                                        rest
+                                    ));
+                                    if let Some(hit) = probe_js_ts_candidate(ws_root, &cand) {
+                                        return Some(hit);
+                                    }
+                                }
                             }
                         }
                     }
@@ -306,46 +496,126 @@ pub fn resolve_import_target(
             None
         }
         BuiltinLang::Rust => {
-            // Expect module prefix e.g. `crate::foo::bar` or `super::foo`
+            // Expect module prefix e.g. `crate::foo::bar`, `super::foo`, `self::foo`, or workspace crate `other_crate::foo`
             let src_dir = if zone_root.join("src").is_dir() {
                 zone_root.join("src")
             } else {
                 caller_dir.to_path_buf()
             };
+            let caller_fname = caller_full
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let is_mod_root = matches!(caller_fname, "mod.rs" | "lib.rs" | "main.rs");
+            let self_mod_dir = if is_mod_root {
+                caller_dir.to_path_buf()
+            } else {
+                caller_full.with_extension("")
+            };
+            let super_mod_dir = if is_mod_root {
+                caller_dir.parent().unwrap_or(caller_dir).to_path_buf()
+            } else {
+                caller_dir.to_path_buf()
+            };
+
             let base = if let Some(rest) = spec.strip_prefix("crate::") {
                 src_dir.join(rest.replace("::", "/"))
             } else if let Some(rest) = spec.strip_prefix("super::") {
-                caller_dir
-                    .parent()
-                    .unwrap_or(caller_dir)
-                    .join(rest.replace("::", "/"))
-            } else {
-                let rest = spec.strip_prefix("self::")?;
-                caller_dir.join(rest.replace("::", "/"))
-            };
-            for cand in [base.with_extension("rs"), base.join("mod.rs")] {
-                if let Some(rel) = to_ws_rel(ws_root, &cand) {
+                super_mod_dir.join(rest.replace("::", "/"))
+            } else if let Some(rest) = spec.strip_prefix("self::") {
+                self_mod_dir.join(rest.replace("::", "/"))
+            } else if let Some((first_seg, rest)) = spec.split_once("::") {
+                // Check sibling/child module or cross-workspace Rust crate (`use muninn_polyglot::causal::...`)
+                let child_cand = self_mod_dir.join(first_seg).join(rest.replace("::", "/"));
+                for cand in [child_cand.with_extension("rs"), child_cand.join("mod.rs")] {
+                    if let Some(rel) = to_ws_rel(ws_root, &cand) {
+                        return Some(rel);
+                    }
+                }
+                let child_direct = self_mod_dir.join(format!("{first_seg}.rs"));
+                if let Some(rel) = to_ws_rel(ws_root, &child_direct) {
                     return Some(rel);
+                }
+                let hyph = first_seg.replace('_', "-");
+                let mut crate_src = None;
+                for rz in report.zones.iter().filter(|z| z.ecosystem == "rust") {
+                    let cdir = if rz.rel_root.is_empty() {
+                        ws_root.to_path_buf()
+                    } else {
+                        ws_root.join(&rz.rel_root)
+                    };
+                    let dir_name = cdir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if dir_name == first_seg || dir_name == hyph {
+                        crate_src = Some(cdir.join("src"));
+                        break;
+                    }
+                }
+                let cs = crate_src?;
+                let sub = cs.join(rest.replace("::", "/"));
+                for cand in [
+                    sub.with_extension("rs"),
+                    sub.join("mod.rs"),
+                    cs.join("lib.rs"),
+                ] {
+                    if let Some(rel) = to_ws_rel(ws_root, &cand) {
+                        return Some(rel);
+                    }
+                }
+                return None;
+            } else {
+                let child = self_mod_dir.join(spec);
+                for cand in [child.with_extension("rs"), child.join("mod.rs")] {
+                    if let Some(rel) = to_ws_rel(ws_root, &cand) {
+                        return Some(rel);
+                    }
+                }
+                return None;
+            };
+            for cand in [
+                base.with_extension("rs"),
+                base.join("mod.rs"),
+                base.parent().unwrap_or(&src_dir).with_extension("rs"),
+                src_dir.join("lib.rs"),
+            ] {
+                if let Some(rel) = to_ws_rel(ws_root, &cand) {
+                    if rel != caller_rel_path {
+                        return Some(rel);
+                    }
                 }
             }
             None
         }
         BuiltinLang::Go => {
-            let z = zone?;
-            let go_mod = z.go_module.as_deref()?;
-            let sub = spec.strip_prefix(go_mod)?.trim_start_matches('/');
-            let pkg_dir = if sub.is_empty() {
-                zone_root
-            } else {
-                zone_root.join(sub)
-            };
-            if pkg_dir.is_dir() {
-                let norm_ws = normalize_lexically(ws_root);
-                let norm_p = normalize_lexically(&pkg_dir);
-                return norm_p
-                    .strip_prefix(&norm_ws)
-                    .ok()
-                    .map(|p| format!("dir:{}", p.to_string_lossy().replace('\\', "/")));
+            // Support both single-module and multi-module / `go.work` workspaces
+            for gz in report.zones.iter().filter(|z| z.ecosystem == "go") {
+                let Some(go_mod) = gz.go_module.as_deref() else {
+                    continue;
+                };
+                let Some(raw_sub) = spec.strip_prefix(go_mod) else {
+                    continue;
+                };
+                if !raw_sub.is_empty() && !raw_sub.starts_with('/') {
+                    continue;
+                }
+                let sub = raw_sub.trim_start_matches('/');
+                let gz_root = if gz.rel_root.is_empty() {
+                    ws_root.to_path_buf()
+                } else {
+                    ws_root.join(&gz.rel_root)
+                };
+                let pkg_dir = if sub.is_empty() {
+                    gz_root
+                } else {
+                    gz_root.join(sub)
+                };
+                if pkg_dir.is_dir() {
+                    let norm_ws = normalize_lexically(ws_root);
+                    let norm_p = normalize_lexically(&pkg_dir);
+                    return norm_p
+                        .strip_prefix(&norm_ws)
+                        .ok()
+                        .map(|p| format!("dir:{}", p.to_string_lossy().replace('\\', "/")));
+                }
             }
             None
         }

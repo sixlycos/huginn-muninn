@@ -24,7 +24,7 @@ if (!bin) {
   console.error('[cm] Install muninn from https://github.com/sixlycos/huginn-muninn/releases or run `cargo install --locked --path crates/muninn-cli --bin muninn` from the checkout.');
   process.exit(1);
 }
-if (path.basename(bin) === 'muninn' + ext) {
+if (path.basename(bin) === 'muninn' + ext && !process.argv.includes('--json')) {
   console.error('cm is now muninn. Please update your scripts.');
 }
 const result = spawnSync(bin, process.argv.slice(2), { stdio: 'inherit' });

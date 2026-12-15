@@ -13,20 +13,52 @@ use muninn_rules::contract::{
 use serde_json::json;
 
 use crate::kernel::{
-    compute_slice_in_memory, configured_idle_ms, inspect_kernel_status, query_or_spawn_kernel,
-    serve_forever_until_idle, stop_kernel, KernelOp, KernelResponse,
+    acquire_state_lock, compute_slice_in_memory, configured_idle_ms, inspect_kernel_status,
+    query_or_spawn_kernel, serve_forever_until_idle, stop_kernel, KernelOp, KernelResponse,
 };
-use crate::verify::{execute_verify, format_verify_report_human, read_saved_log};
+use crate::verify::{
+    execute_verify, format_verify_report_human, normalize_cli_path_to_ws_rel, read_saved_log,
+};
+
+fn normalize_slice_target_for_cwd(cwd: &Path, ws_root: &Path, raw_target: &str) -> String {
+    if cwd == ws_root {
+        return raw_target.trim_start_matches("./").to_string();
+    }
+    if let Some((path_part, rest)) = raw_target.split_once("::") {
+        let cand = normalize_cli_path_to_ws_rel(cwd, ws_root, path_part);
+        if ws_root.join(&cand).is_file() {
+            return format!("{cand}::{rest}");
+        }
+    }
+    if let Some((path_part, rest)) = raw_target.split_once('#') {
+        let cand = normalize_cli_path_to_ws_rel(cwd, ws_root, path_part);
+        if ws_root.join(&cand).is_file() {
+            return format!("{cand}#{rest}");
+        }
+    }
+    if let Some((path_part, rest)) = raw_target.split_once(':') {
+        let cand = normalize_cli_path_to_ws_rel(cwd, ws_root, path_part);
+        if ws_root.join(&cand).is_file() {
+            return format!("{cand}:{rest}");
+        }
+    }
+    let cand = normalize_cli_path_to_ws_rel(cwd, ws_root, raw_target);
+    if ws_root.join(&cand).is_file() {
+        return cand;
+    }
+    raw_target.trim_start_matches("./").to_string()
+}
 
 pub fn handle_slice(
     ws_root: &Path,
+    cwd: &Path,
     repo: Option<&GitRepoPaths>,
     dirty_files: &[String],
     args: &[String],
 ) -> Result<i32> {
     let mut as_json = false;
     let mut no_kernel = false;
-    let mut budget = 650usize;
+    let mut budget = 1400usize;
     let mut target_parts = Vec::new();
 
     let mut i = 0;
@@ -46,7 +78,7 @@ pub fn handle_slice(
                     .context("Usage: muninn slice [TARGET] [--budget TOKENS] [--json]")?;
                 budget = val
                     .parse::<usize>()
-                    .context("`--budget` must be an integer token count (120..=8192)")?;
+                    .context("`--budget` must be an integer token count (120..=16384)")?;
                 i += 2;
             }
             flag if flag.starts_with('-') => {
@@ -59,7 +91,8 @@ pub fn handle_slice(
         }
     }
 
-    let target = (!target_parts.is_empty()).then(|| target_parts.join(" "));
+    let target = (!target_parts.is_empty())
+        .then(|| normalize_slice_target_for_cwd(cwd, ws_root, &target_parts.join(" ")));
 
     let report = if !no_kernel {
         repo.and_then(|r| {
@@ -94,16 +127,18 @@ pub fn handle_slice(
         )
     });
 
+    let found = !report.focal.is_empty();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
         println!("{}", format_causal_slice_human(&report));
     }
-    Ok(0)
+    Ok(if target.is_some() && !found { 1 } else { 0 })
 }
 
 pub fn handle_verify(
     ws_root: &Path,
+    cwd: &Path,
     repo: Option<&GitRepoPaths>,
     dirty_files: &[String],
     args: &[String],
@@ -169,8 +204,21 @@ pub fn handle_verify(
 
     if let Some(lid) = log_id {
         let r = repo.context("Saved verification logs require a Git worktree")?;
-        let text = read_saved_log(&r.git_dir, &lid, log_lines.as_deref())?;
-        println!("{text}");
+        let text = read_saved_log(&r.git_dir, &lid, log_lines.as_deref())
+            .or_else(|_| read_saved_log(&r.common_git_dir, &lid, log_lines.as_deref()))?;
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": true,
+                    "log_id": lid,
+                    "lines": log_lines,
+                    "content": text,
+                }))?
+            );
+        } else {
+            println!("{text}");
+        }
         return Ok(0);
     }
 
@@ -178,6 +226,7 @@ pub fn handle_verify(
         CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
     let rep = execute_verify(
         ws_root,
+        cwd,
         repo,
         &mut graph,
         &targets,
@@ -197,30 +246,38 @@ pub fn handle_verify(
 
 pub fn handle_contract(
     ws_root: &Path,
+    cwd: &Path,
     repo: Option<&GitRepoPaths>,
     dirty_files: &[String],
     args: &[String],
 ) -> Result<i32> {
     let as_json = args.iter().any(|a| a == "--json");
     let shared_flag = args.iter().any(|a| a == "--shared");
-    let sub = args
-        .first()
+    let non_flags: Vec<&str> = args
+        .iter()
         .map(String::as_str)
         .filter(|s| !s.starts_with('-'))
-        .unwrap_or("list");
+        .collect();
+    let sub = non_flags.first().copied().unwrap_or("list");
 
     match sub {
         "list" => {
+            for a in args {
+                if a.starts_with('-') && a != "--json" {
+                    bail!("Unknown contract list flag `{a}`. Usage: muninn contract list [--json]");
+                }
+            }
             let shared = SharedContractManifest::load(ws_root)?;
             let mut private = repo
-                .map(|r| PrivateImmunityStore::load(&r.git_dir))
+                .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
                 .unwrap_or_default();
             let graph =
                 CausalWorkspaceGraph::load_or_refresh(ws_root, repo.map(|r| r.git_dir.as_path()));
             let cur_head = repo.and_then(|r| read_head_and_branch(r).0);
             if private.reconcile_with_graph(&graph, ws_root, cur_head.as_deref()) {
                 if let Some(r) = repo {
-                    let _ = private.save(&r.git_dir);
+                    let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
+                    let _ = private.save(&r.common_git_dir);
                 }
             }
             let active_ab: Vec<_> = private.antibodies.iter().filter(|a| !a.retired).collect();
@@ -230,6 +287,7 @@ pub fn handle_contract(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "ok": true,
                         "shared_path": SHARED_CONTRACTS_REL_PATH,
                         "shared": shared,
                         "private_active_antibodies": active_ab,
@@ -247,7 +305,8 @@ pub fn handle_contract(
                 );
                 for tw in &shared.twins {
                     println!(
-                        "  [shared twin] `{}` <-> [{}] — {}",
+                        "  [shared twin · {}] `{}` <-> [{}] — {}",
+                        tw.severity,
                         tw.anchor,
                         tw.sync.join(", "),
                         tw.reason
@@ -257,6 +316,12 @@ pub fn handle_contract(
                     println!(
                         "  [shared invariant · {}] `{}` ({}) — {}",
                         inv.severity, inv.id, inv.anchor, inv.reason
+                    );
+                }
+                for vr in &shared.verifiers {
+                    println!(
+                        "  [shared verifier] `{}` -> `{}` — {}",
+                        vr.anchor, vr.target, vr.reason
                     );
                 }
                 for ab in active_ab {
@@ -273,11 +338,16 @@ pub fn handle_contract(
         }
 
         "check" => {
-            let explicit: Vec<String> = args
+            for a in args {
+                if a.starts_with('-') && a != "--json" {
+                    bail!("Unknown contract check flag `{a}`. Usage: muninn contract check [FILES...] [--json]");
+                }
+            }
+            let explicit: Vec<String> = non_flags
                 .iter()
                 .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
+                .map(|p| normalize_cli_path_to_ws_rel(cwd, ws_root, p))
+                .filter(|s| !s.is_empty())
                 .collect();
             let check_files = if explicit.is_empty() {
                 dirty_files.to_vec()
@@ -299,11 +369,16 @@ pub fn handle_contract(
                     }
                 })
                 .unwrap_or_else(|| {
-                    let shared = SharedContractManifest::load(ws_root).unwrap_or_default();
+                    let (shared, manifest_err) =
+                        muninn_rules::contract::load_shared_contracts_checked(ws_root);
                     let private = repo
-                        .map(|r| PrivateImmunityStore::load(&r.git_dir))
+                        .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
                         .unwrap_or_default();
-                    evaluate_contracts(ws_root, &shared, &private, &check_files)
+                    let mut out = evaluate_contracts(ws_root, &shared, &private, &check_files);
+                    if let Some(merr) = manifest_err {
+                        out.insert(0, merr);
+                    }
+                    out
                 });
 
             let has_error = findings.iter().any(|f| f.severity == "error");
@@ -330,48 +405,74 @@ pub fn handle_contract(
         }
 
         "twin" => {
-            let pos: Vec<&str> = args
-                .iter()
-                .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
+            for a in args {
+                if a.starts_with('-') && a != "--json" && a != "--shared" {
+                    bail!("Unknown contract twin flag `{a}`. Usage: muninn contract twin <ANCHOR_PATH> <SYNC_PATH> \"<REASON>\" [--shared] [--json]");
+                }
+            }
+            let pos = &non_flags[1..];
             ensure!(
                 pos.len() >= 3,
                 "Usage: muninn contract twin <ANCHOR_PATH> <SYNC_PATH> \"<REASON>\" [--shared]"
             );
-            let anchor = pos[0];
-            let partner = pos[1];
+            let anchor = normalize_cli_path_to_ws_rel(cwd, ws_root, pos[0]);
+            let partner = normalize_cli_path_to_ws_rel(cwd, ws_root, pos[1]);
             let reason = pos[2..].join(" ");
 
             if shared_flag {
                 let mut shared = SharedContractManifest::load(ws_root)?;
-                shared.upsert_twin(anchor, partner, &reason)?;
+                shared.upsert_twin(&anchor, &partner, &reason)?;
                 let saved = shared.save(ws_root)?;
-                println!(
-                    "Saved declarative twin contract `{anchor}` <-> `{partner}` to {}",
-                    saved.display()
-                );
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "scope": "shared",
+                            "anchor": anchor,
+                            "sync": partner,
+                            "path": saved,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Saved declarative twin contract `{anchor}` <-> `{partner}` to {}",
+                        saved.display()
+                    );
+                }
             } else {
                 let r = repo.context("Local private twin contracts require a Git repository (or pass `--shared`)")?;
                 let graph = CausalWorkspaceGraph::build(ws_root);
-                let mut private = PrivateImmunityStore::load(&r.git_dir);
+                let mut private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
                 private.record_failure(
                     "manual-contract",
-                    &[anchor.replace('\\', "/")],
+                    std::slice::from_ref(&anchor),
                     true,
                     &reason,
                     0,
                 );
                 let _ = private.record_recovery(
                     "manual-contract",
-                    &[anchor.replace('\\', "/"), partner.replace('\\', "/")],
+                    &[anchor.clone(), partner.clone()],
                     &graph,
                 );
-                private.save(&r.git_dir)?;
-                println!(
-                    "Saved local twin antibody `{anchor}` <-> `{partner}` (untracked by Git; run `muninn contract export` to share)."
-                );
+                let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
+                private.save(&r.common_git_dir)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "ok": true,
+                            "scope": "local",
+                            "anchor": anchor,
+                            "sync": partner,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Saved local twin antibody `{anchor}` <-> `{partner}` (untracked by Git; run `muninn contract export` to share)."
+                    );
+                }
             }
             Ok(0)
         }
@@ -381,9 +482,10 @@ pub fn handle_contract(
             let mut must_not_contain = Vec::new();
             let mut forbid_regex = None;
             let mut pos = Vec::new();
-            let mut i = 1;
+            let mut i = 0;
             while i < args.len() {
                 match args[i].as_str() {
+                    "invariant" if pos.is_empty() => i += 1,
                     "--require" => {
                         must_contain.push(
                             args.get(i + 1)
@@ -437,36 +539,65 @@ pub fn handle_contract(
                 reason,
             });
             let saved = shared.save(ws_root)?;
-            println!(
-                "Saved declarative invariant `{id}` on `{anchor}` to {}",
-                saved.display()
-            );
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "id": id,
+                        "anchor": anchor,
+                        "path": saved,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Saved declarative invariant `{id}` on `{anchor}` to {}",
+                    saved.display()
+                );
+            }
             Ok(0)
         }
 
         "human-fix" => {
-            let pos: Vec<&str> = args
-                .iter()
-                .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .map(String::as_str)
-                .collect();
+            for a in args {
+                if a.starts_with('-') && a != "--json" {
+                    bail!("Unknown human-fix flag `{a}`. Usage: muninn contract human-fix <REL_PATH> \"<CORRECTION_SUMMARY>\" [--json]");
+                }
+            }
+            let pos = &non_flags[1..];
             ensure!(
                 pos.len() >= 2,
                 "Usage: muninn contract human-fix <REL_PATH> \"<CORRECTION_SUMMARY>\""
             );
             let r = repo.context("Recording a local human-fix antibody requires a Git worktree")?;
             let graph = CausalWorkspaceGraph::build(ws_root);
-            let mut private = PrivateImmunityStore::load(&r.git_dir);
-            let ab = private.record_human_correction(&pos[0].replace('\\', "/"), &pos[1..].join(" "), &graph);
-            private.save(&r.git_dir)?;
-            println!("Recorded human-correction antibody [{}]: {}", ab.id, ab.summary);
+            let mut private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
+            let norm_rel = normalize_cli_path_to_ws_rel(cwd, ws_root, pos[0]);
+            let ab = private.record_human_correction(&norm_rel, &pos[1..].join(" "), &graph);
+            let _guard = acquire_state_lock(&r.common_git_dir, 1_500);
+            private.save(&r.common_git_dir)?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "antibody": ab,
+                    }))?
+                );
+            } else {
+                println!("Recorded human-correction antibody [{}]: {}", ab.id, ab.summary);
+            }
             Ok(0)
         }
 
         "export" => {
+            for a in args {
+                if a.starts_with('-') && a != "--json" {
+                    bail!("Unknown contract export flag `{a}`. Usage: muninn contract export [--json]");
+                }
+            }
             let r = repo.context("Exporting local antibodies requires a Git worktree")?;
-            let private = PrivateImmunityStore::load(&r.git_dir);
+            let private = PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir);
             let mut shared = SharedContractManifest::load(ws_root)?;
             let count = private.export_into_shared(&mut shared)?;
             let saved = shared.save(ws_root)?;
@@ -474,6 +605,7 @@ pub fn handle_contract(
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
+                        "ok": true,
                         "exported": count,
                         "path": saved,
                     }))?
@@ -522,12 +654,22 @@ pub fn handle_kernel(ws_root: &Path, repo: Option<&GitRepoPaths>, args: &[String
         return Ok(0);
     }
 
-    let as_json = args.iter().any(|a| a == "--json");
-    let act = args
-        .first()
-        .map(String::as_str)
-        .filter(|s| !s.starts_with('-'))
-        .unwrap_or("status");
+    let mut as_json = false;
+    let mut non_flags = Vec::new();
+    for a in args {
+        if a == "--json" {
+            as_json = true;
+        } else if a.starts_with('-') {
+            bail!("Unknown kernel flag `{a}`. Usage: muninn kernel [status|stop] [--json]");
+        } else {
+            non_flags.push(a.as_str());
+        }
+    }
+    ensure!(
+        non_flags.len() <= 1,
+        "Usage: muninn kernel [status|stop] [--json]"
+    );
+    let act = non_flags.first().copied().unwrap_or("status");
 
     match act {
         "status" => {
@@ -557,7 +699,7 @@ pub fn handle_kernel(ws_root: &Path, repo: Option<&GitRepoPaths>, args: &[String
             if as_json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&json!({ "stopped": was_running }))?
+                    serde_json::to_string_pretty(&json!({ "ok": true, "stopped": was_running }))?
                 );
             } else if was_running {
                 println!("muninn kernel stopped (0 MB resident RAM).");

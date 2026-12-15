@@ -8,7 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
-use muninn_polyglot::graph::{exports_signatures_unchanged, EditCallerGraph};
+use muninn_polyglot::graph::{
+    exports_signatures_unchanged, imports_lines_unchanged, EditCallerGraph,
+};
 use muninn_polyglot::index_cache::check_callers_using_index;
 use muninn_polyglot::languages::BuiltinLang;
 use muninn_protocol::{
@@ -31,6 +33,7 @@ use muninn_recorder::signals::{
     parse_claude_exit_code, record_shell_failure, PreEditGuardOutcome, BLACKBOX_MAX_CHARS,
 };
 use muninn_rules::config::load_effective_rules;
+use muninn_rules::contract::{evaluate_contracts, AntibodyCategory, PrivateImmunityStore};
 use muninn_rules::local_safety::evaluate_local_safety;
 use muninn_rules::matcher::check_file;
 use serde::{Deserialize, Serialize};
@@ -648,6 +651,7 @@ pub fn handle_hook_command_full(
 
             let mut all_diags = Vec::new();
             let mut all_breaks = Vec::new();
+            let mut contract_notes = Vec::new();
             let mut overwrite_warnings = Vec::new();
             let mut cochange_notes = Vec::new();
             let mut history = HashMap::new();
@@ -661,7 +665,7 @@ pub fn handle_hook_command_full(
                 let Ok(meta) = fs::metadata(file_path) else {
                     continue;
                 };
-                if !meta.is_file() || meta.len() > 300 * 1024 {
+                if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
                     continue;
                 }
                 let Ok(content) = fs::read_to_string(file_path) else {
@@ -686,9 +690,58 @@ pub fn handle_hook_command_full(
 
                 let rules = load_effective_rules(cm_home, Some(ws_root));
                 let file_diags = check_file(file_path, rel_path, &content, &rules);
+
+                // Evaluate declarative `.muninn/contracts.toml` + shared worktree counterfactual antibodies!
+                let (shared_contracts, manifest_err) =
+                    muninn_rules::contract::load_shared_contracts_checked(ws_root);
+                let private_immunity = repo_opt
+                    .as_ref()
+                    .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
+                    .unwrap_or_default();
+                let batch_dirty: Vec<String> = active_files
+                    .iter()
+                    .filter(|(_, root, _, _)| root == ws_root)
+                    .map(|(_, _, rel, _)| rel.clone())
+                    .collect();
+                let mut file_contract_notes = Vec::new();
+                if let Some(merr) = manifest_err {
+                    let line = format!("  • Contract [ERROR · {}]: {}", merr.id, merr.message);
+                    if !contract_notes.contains(&line) {
+                        file_contract_notes.push(line);
+                    }
+                }
+                for cf in
+                    evaluate_contracts(ws_root, &shared_contracts, &private_immunity, &batch_dirty)
+                {
+                    if &cf.file == rel_path {
+                        let line = format!(
+                            "  • Contract [{} · {}]: {}",
+                            cf.severity.to_uppercase(),
+                            cf.id,
+                            cf.message
+                        );
+                        if !contract_notes.contains(&line) {
+                            file_contract_notes.push(line);
+                        }
+                    }
+                }
+                for ab in &private_immunity.antibodies {
+                    if !ab.retired
+                        && &ab.anchor_file == rel_path
+                        && ab.category != AntibodyCategory::ForgottenTwin
+                    {
+                        let line =
+                            format!("  • Antibody [{}]: {}", ab.category.as_str(), ab.summary);
+                        if !contract_notes.contains(&line) {
+                            file_contract_notes.push(line);
+                        }
+                    }
+                }
+
                 let file_breaks = if BuiltinLang::from_path(file_path).is_some() {
                     let skip_graph = old_source.is_some_and(|prev| {
                         exports_signatures_unchanged(file_path, prev, &content)
+                            && imports_lines_unchanged(prev, &content)
                     });
                     if skip_graph {
                         Vec::new()
@@ -716,11 +769,15 @@ pub fn handle_hook_command_full(
                     Vec::new()
                 };
 
-                if !file_diags.is_empty() || !file_breaks.is_empty() {
+                if !file_diags.is_empty()
+                    || !file_breaks.is_empty()
+                    || !file_contract_notes.is_empty()
+                {
                     checked_rels.push(rel_path.clone());
                 }
                 all_diags.extend(file_diags);
                 all_breaks.extend(file_breaks);
+                contract_notes.extend(file_contract_notes);
             }
             for (cache, repo, mut paths) in history.into_values() {
                 let handled = if !ev.is_interrupt
@@ -754,6 +811,7 @@ pub fn handle_hook_command_full(
 
             if all_diags.is_empty()
                 && all_breaks.is_empty()
+                && contract_notes.is_empty()
                 && overwrite_warnings.is_empty()
                 && cochange_notes.is_empty()
             {
@@ -761,7 +819,7 @@ pub fn handle_hook_command_full(
             }
 
             let mut lines = Vec::new();
-            if !all_diags.is_empty() || !all_breaks.is_empty() {
+            if !all_diags.is_empty() || !all_breaks.is_empty() || !contract_notes.is_empty() {
                 let header_target = if checked_rels.len() == 1 {
                     checked_rels[0].clone()
                 } else {
@@ -769,6 +827,9 @@ pub fn handle_hook_command_full(
                 };
                 let multi_file = checked_rels.len() > 1;
                 lines.push(format!("[muninn Instant Check · {header_target}]"));
+                for cn in contract_notes.iter().take(4) {
+                    lines.push(cn.clone());
+                }
                 for d in all_diags.iter().take(4) {
                     let fix = d
                         .suggest_fix

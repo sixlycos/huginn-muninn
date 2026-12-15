@@ -415,15 +415,17 @@
         ? `Across ${data.code_commits_count} code commit(s): ${data.total_naive_tokens.toLocaleString()} full-read -> ${data.total_slice_tokens.toLocaleString()} slice tok (static commits excluded)`
         : 'All commits in window touched static/config assets only (0 code commits)',
       k2Label: 'Redundant Test Targets Skipped',
-      k2Foot: `${data.total_affected_runs} affected runs vs ${data.total_full_suite_runs} full-suite runs`,
+      k2Foot: data.code_commits_count > 0
+        ? `Across ${data.code_commits_count} code commit(s): ${data.total_affected_runs} affected targets vs ${data.total_full_suite_runs} full-suite targets`
+        : '0 code commits in window (static/doc commits excluded)',
       k3Label: 'Live Causal Graph',
       k3Foot: `${data.indexed_files} files · ${data.causal_edges} import edges · ${data.twin_contracts} twin rules`,
       listTitle: 'Recent Commits Replayed',
       listHint: 'Click to inspect causal cone',
       detailTitle: '5-Layer Slice & Verifier Cone',
       orientLabel: '1. Context Tokens to Understand Impact',
-      oldOrient: 'Full-file reads across callers & types',
-      newOrient: '5-layer Causal Slice (1 turn, lossless)',
+      oldOrient: 'Full-file reads across slice focal, types & callers',
+      newOrient: '5-layer Edit-Ready Causal Slice (1 turn)',
       verifyLabel: '2. Verification Targets Woken Up',
       touchedLabel: 'Touched Paths & Guarded Twins',
       tryCmd: 'Reproduce live:',
@@ -447,7 +449,9 @@
         ? `基于 ${data.code_commits_count} 次源码提交：通读关联全文件 ${data.total_naive_tokens.toLocaleString()} 词 -> 五层切片 ${data.total_slice_tokens.toLocaleString()} 词（纯静态提交已剔除不凑数）`
         : '当前窗口内均为纯静态或配置提交（未涉及语法图谱源码）',
       k2Label: '免跑无关测试套件比例',
-      k2Foot: `仅唤醒 ${data.total_affected_runs} 个受牵连目标（全量盲跑需 ${data.total_full_suite_runs} 个）`,
+      k2Foot: data.code_commits_count > 0
+        ? `基于 ${data.code_commits_count} 次源码提交：仅唤醒 ${data.total_affected_runs} 个受牵连目标（全量盲跑需 ${data.total_full_suite_runs} 个）`
+        : '窗口内无源码提交（纯静态或文档提交已诚实剔除）',
       k3Label: '活体因果图谱规模',
       k3Foot: `${data.indexed_files} 份文件 · ${data.causal_edges} 条跨文件依赖边 · ${data.twin_contracts} 条孪生契约`,
       listTitle: '回放的真实历史提交',

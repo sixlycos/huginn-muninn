@@ -33,6 +33,7 @@ const IGNORED_DIRS: &[&str] = &[
     ".cm",
     ".muninn",
     ".raven",
+    ".orca",
 ];
 
 /// Auto-sense every sub-project manifest & language across a polyglot repository.
@@ -253,17 +254,21 @@ fn detect_manifests_in_dir(dir: &Path, rel_root: &str, zones: &mut Vec<SubProjec
         });
     }
 
-    // 3. Python (`pyproject.toml` / `pytest.ini`)
-    if dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() {
+    // 3. Python (`pyproject.toml` / `pytest.ini` / `setup.py` / `setup.cfg` / `requirements.txt`)
+    let py_manifest = [
+        "pyproject.toml",
+        "pytest.ini",
+        "setup.py",
+        "setup.cfg",
+        "requirements.txt",
+    ]
+    .into_iter()
+    .find(|mf| dir.join(mf).is_file());
+    if let Some(mf) = py_manifest {
         let runner = if dir.join("uv.lock").is_file() {
             "uv run pytest -q"
         } else {
             "pytest -q"
-        };
-        let mf = if dir.join("pyproject.toml").is_file() {
-            "pyproject.toml"
-        } else {
-            "pytest.ini"
         };
         zones.push(SubProjectZone {
             rel_root: rel_root.to_string(),

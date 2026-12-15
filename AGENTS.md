@@ -18,7 +18,8 @@ This measures two local commands and replays simulated hook events in temporary 
 
 ## Everyday use
 
-- In the target Git root, `muninn status --short` shows handoff details when present. Use `muninn brief [paths...]` to inspect an unfamiliar module.
+- Orient in one turn before reading full files: `muninn slice <symbol_or_path>` returns focal implementation, boundary types, proven call sites, coupled twins, and minimal verifiers. Run `muninn verify` after edits to execute only affected tests/typechecks with Merkle proof caching and green-baseline differential diagnostics, and `muninn contract check` to enforce `.muninn/contracts.toml` obligations.
+- In the target Git root, `muninn status --short` shows handoff details when present. `muninn brief [paths...]` provides a lightweight sub-project export map.
 - For independent, permitted reads use `muninn run --limit 256 -- git status -sb ::: git diff --stat`. For checks use `--focus`. Add `--flow` to gate later groups with `:then:`. Authorize each program individually. Follow the [runner protocol](./playbooks/code-mode.md).
 - Supported checks learn automatically. Never run commands just to teach. Verify suggestions in the current checkout. Reserve `remember` for explicit decisions and `--global` for notes intended for all local projects.
 - See the [CLI reference](./docs/CLI.md) for evidence, archiving, rules, checkpoints and undo. Project reports may contain paths. Keep them private.

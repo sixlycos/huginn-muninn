@@ -213,28 +213,42 @@ pub fn load_or_update_cochange(repo: &GitRepoPaths) -> CochangeCache {
         if cached.head_oid == cur_head {
             return cached;
         }
-        // Incremental update: read only new commits `old_head..HEAD`
+        // Incremental update ONLY when `cached.head_oid` is a linear/merge ancestor of `HEAD`.
+        // Branch switches, rebases, and `commit --amend` rebuild cleanly from `HEAD` so pairs are never double-counted!
         if !cached.head_oid.is_empty() {
-            let range = format!("{}..HEAD", cached.head_oid);
-            if let Ok(out) = Command::new("git")
+            let is_ancestor = Command::new("git")
                 .args([
                     "-C",
                     &repo.repo_top.to_string_lossy(),
-                    "log",
-                    "--name-only",
-                    "--format=COMMIT:%H",
-                    "-n",
-                    COCHANGE_HISTORY_LIMIT,
-                    &range,
+                    "merge-base",
+                    "--is-ancestor",
+                    &cached.head_oid,
+                    "HEAD",
                 ])
-                .output()
-            {
-                if out.status.success() {
-                    let commits = parse_git_log_commits(&String::from_utf8_lossy(&out.stdout));
-                    cached.ingest_commits(&commits);
-                    cached.head_oid = cur_head;
-                    cached.save(repo);
-                    return cached;
+                .status()
+                .is_ok_and(|st| st.success());
+            if is_ancestor {
+                let range = format!("{}..HEAD", cached.head_oid);
+                if let Ok(out) = Command::new("git")
+                    .args([
+                        "-C",
+                        &repo.repo_top.to_string_lossy(),
+                        "log",
+                        "--name-only",
+                        "--format=COMMIT:%H",
+                        "-n",
+                        COCHANGE_HISTORY_LIMIT,
+                        &range,
+                    ])
+                    .output()
+                {
+                    if out.status.success() {
+                        let commits = parse_git_log_commits(&String::from_utf8_lossy(&out.stdout));
+                        cached.ingest_commits(&commits);
+                        cached.head_oid = cur_head;
+                        cached.save(repo);
+                        return cached;
+                    }
                 }
             }
         }

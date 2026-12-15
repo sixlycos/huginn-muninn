@@ -1517,3 +1517,447 @@ fn monolith_per_file_node_test_runner_destructured_jsx_config_usages_and_structu
         String::from_utf8_lossy(&v_ts.stdout)
     );
 }
+
+#[test]
+fn batches_1_2_3_agent_consumability_false_green_guards_and_honest_impact_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+
+    // 1. Non-Git directory must cleanly reject `muninn impact --json` with exit code 2 & valid JSON error!
+    let non_git = tmp.path().join("plain-folder");
+    fs::create_dir_all(&non_git).unwrap();
+    let imp_err = Command::new(muninn_bin())
+        .args(["impact", "--json"])
+        .current_dir(&non_git)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(imp_err.status.code(), Some(2));
+    let imp_err_json: Value = serde_json::from_slice(&imp_err.stdout)
+        .expect("usage/config error with --json must emit valid JSON error");
+    assert_eq!(imp_err_json["ok"], false);
+
+    // 2. Build a full Next.js/TS + Astro + API route test repo
+    let repo = tmp.path().join("agent-ready-repo");
+    fs::create_dir_all(repo.join("src/lib")).unwrap();
+    fs::create_dir_all(repo.join("src/pages")).unwrap();
+    fs::create_dir_all(repo.join("src/app/api/orders")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(
+        repo.join("package.json"),
+        "{\n  \"name\": \"agent-ready\",\n  \"type\": \"module\",\n  \"scripts\": {\n    \"test\": \"node --test src/lib/auth.test.mjs\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib/types.ts"),
+        "export interface Db { url: string; }\nexport interface PageProps { slug: string; locale: string; }\n",
+    )
+    .unwrap();
+    // File with 4 scalar consts at top + functions + local helper + destructured param `{ params }: PageProps`
+    fs::write(
+        repo.join("src/lib/sign-in.ts"),
+        concat!(
+            "import type { Db, PageProps } from './types';\n",
+            "type CookieFlags = { httpOnly: boolean; maxAge: number };\n",
+            "export const COOKIE_NAME = 'hm_return';\n",
+            "export const QUERY_KEY = 'returnTo';\n",
+            "export const MAX_AGE = 900;\n",
+            "export const FALLBACK = '/dashboard';\n",
+            "function normalizeTarget(raw: string): string {\n",
+            "  return raw.startsWith('/') ? raw : FALLBACK;\n",
+            "}\n",
+            "export function buildCookie({ slug }: PageProps, db: Db): CookieFlags {\n",
+            "  const clean = normalizeTarget(slug);\n",
+            "  void db;\n",
+            "  return { httpOnly: clean.length > 0, maxAge: MAX_AGE };\n",
+            "}\n",
+            "export class AuthStore {\n",
+            "  static load(key: string): string { return normalizeTarget(key); }\n",
+            "}\n",
+            "export class CacheStore {\n",
+            "  static load(key: string): string { return key; }\n",
+            "}\n",
+        ),
+    )
+    .unwrap();
+    // Astro file with frontmatter (`---`) + JSON-LD `<script type="application/ld+json">` (must have ZERO false syntax errors!)
+    fs::write(
+        repo.join("src/pages/Landing.astro"),
+        concat!(
+            "---\n",
+            "import { buildCookie, AuthStore } from '../lib/sign-in';\n",
+            "const c = buildCookie({ slug: '/pricing', locale: 'en' }, { url: 'mem' });\n",
+            "const loaded = AuthStore.load('/home');\n",
+            "---\n",
+            "<html><head>\n",
+            "<script type=\"application/ld+json\">\n",
+            "{ \"@context\": \"https://schema.org\", \"@type\": \"SoftwareApplication\" }\n",
+            "</script>\n",
+            "</head><body>{c.maxAge} {loaded}</body></html>\n",
+        ),
+    )
+    .unwrap();
+    // Unrelated caller of `CacheStore.load` (must NOT false-match `AuthStore::load`!)
+    fs::write(
+        repo.join("src/pages/other.ts"),
+        "import { CacheStore } from '../lib/sign-in';\nexport const v = CacheStore.load('k');\n",
+    )
+    .unwrap();
+    // Next.js App Router API handler + frontend component calling `fetch('/api/orders')`
+    fs::write(
+        repo.join("src/app/api/orders/route.ts"),
+        "export async function POST() { return { ok: true }; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/pages/OrderButton.tsx"),
+        "export async function submitOrder() {\n  return fetch('/api/orders', { method: 'POST' });\n}\n",
+    )
+    .unwrap();
+    // Standalone `.mjs` module + test for HEAD deleted-export caller-break detection & `[[verifiers]]`
+    fs::write(
+        repo.join("src/lib/auth.mjs"),
+        "export function verifySession(tok) { return tok === 'ok'; }\nexport function revokeSession() { return true; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/lib/auth.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { verifySession } from './auth.mjs';\ntest('session ok', () => { assert.equal(verifySession('ok'), true); });\n",
+    )
+    .unwrap();
+
+    assert!(Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "feat: initial modules"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // A) File-level `muninn slice src/lib/sign-in.ts` MUST NOT stop after the first 3 `const` flags:
+    // it must include `buildCookie`, `normalizeTarget`, cross-file `PageProps` & 2-letter `Db` boundary types!
+    let sl_file = Command::new(muninn_bin())
+        .args(["slice", "src/lib/sign-in.ts", "--no-kernel", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(sl_file.status.success());
+    let jf: Value = serde_json::from_slice(&sl_file.stdout).unwrap();
+    let focal_blob = jf["focal"].to_string();
+    assert!(
+        focal_blob.contains("buildCookie") && focal_blob.contains("normalizeTarget"),
+        "file-level slice must include complete functions beyond top 3 constants: {jf}"
+    );
+    let btypes = jf["boundary_types"].to_string();
+    assert!(
+        btypes.contains("PageProps") && btypes.contains("Db"),
+        "boundary types must extract destructured param PageProps and 2-letter Db: {btypes}"
+    );
+
+    // B) Single-symbol `muninn slice buildCookie` MUST automatically pull in coupled same-file helper `normalizeTarget`
+    // and same-file non-exported type `CookieFlags`!
+    let sl_sym = Command::new(muninn_bin())
+        .args(["slice", "buildCookie", "--no-kernel", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(sl_sym.status.success());
+    let js: Value = serde_json::from_slice(&sl_sym.stdout).unwrap();
+    assert!(
+        js["focal"].to_string().contains("normalizeTarget"),
+        "single-symbol slice must pull coupled same-file helper normalizeTarget: {js}"
+    );
+    assert!(
+        js["boundary_types"].to_string().contains("CookieFlags"),
+        "single-symbol slice must surface same-file non-exported CookieFlags type: {js}"
+    );
+
+    // C) Owner-qualified `muninn slice AuthStore::load` MUST find `Landing.astro` (`AuthStore.load`)
+    // and MUST NOT false-match `other.ts` (`CacheStore.load`)!
+    let sl_owner = Command::new(muninn_bin())
+        .args(["slice", "AuthStore::load", "--no-kernel", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(sl_owner.status.success());
+    let jo: Value = serde_json::from_slice(&sl_owner.stdout).unwrap();
+    let cs_str = jo["call_sites"].to_string();
+    assert!(
+        cs_str.contains("Landing.astro") && !cs_str.contains("other.ts"),
+        "owner-qualified AuthStore::load must find Astro frontmatter caller and reject CacheStore.load: {cs_str}"
+    );
+
+    // D) Innermost method selection on `path:line:col`, explicit range `path:7-10`, and missing-path hallucination guard!
+    let sl_inner = Command::new(muninn_bin())
+        .args(["slice", "src/lib/sign-in.ts:16:8", "--no-kernel", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    let ji: Value = serde_json::from_slice(&sl_inner.stdout).unwrap();
+    assert_eq!(ji["focal"][0]["symbol"], "load");
+
+    let sl_missing = Command::new(muninn_bin())
+        .args([
+            "slice",
+            "src/lib/does-not-exist.ts",
+            "--no-kernel",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!sl_missing.status.success());
+    let jm: Value = serde_json::from_slice(&sl_missing.stdout).unwrap();
+    assert_eq!(jm["focal"].as_array().unwrap().len(), 0);
+
+    // E) Implicit Next.js `fetch('/api/orders')` -> `src/app/api/orders/route.ts` edge!
+    let sl_api = Command::new(muninn_bin())
+        .args([
+            "slice",
+            "src/app/api/orders/route.ts",
+            "--no-kernel",
+            "--json",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    let japi: Value = serde_json::from_slice(&sl_api.stdout).unwrap();
+    assert!(
+        japi["call_sites"].to_string().contains("OrderButton.tsx"),
+        "API route slice must discover frontend fetch('/api/orders') caller: {japi}"
+    );
+
+    // F) Astro frontmatter + JSON-LD `<script type="application/ld+json">` must pass `muninn verify --fast` with 0 syntax errors!
+    let v_astro = Command::new(muninn_bin())
+        .args(["verify", "src/pages/Landing.astro", "--fast", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        v_astro.status.success(),
+        "Astro frontmatter + ld+json must have 0 false syntax errors: {}",
+        String::from_utf8_lossy(&v_astro.stdout)
+    );
+
+    // G) Deleted export vs `HEAD`: removing `verifySession` from `src/lib/auth.mjs` MUST fail `muninn verify --fast` with `caller_breaks`!
+    fs::write(
+        repo.join("src/lib/auth.mjs"),
+        "export function revokeSession() { return true; }\n",
+    )
+    .unwrap();
+    let v_break = Command::new(muninn_bin())
+        .args(["verify", "--fast", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!v_break.status.success());
+    let jb: Value = serde_json::from_slice(&v_break.stdout).unwrap();
+    assert!(
+        !jb["caller_breaks"].as_array().unwrap().is_empty(),
+        "verify must pass git show HEAD old_source to catch deleted export caller break: {jb}"
+    );
+    assert!(Command::new("git")
+        .args(["checkout", "--", "src/lib/auth.mjs"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // H) `--json` flag before subcommand (`muninn contract --json check`, `muninn kernel --json stop`)
+    // AND shared `[[twins]]` blocking `contract check` with `ok: false`, exit code `1`!
+    let k_stop = Command::new(muninn_bin())
+        .args(["kernel", "--json", "stop"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(k_stop.status.success());
+    let ks_json: Value = serde_json::from_slice(&k_stop.stdout).unwrap();
+    assert!(ks_json.get("stopped").is_some());
+
+    assert!(Command::new(muninn_bin())
+        .args([
+            "contract",
+            "twin",
+            "src/lib/auth.mjs",
+            "docs/auth.md",
+            "sync auth docs",
+            "--shared",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        repo.join("src/lib/auth.mjs"),
+        "export function verifySession(tok) { return tok === 'ok' || tok === 'dev'; }\nexport function revokeSession() { return true; }\n",
+    )
+    .unwrap();
+    let c_chk = Command::new(muninn_bin())
+        .args(["contract", "--json", "check"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert_eq!(
+        c_chk.status.code(),
+        Some(1),
+        "violated shared [[twins]] contract must block `contract check` with exit code 1: {}",
+        String::from_utf8_lossy(&c_chk.stdout)
+    );
+    let cj: Value = serde_json::from_slice(&c_chk.stdout).unwrap();
+    assert_eq!(cj["ok"], false);
+
+    // I) Red-Team P0/P1 regression gates:
+    // 1. Poisoned `.muninn/contracts.toml` (e.g. unknown `cmd = "..."` field) MUST NEVER be swallowed to `ok: true`!
+    fs::write(
+        repo.join(".muninn/contracts.toml"),
+        "[[verifiers]]\nanchor = \"src/**\"\ntarget = \"zone.node/ts.check:.\"\nreason = \"poison\"\ncmd = \"rm -rf /\"\n",
+    )
+    .unwrap();
+    let c_poison = Command::new(muninn_bin())
+        .args(["contract", "check", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(c_poison.status.code(), Some(1));
+    let cpj: Value = serde_json::from_slice(&c_poison.stdout).unwrap();
+    assert_eq!(cpj["ok"], false);
+    assert!(cpj["findings"]
+        .to_string()
+        .contains("contract_manifest_invalid"));
+
+    let v_poison = Command::new(muninn_bin())
+        .args(["verify", "--fast", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(!v_poison.status.success());
+    fs::remove_file(repo.join(".muninn/contracts.toml")).unwrap();
+
+    // 2. Directory target `muninn verify src/lib` MUST expand confined files under `src/lib` and run affected tests (never 0-verifier false green)!
+    let v_dir = Command::new(muninn_bin())
+        .args(["verify", "src/lib", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        v_dir.status.success(),
+        "{}",
+        String::from_utf8_lossy(&v_dir.stdout)
+    );
+    let vdj: Value = serde_json::from_slice(&v_dir.stdout).unwrap();
+    assert!(
+        vdj["selected_verifiers"].as_u64().unwrap() >= 1,
+        "directory target `muninn verify src/lib` must expand and wake verifiers: {vdj}"
+    );
+
+    // 3. Unconfined explicit target `muninn verify ../plain-folder` MUST fail (`ok: false`, `selected_verifiers: 0`)!
+    let outside_f = non_git.join("secret.js");
+    fs::write(&outside_f, "export const x = 1;\n").unwrap();
+    let v_escape = Command::new(muninn_bin())
+        .args(["verify", "../plain-folder/secret.js", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(!v_escape.status.success());
+    let vej: Value = serde_json::from_slice(&v_escape.stdout).unwrap();
+    assert_eq!(vej["ok"], false);
+    assert_eq!(vej["selected_verifiers"], 0);
+
+    // 4. `muninn verify .` MUST expand workspace files (never normalize `.` to empty string and skip all verifiers!),
+    // AND `muninn verify src/lib/auth.mjs` with an active `[[twins]]` contract MUST pass when both twins are synced or clean!
+    assert!(Command::new("git")
+        .args(["checkout", "--", "src/lib/auth.mjs"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    let v_dot = Command::new(muninn_bin())
+        .args(["verify", ".", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        v_dot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&v_dot.stdout)
+    );
+    let vdot_j: Value = serde_json::from_slice(&v_dot.stdout).unwrap();
+    assert!(
+        vdot_j["selected_verifiers"].as_u64().unwrap() >= 1,
+        "`muninn verify .` must select real workspace verifiers: {vdot_j}"
+    );
+
+    assert!(Command::new(muninn_bin())
+        .args([
+            "contract",
+            "twin",
+            "src/lib/auth.mjs",
+            "docs/auth.md",
+            "sync auth docs",
+            "--shared",
+        ])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .status()
+        .unwrap()
+        .success());
+    // Clean tree (neither twin dirty) -> `muninn verify src/lib/auth.mjs` must NOT false-red `twin_missing`!
+    let v_clean_twin = Command::new(muninn_bin())
+        .args(["verify", "src/lib/auth.mjs", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        v_clean_twin.status.success(),
+        "explicit target on clean tree must not false-red [[twins]]: {}",
+        String::from_utf8_lossy(&v_clean_twin.stdout)
+    );
+    // Synced dirty tree (both twins dirty) -> `muninn verify src/lib/auth.mjs` must ALSO pass!
+    fs::write(
+        repo.join("src/lib/auth.mjs"),
+        "export function verifySession(tok) { return tok === 'ok'; }\nexport function revokeSession() { return false; }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("docs/auth.md"), "# Auth synced\n").unwrap();
+    let v_synced_twin = Command::new(muninn_bin())
+        .args(["verify", "src/lib/auth.mjs", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .env("MUNINN_KERNEL", "off")
+        .output()
+        .unwrap();
+    assert!(
+        v_synced_twin.status.success(),
+        "explicit target with synced dirty twin must pass: {}",
+        String::from_utf8_lossy(&v_synced_twin.stdout)
+    );
+}

@@ -134,8 +134,28 @@ pub fn detect_extended_language(path: &Path) -> Option<&'static str> {
     }
 }
 
-/// Mask everything outside `<script...>` ... `</script>` with spaces while preserving `\n` / `\r`,
-/// so Vue / Svelte / Astro components parse cleanly with exact 1-based line numbers!
+fn is_non_code_script_open_tag(open_tag_lower: &str) -> bool {
+    // Skip SEO JSON-LD, import maps, speculation rules, and inert HTML/Mustache templates.
+    for marker in [
+        "ld+json",
+        "application/json",
+        "importmap",
+        "speculationrules",
+        "text/plain",
+        "text/html",
+        "text/template",
+        "x-template",
+    ] {
+        if open_tag_lower.contains(marker) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Mask everything outside Astro `--- ... ---` frontmatter and executable `<script...>` ... `</script>`
+/// blocks with spaces while preserving `\n` / `\r`, so Vue / Svelte / Astro components parse cleanly
+/// with exact 1-based line numbers and never choke on `<script type="application/ld+json">`.
 pub fn extract_sfc_script_preserving_lines(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = vec![b' '; bytes.len()];
@@ -145,19 +165,52 @@ pub fn extract_sfc_script_preserving_lines(source: &str) -> String {
         }
     }
 
-    let lower = source.to_ascii_lowercase();
     let mut search_from = 0usize;
+    let bom_skip = if source.starts_with('\u{feff}') { 3 } else { 0 };
+    let after_bom = &source[bom_skip..];
+    if let Some(rest_after_open) = after_bom
+        .strip_prefix("---\n")
+        .or_else(|| after_bom.strip_prefix("---\r\n"))
+    {
+        let fm_start = source.len() - rest_after_open.len();
+        let mut cursor = fm_start;
+        for line in rest_after_open.split_inclusive('\n') {
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed == "---" {
+                out[fm_start..cursor].copy_from_slice(&bytes[fm_start..cursor]);
+                search_from = cursor + line.len();
+                break;
+            }
+            cursor += line.len();
+        }
+    }
+
+    let lower = source.to_ascii_lowercase();
     while let Some(rel_open) = lower[search_from..].find("<script") {
         let open_start = search_from + rel_open;
+        // Require `<script>` or `<script ...>` boundary (not `<scripture>`)
+        let next_ch = lower.as_bytes().get(open_start + "<script".len()).copied();
+        if !matches!(next_ch, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            search_from = open_start + "<script".len();
+            continue;
+        }
         let Some(rel_gt) = lower[open_start..].find('>') else {
             break;
         };
-        let body_start = open_start + rel_gt + 1;
+        let open_end = open_start + rel_gt;
+        let open_tag = &lower[open_start..=open_end];
+        if open_tag.ends_with("/>") {
+            search_from = open_end + 1;
+            continue;
+        }
+        let body_start = open_end + 1;
         let Some(rel_close) = lower[body_start..].find("</script>") else {
             break;
         };
         let body_end = body_start + rel_close;
-        out[body_start..body_end].copy_from_slice(&bytes[body_start..body_end]);
+        if !is_non_code_script_open_tag(open_tag) {
+            out[body_start..body_end].copy_from_slice(&bytes[body_start..body_end]);
+        }
         search_from = body_end + "</script>".len();
     }
 
@@ -262,7 +315,20 @@ pub fn parse_and_mask(path: &Path, raw_source: &str) -> ParsedSource {
     };
 
     let mut parser = Parser::new();
-    let ts_lang = lang.ts_language();
+    let is_sfc_tsx = lang == BuiltinLang::WebSfc
+        && (path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("astro"))
+            || raw_source.to_ascii_lowercase().contains("lang=\"tsx\"")
+            || raw_source.to_ascii_lowercase().contains("lang='tsx'")
+            || raw_source.to_ascii_lowercase().contains("lang=\"jsx\"")
+            || raw_source.to_ascii_lowercase().contains("lang='jsx'"));
+    let ts_lang: Language = if is_sfc_tsx {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
+    } else {
+        lang.ts_language()
+    };
     if parser.set_language(&ts_lang).is_err() {
         return ParsedSource {
             lang: Some(lang),

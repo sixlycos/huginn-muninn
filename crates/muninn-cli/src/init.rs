@@ -173,9 +173,23 @@ pub fn run_init(cwd: &Path, user_home: &Path, opts: &InitOptions) -> Result<Stri
             }
         }
         out.push(String::new());
+        out.push("Causal Nervous System (zero-config, works immediately):".to_string());
+        out.push(
+            "  muninn slice <SYMBOL_OR_PATH>   5-layer causal slice (focal + types + callers + twins + tests)"
+                .to_string(),
+        );
+        out.push(
+            "  muninn verify                   Run only affected tests/typechecks with Merkle proof cache"
+                .to_string(),
+        );
+        out.push(
+            "  muninn contract check           Validate declarative `.muninn/contracts.toml` & learned twins"
+                .to_string(),
+        );
+        out.push(String::new());
         out.push("Choose explicitly what you want to enable:".to_string());
         out.push(
-            "  muninn init --project-rules   Create `.muninn/rules.toml` starter template in this repo"
+            "  muninn init --project-rules   Create `.muninn/rules.toml` & `.muninn/contracts.toml` starter templates"
                 .to_string(),
         );
         out.push("  muninn init --claude          Register Pre/Post hooks in `~/.claude/settings.json` (creates .muninn.bak)".to_string());
@@ -223,6 +237,13 @@ disabled_rules = []
 "#;
             fs::write(&rules_path, starter)?;
             out.push(format!("  • Created {}", rules_path.display()));
+        }
+        let contracts_path = cwd.join(".muninn").join("contracts.toml");
+        if !contracts_path.exists() {
+            fs::create_dir_all(cwd.join(".muninn"))?;
+            let contract_starter = "# Declarative Muninn causal contracts (pure data, zero shell execution, sorted for conflict-free merges)\n# Add twins with `muninn contract twin <ANCHOR> <SYNC> \"<REASON>\" --shared` or `muninn contract export`.\n";
+            fs::write(&contracts_path, contract_starter)?;
+            out.push(format!("  • Created {}", contracts_path.display()));
         }
     }
 

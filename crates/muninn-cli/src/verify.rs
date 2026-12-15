@@ -12,19 +12,23 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use muninn_polyglot::causal::{
-    resolve_confined_workspace_file, AffectedVerifier, CausalWorkspaceGraph,
+    resolve_confined_workspace_file, AffectedVerifier, CausalWorkspaceGraph, VerifierKind,
 };
 use muninn_polyglot::graph::EditCallerGraph;
 use muninn_polyglot::languages::{parse_and_mask, BuiltinLang};
-use muninn_protocol::CallerBreak;
+use muninn_polyglot::resolver::normalize_lexically;
+use muninn_protocol::{resolve_muninn_home, CallerBreak, DiagSeverity};
 use muninn_recorder::git_store::{read_head_and_branch, GitRepoPaths};
+use muninn_recorder::signals::{clear_shell_failure_on_success, record_shell_failure};
+use muninn_rules::config::load_effective_rules;
 use muninn_rules::contract::{
     evaluate_contracts, redact_secrets, ContractFinding, PrivateImmunityStore,
-    SharedContractManifest,
 };
+use muninn_rules::matcher::check_file;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::kernel::acquire_state_lock;
 use crate::trace_audit::{
     attach_runtime_file_auditors, harvest_confined_reads, DynamicFootprintStore,
 };
@@ -106,6 +110,15 @@ impl VerifyProofCache {
             .unwrap_or_default()
     }
 
+    pub fn load_shared(common_git_dir: &Path, worktree_git_dir: &Path) -> Self {
+        if let Ok(bytes) = fs::read(Self::path(common_git_dir)) {
+            if let Ok(parsed) = serde_json::from_slice(&bytes) {
+                return parsed;
+            }
+        }
+        Self::load(worktree_git_dir)
+    }
+
     pub fn save(&self, git_dir: &Path) {
         let p = Self::path(git_dir);
         if let Some(parent) = p.parent() {
@@ -131,6 +144,15 @@ impl GreenBaselineStore {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    pub fn load_shared(common_git_dir: &Path, worktree_git_dir: &Path) -> Self {
+        if let Ok(bytes) = fs::read(Self::path(common_git_dir)) {
+            if let Ok(parsed) = serde_json::from_slice(&bytes) {
+                return parsed;
+            }
+        }
+        Self::load(worktree_git_dir)
     }
 
     pub fn save(&self, git_dir: &Path) {
@@ -170,14 +192,55 @@ pub fn strip_ansi(input: &str) -> String {
     ANSI_RE.replace_all(input, "").into_owned()
 }
 
+/// Baseline template hash: normalizes volatile IDs/counters/timings on normal progress lines
+/// (`[worker-2] processed row 501 in 7ms: OK` matches `[worker-1] processed row 1 in 4ms: OK`),
+/// while preserving exact numbers on failure/summary/HTTP-status lines so `3 failed` NEVER collides
+/// with `0 failed` and `HTTP 500` NEVER collides with `HTTP 200`!
 pub fn template_hash(clean_line: &str) -> u64 {
-    static VOLATILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    let lower = clean_line.to_ascii_lowercase();
+    let carries_outcome_numbers = lower.contains("failed")
+        || lower.contains("failure")
+        || lower.contains("errors")
+        || lower.contains("http ")
+        || lower.contains("status=")
+        || lower.contains("status:")
+        || lower.contains("exit ");
+    let normalized = if carries_outcome_numbers {
+        static TIMING_ONLY_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?:\b0x[0-9a-fA-F]+\b|\b[0-9a-fA-F]{8,}\b|\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b|\b\d+(?:\.\d+)?\s*(?:ms|s|ns|us|µs|B|KB|MB|GB|KiB|MiB)\b)",
+            )
+            .unwrap()
+        });
+        TIMING_ONLY_RE.replace_all(clean_line, "<V>")
+    } else {
+        static VOLATILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?:0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+(?:\.\d+)?\s*(?:ms|s|ns|us|µs|B|KB|MB|GB|KiB|MiB)|\d+)",
+            )
+            .unwrap()
+        });
+        VOLATILE_RE.replace_all(clean_line, "<N>")
+    };
+    let digest = blake3::hash(normalized.as_bytes());
+    let b = digest.as_bytes();
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// Runaway loop template hash: collapses repetitive progress counters (`checking row 0..39`)
+/// WITHOUT collapsing distinct source-file error lines (`src/a.ts:10` vs `src/a.ts:45`)!
+fn loop_collapse_hash(clean_line: &str) -> u64 {
+    static FRAME_GUARD_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"\b(?:0x[0-9a-fA-F]+|[0-9a-fA-F]{8,}|\d+(?:\.\d+)?(?:ms|s|ns|us|B|KB|MB)|\d+)\b",
+            r"\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)(?::\d+|\(\d+,\s*\d+\))",
         )
         .unwrap()
     });
-    let normalized = VOLATILE_RE.replace_all(clean_line, "<N>");
+    if FRAME_GUARD_RE.is_match(clean_line) || clean_line.contains(", line ") {
+        return template_hash(clean_line);
+    }
+    static LOOP_NUM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+\b").unwrap());
+    let normalized = LOOP_NUM_RE.replace_all(clean_line, "<N>");
     let digest = blake3::hash(normalized.as_bytes());
     let b = digest.as_bytes();
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
@@ -194,15 +257,33 @@ fn is_universal_build_chatter(clean: &str) -> bool {
         || clean.starts_with("Running tests/")
         || clean.starts_with("Doc-tests ")
         || (clean.starts_with("running ") && clean.ends_with(" tests"))
-        || (clean.starts_with("running 1 test"))
+        || clean.starts_with("running 1 test")
         || (clean.starts_with("test ") && clean.ends_with(" ... ok"))
-        || (clean.starts_with("test result: ok."))
+        || clean.starts_with("test result: ok.")
         || clean.starts_with("note: run with `RUST_BACKTRACE=1`")
         || clean == "failures:"
+        || clean.starts_with("TAP version ")
+        || clean.starts_with("ok ")
+        || clean.starts_with("✔ ")
+        || clean.starts_with("✓ ")
+        || clean.starts_with("PASS ")
+        || (clean.starts_with("1..") && clean[3..].chars().all(|c| c.is_ascii_digit()))
+}
+
+fn looks_like_failure_anchor(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("not ok")
+        || lower.contains("panicked")
+        || lower.contains("traceback")
+        || lower.contains("assert")
+        || lower.contains("[timeout]")
+        || lower.contains("[spawn-error]")
 }
 
 /// Extract novel high-surprise failure lines by subtracting the Passing Green Baseline + universal build chatter.
-/// Preserves 100% of string/struct assertion operands and custom middle-of-log domain errors!
+/// Preserves 100% of string/struct assertion operands, failure counts, HTTP codes, and prioritizes the failure anchor!
 pub fn extract_differential_anomalies(
     raw_output: &str,
     green_hashes: Option<&[u64]>,
@@ -211,8 +292,8 @@ pub fn extract_differential_anomalies(
         .map(|s| s.iter().copied().collect())
         .unwrap_or_default();
 
-    let mut anomalies: Vec<String> = Vec::new();
-    let mut last_template: Option<u64> = None;
+    let mut collapsed: Vec<String> = Vec::new();
+    let mut last_loop_hash: Option<u64> = None;
     let mut repeat_count = 0usize;
 
     for raw_line in raw_output.lines() {
@@ -221,75 +302,375 @@ pub fn extract_differential_anomalies(
         if is_universal_build_chatter(trimmed) {
             continue;
         }
-        let th = template_hash(trimmed);
-        if baseline_set.contains(&th) {
+        let base_h = template_hash(trimmed);
+        if baseline_set.contains(&base_h) {
             continue;
         }
 
-        // Collapse identical runaway loop lines
-        if last_template == Some(th) {
+        let loop_h = loop_collapse_hash(trimmed);
+        if last_loop_hash == Some(loop_h) {
             repeat_count += 1;
             continue;
         }
         if repeat_count > 0 {
-            anomalies.push(format!("  ... (repeated {repeat_count} more times)"));
+            collapsed.push(format!("  ... (repeated {repeat_count} more times)"));
             repeat_count = 0;
         }
-        last_template = Some(th);
+        last_loop_hash = Some(loop_h);
+        collapsed.push(redact_secrets(&clean));
+    }
+    if repeat_count > 0 {
+        collapsed.push(format!("  ... (repeated {repeat_count} more times)"));
+    }
 
-        let redacted = redact_secrets(&clean);
-        if anomalies.len() < MAX_ANOMALY_LINES {
-            anomalies.push(redacted);
-        } else if anomalies.len() == MAX_ANOMALY_LINES {
-            anomalies
-                .push("  ... (additional failure lines saved in local log handle)".to_string());
+    if collapsed.len() <= MAX_ANOMALY_LINES {
+        return collapsed;
+    }
+
+    // Prioritize around the first actual failure anchor so cold runs with >45 setup lines never cut off the crash!
+    let anchor_idx = collapsed
+        .iter()
+        .position(|l| looks_like_failure_anchor(l))
+        .unwrap_or(0);
+    let mut windowed = Vec::with_capacity(MAX_ANOMALY_LINES + 2);
+    if anchor_idx > 6 {
+        windowed.extend(collapsed[..4].iter().cloned());
+        windowed.push(format!(
+            "  ... ({} earlier non-baseline lines omitted) ...",
+            anchor_idx - 4
+        ));
+        let start = anchor_idx.saturating_sub(2);
+        let take_n = MAX_ANOMALY_LINES.saturating_sub(windowed.len());
+        let end = (start + take_n).min(collapsed.len());
+        windowed.extend(collapsed[start..end].iter().cloned());
+        if end < collapsed.len() {
+            windowed.push("  ... (additional failure lines saved in local log handle)".to_string());
         }
+    } else {
+        windowed.extend(collapsed[..MAX_ANOMALY_LINES].iter().cloned());
+        windowed.push("  ... (additional failure lines saved in local log handle)".to_string());
     }
-    if repeat_count > 0 && anomalies.len() <= MAX_ANOMALY_LINES {
-        anomalies.push(format!("  ... (repeated {repeat_count} more times)"));
-    }
-    anomalies
+    windowed
 }
 
+fn percent_decode_file_url_path(raw: &str) -> String {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&b[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex_str, 16) {
+                    bytes.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn resolve_candidate_frame_path(
+    ws_root: &Path,
+    cwd_rel: &str,
+    raw_candidate: &str,
+) -> Option<(String, PathBuf)> {
+    let mut cleaned = raw_candidate
+        .trim()
+        .trim_matches(['\'', '"', '`', '(', ')', ',', ';']);
+    if let Some(after_scheme) = cleaned.strip_prefix("file://") {
+        let decoded = percent_decode_file_url_path(after_scheme);
+        // Handle Windows `file:///C:/...`
+        let win_trimmed =
+            if decoded.len() >= 3 && decoded.starts_with('/') && decoded.as_bytes()[2] == b':' {
+                &decoded[1..]
+            } else {
+                &decoded
+            };
+        return resolve_abs_or_rel_in_ws(ws_root, cwd_rel, win_trimmed);
+    }
+    cleaned = cleaned.strip_prefix("./").unwrap_or(cleaned);
+    resolve_abs_or_rel_in_ws(ws_root, cwd_rel, cleaned)
+}
+
+fn resolve_abs_or_rel_in_ws(
+    ws_root: &Path,
+    cwd_rel: &str,
+    candidate: &str,
+) -> Option<(String, PathBuf)> {
+    let norm_slashes = candidate.replace('\\', "/");
+    let cand_path = Path::new(&norm_slashes);
+    let canon_ws = fs::canonicalize(ws_root).unwrap_or_else(|_| normalize_lexically(ws_root));
+
+    // 1. Absolute Unix or Windows drive path -> strip workspace prefix safely!
+    if cand_path.is_absolute() || (norm_slashes.len() >= 2 && norm_slashes.as_bytes()[1] == b':') {
+        if let Ok(canon_cand) = fs::canonicalize(Path::new(candidate)) {
+            if canon_cand.is_file() {
+                if let Ok(rel_p) = canon_cand.strip_prefix(&canon_ws) {
+                    let rel = rel_p.to_string_lossy().replace('\\', "/");
+                    return Some((rel, canon_cand));
+                }
+            }
+        }
+        let lex_ws = normalize_lexically(ws_root);
+        let lex_cand = normalize_lexically(Path::new(&norm_slashes));
+        if let Ok(rel_p) = lex_cand.strip_prefix(&lex_ws) {
+            let rel_str = rel_p.to_string_lossy().replace('\\', "/");
+            return resolve_confined_workspace_file(ws_root, &rel_str);
+        }
+        return None;
+    }
+
+    // 2. Sub-project relative (`cwd_rel != "."`) first, then workspace-root relative!
+    if !cwd_rel.is_empty() && cwd_rel != "." {
+        let sub_joined = format!("{}/{}", cwd_rel.trim_end_matches('/'), norm_slashes);
+        if let Some(hit) = resolve_confined_workspace_file(ws_root, &sub_joined) {
+            return Some(hit);
+        }
+    }
+    resolve_confined_workspace_file(ws_root, &norm_slashes)
+}
+
+#[cfg(test)]
 pub fn locate_first_workspace_frame(ws_root: &Path, lines: &[String]) -> Option<SourceFrame> {
-    static LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    locate_first_workspace_frame_with_cwd(ws_root, ".", lines)
+}
+
+pub fn locate_first_workspace_frame_with_cwd(
+    ws_root: &Path,
+    cwd_rel: &str,
+    lines: &[String],
+) -> Option<SourceFrame> {
+    // Supports spaces (`Application Support`), Next.js `[locale]/(admin)`, SvelteKit `+page`,
+    // Windows `C:\...`, `file://`, `tsc` `file.ts(42,13)`, and Python `File "...", line 42`!
+    static COLON_FRAME_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r"([A-Za-z0-9_./\\-]+\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)):(\d+)",
+            r#"(?:file://[^\n'":]+?\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)|(?:[A-Za-z]:[\\/]|/)[^\n'":]*?\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)|[A-Za-z0-9_./\\+\[\]()@-]+\.(?:rs|ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro|py|go)):(\d+)(?::(\d+))?"#,
         )
         .unwrap()
     });
-    for line in lines {
-        for cap in LOC_RE.captures_iter(line) {
-            let Ok(line_no) = cap[2].parse::<usize>() else {
+    static TSC_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"((?:[A-Za-z]:[\\/]|/)?[^\n'":]*?\.(?:ts|tsx|mts|cts|js|jsx|mjs|cjs|vue|svelte|astro))\((\d+),\s*(\d+)\)"#,
+        )
+        .unwrap()
+    });
+    static PY_FILE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"File "([^"]+\.py)", line (\d+)"#).unwrap());
+
+    let mut fallback_minified: Option<(String, PathBuf, usize)> = None;
+
+    for raw_line in lines {
+        let clean = strip_ansi(raw_line);
+        // 1. Python `File "...", line N`
+        for cap in PY_FILE_RE.captures_iter(&clean) {
+            if let Ok(line_no) = cap[2].parse::<usize>() {
+                if line_no > 0 {
+                    if let Some((rel, full)) =
+                        resolve_candidate_frame_path(ws_root, cwd_rel, &cap[1])
+                    {
+                        if let Some(sf) = build_source_frame(&rel, &full, line_no) {
+                            return Some(sf);
+                        }
+                    }
+                }
+            }
+        }
+        // 2. TypeScript `file.ts(42,13)`
+        for cap in TSC_PAREN_RE.captures_iter(&clean) {
+            if let Ok(line_no) = cap[2].parse::<usize>() {
+                if line_no > 0 {
+                    if let Some((rel, full)) =
+                        resolve_candidate_frame_path(ws_root, cwd_rel, &cap[1])
+                    {
+                        if let Some(sf) = build_source_frame(&rel, &full, line_no) {
+                            return Some(sf);
+                        }
+                    }
+                }
+            }
+        }
+        // 3. Standard / V8 / Rust / Go `path:line[:col]`
+        for cap in COLON_FRAME_RE.captures_iter(&clean) {
+            let whole = cap.get(0).map(|m| m.as_str()).unwrap_or("");
+            let Ok(line_no) = cap[1].parse::<usize>() else {
                 continue;
             };
             if line_no == 0 {
                 continue;
-            }
-            let Some((rel, full)) = resolve_confined_workspace_file(ws_root, &cap[1]) else {
-                continue;
             };
-            if let Ok(src) = fs::read_to_string(&full) {
-                let src_lines: Vec<&str> = src.lines().collect();
-                if line_no <= src_lines.len() {
-                    let s = line_no.saturating_sub(3);
-                    let e = (line_no + 2).min(src_lines.len());
-                    let mut snippet = Vec::new();
-                    for (idx, sl) in src_lines[s..e].iter().enumerate() {
-                        let cur_ln = s + idx + 1;
-                        let marker = if cur_ln == line_no { ">" } else { " " };
-                        snippet.push(format!("  {marker} {:>4} | {}", cur_ln, redact_secrets(sl)));
+            let col_no: usize = cap
+                .get(2)
+                .and_then(|m| m.as_str().parse::<usize>().ok())
+                .unwrap_or(1);
+            // Strip `:line` (and optional `:col`) from the end of `whole`
+            let suffix_to_strip = if cap.get(2).is_some() {
+                format!(":{}:{}", &cap[1], &cap[2])
+            } else {
+                format!(":{}", &cap[1])
+            };
+            let path_part = whole.strip_suffix(&suffix_to_strip).unwrap_or(whole);
+            // If `path_part` had leading text like `location: '/Users/...`, trim up to `'`, `"`, `(`, `file://`, `/`, or drive letter
+            let path_trimmed = extract_clean_path_tail(path_part);
+            if let Some((rel, full)) = resolve_candidate_frame_path(ws_root, cwd_rel, path_trimmed)
+            {
+                // `tsx` TAP `location:` prints synthetic bundled `:2:2734` (`col > 400`) before the real `:67:12` frame
+                if col_no > 400 && line_no <= 3 {
+                    if fallback_minified.is_none() {
+                        fallback_minified = Some((rel, full, line_no));
                     }
-                    return Some(SourceFrame {
-                        file: rel,
-                        line: line_no,
-                        snippet: snippet.join("\n"),
-                    });
+                    continue;
+                }
+                if let Some(sf) = build_source_frame(&rel, &full, line_no) {
+                    return Some(sf);
                 }
             }
         }
     }
+
+    if let Some((rel, full, line_no)) = fallback_minified {
+        return build_source_frame(&rel, &full, line_no);
+    }
     None
+}
+
+fn extract_clean_path_tail(raw: &str) -> &str {
+    if let Some(idx) = raw.rfind("file://") {
+        return &raw[idx..];
+    }
+    for sep in ['\'', '"', '`'] {
+        if let Some(idx) = raw.rfind(sep) {
+            if idx + 1 < raw.len() {
+                return &raw[idx + 1..];
+            }
+        }
+    }
+    // Check `at Func (/Users/...` vs Next.js `src/app/(admin)/page.tsx`:
+    // Only split at ` (` (space before paren) or `at (`!
+    if let Some(idx) = raw.find(" (") {
+        let after = &raw[idx + 2..];
+        if after.starts_with('/')
+            || after.starts_with("file://")
+            || (after.len() >= 2 && after.as_bytes()[1] == b':')
+            || !after.contains(')')
+        {
+            return after;
+        }
+    }
+    raw.trim()
+}
+
+fn build_source_frame(rel: &str, full: &Path, line_no: usize) -> Option<SourceFrame> {
+    let src = fs::read_to_string(full).ok()?;
+    let src_lines: Vec<&str> = src.lines().collect();
+    if line_no == 0 || line_no > src_lines.len() {
+        return None;
+    }
+    let s = line_no.saturating_sub(3);
+    let e = (line_no + 2).min(src_lines.len());
+    let mut snippet = Vec::new();
+    for (idx, sl) in src_lines[s..e].iter().enumerate() {
+        let cur_ln = s + idx + 1;
+        let marker = if cur_ln == line_no { ">" } else { " " };
+        snippet.push(format!("  {marker} {:>4} | {}", cur_ln, redact_secrets(sl)));
+    }
+    Some(SourceFrame {
+        file: rel.to_string(),
+        line: line_no,
+        snippet: snippet.join("\n"),
+    })
+}
+
+fn collect_confined_dir_files_recursive(
+    dir: &Path,
+    canon_ws: Option<&Path>,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    total_seen: &mut usize,
+) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let Ok(ft) = e.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let fname = e.file_name().to_string_lossy().into_owned();
+        if matches!(
+            fname.as_str(),
+            ".git"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | ".next"
+                | ".nuxt"
+                | ".svelte-kit"
+                | ".turbo"
+                | ".wrangler"
+                | ".cloudflare"
+                | ".vercel"
+                | ".netlify"
+                | ".output"
+                | ".cache"
+                | ".pytest_cache"
+                | ".venv"
+                | "venv"
+                | "vendor"
+                | "__pycache__"
+                | ".cm"
+                | ".muninn"
+                | ".raven"
+                | ".orca"
+        ) {
+            continue;
+        }
+        let ep = e.path();
+        if let Some(cw) = canon_ws {
+            let Ok(ce) = fs::canonicalize(&ep) else {
+                continue;
+            };
+            if !ce.starts_with(cw) {
+                continue;
+            }
+        }
+        let sub_rel = if rel_prefix.is_empty() {
+            fname
+        } else {
+            format!("{rel_prefix}/{fname}")
+        };
+        if ft.is_dir() {
+            collect_confined_dir_files_recursive(&ep, canon_ws, &sub_rel, out, total_seen);
+        } else if ft.is_file() {
+            *total_seen += 1;
+            if out.len() < 2048 {
+                out.push((sub_rel, ep));
+            }
+        }
+    }
+}
+
+fn is_relevant_merkle_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "RUSTFLAGS"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "NODE_ENV"
+            | "PYTHONPATH"
+            | "GOFLAGS"
+            | "CGO_ENABLED"
+            | "TZ"
+    ) || key.starts_with("MINGLI_")
+        || key.starts_with("NEXT_PUBLIC_")
+        || key.starts_with("VITE_")
+        || key.starts_with("FEATURE_")
+        || key.starts_with("APP_ENV")
 }
 
 fn compute_cone_merkle(
@@ -305,10 +686,27 @@ fn compute_cone_merkle(
         hasher.update(b"\0");
         hasher.update(a.as_bytes());
     }
-    let shared_path = SharedContractManifest::path(ws_root);
-    if let Ok(bytes) = fs::read(&shared_path) {
-        hasher.update(b"\0contracts:");
-        hasher.update(blake3::hash(&bytes).as_bytes());
+    // Mix deterministic build/feature environment digests (never storing raw secret values)
+    let mut env_pairs: Vec<(String, String)> = std::env::vars()
+        .filter(|(k, _)| is_relevant_merkle_env_key(k))
+        .collect();
+    env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (k, v) in env_pairs {
+        hasher.update(b"\0env:");
+        hasher.update(k.as_bytes());
+        hasher.update(b"=");
+        hasher.update(blake3::hash(v.as_bytes()).as_bytes());
+    }
+    for cfg_rel in [
+        ".muninn/contracts.toml",
+        ".muninn/rules.toml",
+        ".cm/rules.toml",
+    ] {
+        if let Ok(bytes) = fs::read(ws_root.join(cfg_rel)) {
+            hasher.update(b"\0cfg:");
+            hasher.update(cfg_rel.as_bytes());
+            hasher.update(blake3::hash(&bytes).as_bytes());
+        }
     }
     let canon_ws = fs::canonicalize(ws_root).ok();
     let files = override_cone.unwrap_or(&verifier.cone_files);
@@ -317,26 +715,19 @@ fn compute_cone_merkle(
             hasher.update(b"\0dir:");
             hasher.update(dir_rel.as_bytes());
             let dir_full = ws_root.join(dir_rel);
-            if let Ok(rd) = fs::read_dir(&dir_full) {
-                let mut entries: Vec<(String, PathBuf)> = rd
-                    .flatten()
-                    .filter_map(|e| {
-                        let ft = e.file_type().ok()?;
-                        if !ft.is_file() || ft.is_symlink() {
-                            return None;
-                        }
-                        let ep = e.path();
-                        if let Some(cw) = &canon_ws {
-                            let ce = fs::canonicalize(&ep).ok()?;
-                            if !ce.starts_with(cw) {
-                                return None;
-                            }
-                        }
-                        Some((e.file_name().to_string_lossy().into_owned(), ep))
-                    })
-                    .collect();
+            if dir_full.is_dir() {
+                let mut entries = Vec::new();
+                let mut total_seen = 0usize;
+                collect_confined_dir_files_recursive(
+                    &dir_full,
+                    canon_ws.as_deref(),
+                    "",
+                    &mut entries,
+                    &mut total_seen,
+                );
                 entries.sort_by(|a, b| a.0.cmp(&b.0));
-                for (fname, fpath) in entries.into_iter().take(64) {
+                hasher.update(&total_seen.to_le_bytes());
+                for (fname, fpath) in entries {
                     hasher.update(b"\0dentry:");
                     hasher.update(fname.as_bytes());
                     if let Ok(bytes) = fs::read(&fpath) {
@@ -435,6 +826,22 @@ pub fn read_saved_log(git_dir: &Path, log_id: &str, range: Option<&str>) -> Resu
     Ok(out.join("\n"))
 }
 
+fn resolve_windows_cmd_program(program: &str) -> String {
+    #[cfg(windows)]
+    {
+        if !program.contains('/')
+            && !program.contains('\\')
+            && matches!(
+                program.to_ascii_lowercase().as_str(),
+                "npm" | "pnpm" | "yarn" | "npx"
+            )
+        {
+            return format!("{program}.cmd");
+        }
+    }
+    program.to_string()
+}
+
 fn run_isolated_verifier_process(
     ws_root: &Path,
     verifier: &AffectedVerifier,
@@ -448,6 +855,7 @@ fn run_isolated_verifier_process(
 
     let scratch_tmp = tempfile::tempdir().context("failed creating isolated temp scratch dir")?;
     let start = Instant::now();
+    let effective_prog = resolve_windows_cmd_program(&verifier.program);
 
     let strict_sandbox = std::env::var("MUNINN_SANDBOX")
         .ok()
@@ -459,11 +867,11 @@ fn run_isolated_verifier_process(
     {
         let profile = "(version 1)(allow default)(deny network-outbound (remote ip))";
         let mut c = Command::new("/usr/bin/sandbox-exec");
-        c.args(["-p", profile, &verifier.program]);
+        c.args(["-p", profile, &effective_prog]);
         c.args(&verifier.args);
         c
     } else {
-        let mut c = Command::new(&verifier.program);
+        let mut c = Command::new(&effective_prog);
         c.args(&verifier.args);
         c
     };
@@ -586,19 +994,20 @@ fn run_isolated_verifier_process(
         let _ = (&mut stdout_pipe)
             .take(2 * 1024 * 1024)
             .read_to_end(&mut buf);
-        // Drain remaining bytes to EOF so chatty >2 MiB tests never receive SIGPIPE!
-        let _ = io::copy(&mut stdout_pipe, &mut io::sink());
         let _ = out_tx.send(buf);
+        // Drain remaining bytes to EOF in background so chatty >2 MiB tests never receive SIGPIPE!
+        let _ = io::copy(&mut stdout_pipe, &mut io::sink());
     });
     thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = (&mut stderr_pipe)
             .take(2 * 1024 * 1024)
             .read_to_end(&mut buf);
-        let _ = io::copy(&mut stderr_pipe, &mut io::sink());
         let _ = err_tx.send(buf);
+        let _ = io::copy(&mut stderr_pipe, &mut io::sink());
     });
 
+    let child_pid = child.id();
     let deadline = Duration::from_millis(timeout_ms);
     let mut timed_out = false;
     let exit_code = loop {
@@ -609,7 +1018,7 @@ fn run_isolated_verifier_process(
             timed_out = true;
             #[cfg(unix)]
             {
-                let neg_pgid = format!("-{}", child.id());
+                let neg_pgid = format!("-{child_pid}");
                 let _ = Command::new("kill")
                     .args(["-9", "--", &neg_pgid])
                     .stdin(Stdio::null())
@@ -625,10 +1034,26 @@ fn run_isolated_verifier_process(
     };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    // Bounded wait so leaked grandchild stdio descriptors can never deadlock `muninn verify`!
-    let out_bytes = out_rx
-        .recv_timeout(Duration::from_millis(150))
-        .unwrap_or_default();
+    // Bounded wait: if a background grandchild leaked stdio pipes open after `child` exited,
+    // clean up the process group so captured failure output is never lost!
+    let out_bytes = match out_rx.recv_timeout(Duration::from_millis(150)) {
+        Ok(b) => b,
+        Err(_) => {
+            #[cfg(unix)]
+            {
+                let neg_pgid = format!("-{child_pid}");
+                let _ = Command::new("kill")
+                    .args(["-9", "--", &neg_pgid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            out_rx
+                .recv_timeout(Duration::from_millis(150))
+                .unwrap_or_default()
+        }
+    };
     let err_bytes = err_rx
         .recv_timeout(Duration::from_millis(150))
         .unwrap_or_default();
@@ -658,9 +1083,147 @@ fn run_isolated_verifier_process(
     Ok((exit_code, elapsed_ms, combined, traced_reads))
 }
 
+pub fn normalize_cli_path_to_ws_rel(cwd: &Path, ws_root: &Path, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let pb = Path::new(trimmed);
+    let joined = if pb.is_absolute() {
+        pb.to_path_buf()
+    } else {
+        cwd.join(pb)
+    };
+    let lex_ws = normalize_lexically(ws_root);
+    let lex_j = normalize_lexically(&joined);
+    if let Ok(rel) = lex_j.strip_prefix(&lex_ws) {
+        let s = rel.to_string_lossy().replace('\\', "/");
+        return s.strip_prefix("./").unwrap_or(&s).to_string();
+    }
+    if let (Ok(cws), Ok(cj)) = (fs::canonicalize(ws_root), fs::canonicalize(&joined)) {
+        if let Ok(rel) = cj.strip_prefix(&cws) {
+            let s = rel.to_string_lossy().replace('\\', "/");
+            return s.strip_prefix("./").unwrap_or(&s).to_string();
+        }
+    }
+    let fallback = trimmed.replace('\\', "/");
+    fallback.strip_prefix("./").unwrap_or(&fallback).to_string()
+}
+
+pub fn git_show_head_file(ws_root: &Path, rel_path: &str) -> Option<String> {
+    let clean = rel_path.trim_start_matches("./");
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &ws_root.to_string_lossy(),
+            "show",
+            &format!("HEAD:{clean}"),
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8(out.stdout).ok()
+}
+
+fn git_file_existed_in_head(ws_root: &Path, rel_path: &str) -> bool {
+    let clean = rel_path.trim_start_matches("./");
+    Command::new("git")
+        .args([
+            "-C",
+            &ws_root.to_string_lossy(),
+            "cat-file",
+            "-e",
+            &format!("HEAD:{clean}"),
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn git_head_changed_files(ws_root: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args([
+            "-C",
+            &ws_root.to_string_lossy(),
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "--root",
+            "HEAD",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().replace('\\', "/"))
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with(".muninn/")
+                && !l.starts_with(".cm/")
+                && !l.starts_with(".raven/")
+        })
+        .collect()
+}
+
+fn output_contradicts_zero_exit(v: &AffectedVerifier, raw_output: &str) -> bool {
+    if !matches!(
+        v.kind,
+        VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
+    ) {
+        return false;
+    }
+    let lower = strip_ansi(raw_output).to_ascii_lowercase();
+    lower.contains("no tests found")
+        || lower.contains("ran 0 tests")
+        || lower.contains("# tests 0\n")
+}
+
+fn sync_signals_ledger_for_outcome(
+    repo: Option<&GitRepoPaths>,
+    v: &AffectedVerifier,
+    passed: bool,
+    exit_code: i32,
+) {
+    let Some(r) = repo else {
+        return;
+    };
+    let canonical_check = match v.kind {
+        VerifierKind::CargoLibUnit | VerifierKind::CargoIntegrationTest => Some("cargo test"),
+        VerifierKind::NodeTestFiles => Some("npm test"),
+        VerifierKind::ZoneCommand if v.id.contains("rust") => Some("cargo check"),
+        VerifierKind::ZoneCommand if v.id.contains("node/ts") || v.id.contains("typescript") => {
+            Some("npm test")
+        }
+        _ => None,
+    };
+    if let Some(cmd_key) = canonical_check {
+        if passed {
+            clear_shell_failure_on_success(r, cmd_key);
+        } else {
+            let _ = record_shell_failure(
+                r,
+                "verify",
+                "muninn-verify",
+                cmd_key,
+                exit_code.max(1),
+                None,
+                Utc::now().timestamp(),
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_verify(
     ws_root: &Path,
+    cwd: &Path,
     repo: Option<&GitRepoPaths>,
     graph: &mut CausalWorkspaceGraph,
     explicit_targets: &[String],
@@ -670,24 +1233,87 @@ pub fn execute_verify(
     timeout_ms: Option<u64>,
 ) -> Result<VerifyReport> {
     let start = Instant::now();
+    let mut clean_tree_fallback_all = false;
 
+    let canon_ws_opt = fs::canonicalize(ws_root).ok();
+    let mut explicit_target_errors = Vec::new();
     let raw_inspected: Vec<String> = if !explicit_targets.is_empty() {
-        explicit_targets
+        let mut expanded = BTreeSet::new();
+        for raw_arg in explicit_targets {
+            if raw_arg.trim().is_empty() {
+                continue;
+            }
+            let mut norm = normalize_cli_path_to_ws_rel(cwd, ws_root, raw_arg);
+            if norm.is_empty() {
+                // `muninn verify .` or `muninn verify "$PWD"` normalized to workspace root!
+                norm = ".".to_string();
+            }
+            if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, &norm) {
+                expanded.insert(clean_rel);
+            } else if let Some((dir_rel, dir_full)) =
+                muninn_polyglot::causal::resolve_confined_workspace_dir(ws_root, &norm)
+            {
+                let mut entries = Vec::new();
+                let mut total_seen = 0usize;
+                collect_confined_dir_files_recursive(
+                    &dir_full,
+                    canon_ws_opt.as_deref(),
+                    &dir_rel,
+                    &mut entries,
+                    &mut total_seen,
+                );
+                if entries.is_empty() {
+                    explicit_target_errors.push(ContractFinding {
+                        kind: "target_not_found".to_string(),
+                        severity: "error".to_string(),
+                        id: "verify.target".to_string(),
+                        file: norm,
+                        message: "Explicit target directory contains no verifiable files"
+                            .to_string(),
+                    });
+                } else {
+                    for (sub_rel, _) in entries {
+                        expanded.insert(sub_rel);
+                    }
+                }
+            } else if !norm.starts_with('/')
+                && !norm.contains("..")
+                && !norm.contains(':')
+                && git_file_existed_in_head(ws_root, &norm)
+            {
+                // Deleted tracked workspace file
+                expanded.insert(norm);
+            } else {
+                explicit_target_errors.push(ContractFinding {
+                    kind: "target_not_found".to_string(),
+                    severity: "error".to_string(),
+                    id: "verify.target".to_string(),
+                    file: norm.clone(),
+                    message: format!(
+                        "Explicit verification target `{norm}` does not exist as a confined file inside workspace or HEAD"
+                    ),
+                });
+            }
+        }
+        expanded.into_iter().collect()
+    } else if !dirty_files.is_empty() {
+        dirty_files
             .iter()
             .map(|f| {
-                let pb = Path::new(f);
-                if pb.is_absolute() {
-                    pb.strip_prefix(ws_root)
-                        .unwrap_or(pb)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                } else {
-                    f.replace('\\', "/")
-                }
+                let s = f.replace('\\', "/");
+                s.strip_prefix("./").unwrap_or(&s).to_string()
             })
             .collect()
     } else {
-        dirty_files.to_vec()
+        // Clean working tree (e.g. immediately after `git commit` or in CI):
+        // verify the files modified in `HEAD`, or fall back to all workspace verifiers!
+        let head_files = git_head_changed_files(ws_root);
+        if !head_files.is_empty() {
+            head_files
+        } else {
+            clean_tree_fallback_all = true;
+            Vec::new()
+        }
     };
 
     // Capture importers of any deleted files BEFORE `refresh_incremental` prunes deleted nodes!
@@ -695,11 +1321,12 @@ pub fn execute_verify(
     let changed = graph.refresh_incremental(ws_root);
     if changed > 0 {
         if let Some(r) = repo {
+            let _guard = acquire_state_lock(&r.git_dir, 2_000);
             graph.save_cache(&r.git_dir);
         }
     }
     let mut dynamic_footprints = repo
-        .map(|r| DynamicFootprintStore::load(&r.git_dir))
+        .map(|r| DynamicFootprintStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
     let mut footprints_dirty = false;
 
@@ -713,40 +1340,95 @@ pub fn execute_verify(
     let inspected = raw_inspected;
     let verifier_seeds: Vec<String> = combined_seeds.into_iter().collect();
 
-    let shared_contracts = SharedContractManifest::load(ws_root).unwrap_or_default();
+    let (shared_contracts, manifest_err) =
+        muninn_rules::contract::load_shared_contracts_checked(ws_root);
     let mut private_immunity = repo
-        .map(|r| PrivateImmunityStore::load(&r.git_dir))
+        .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
-    let current_head = repo.and_then(|r| read_head_and_branch(r).0);
-    if private_immunity.reconcile_with_graph(graph, ws_root, current_head.as_deref()) {
-        if let Some(r) = repo {
-            let _ = private_immunity.save(&r.git_dir);
-        }
-    }
 
-    // 1. Millisecond In-Memory Pre-Flight: Tree-sitter Syntax + Contract Checks + AST Caller Signature Breaks
-    let mut contract_findings =
-        evaluate_contracts(ws_root, &shared_contracts, &private_immunity, &inspected);
-    for rel in &inspected {
-        let full = ws_root.join(rel);
-        if BuiltinLang::from_path(&full).is_some() {
-            if let Ok(raw) = fs::read_to_string(&full) {
-                if !parse_and_mask(&full, &raw).syntax_ok {
-                    contract_findings.push(ContractFinding {
-                        kind: "syntax_error".to_string(),
-                        severity: "error".to_string(),
-                        id: "syntax.parse".to_string(),
-                        file: rel.clone(),
-                        message: format!(
-                            "Tree-sitter syntax parse error detected in `{rel}` (unclosed delimiter or invalid grammar)"
-                        ),
-                    });
+    // 1. Millisecond In-Memory Pre-Flight: Explicit Target Existence + Tree-sitter Syntax + Contracts + `.muninn/rules.toml` + AST Caller Signature Breaks
+    let mut contract_findings = if !explicit_targets.is_empty() {
+        let inspected_set: BTreeSet<&str> = inspected.iter().map(String::as_str).collect();
+        let mut cf = Vec::new();
+        // Change-set obligations (`[[twins]]` & `ForgottenTwin` antibodies) MUST be evaluated against real workspace `dirty_files`,
+        // so running `muninn verify <single_file_or_dir>` on a clean tree or synced worktree never triggers false-red `twin_missing`!
+        if repo.is_some() && !dirty_files.is_empty() {
+            for f in evaluate_contracts(ws_root, &shared_contracts, &private_immunity, dirty_files)
+            {
+                if matches!(f.kind.as_str(), "twin_missing" | "antibody_twin")
+                    && inspected_set.contains(f.file.as_str())
+                {
+                    cf.push(f);
                 }
+            }
+        }
+        // Static content obligations (`[[invariants]]`) evaluate directly against `&inspected`!
+        for f in evaluate_contracts(
+            ws_root,
+            &shared_contracts,
+            &PrivateImmunityStore::default(),
+            &inspected,
+        ) {
+            if !matches!(f.kind.as_str(), "twin_missing" | "antibody_twin") {
+                cf.push(f);
+            }
+        }
+        cf
+    } else {
+        evaluate_contracts(ws_root, &shared_contracts, &private_immunity, &inspected)
+    };
+    if let Some(merr) = manifest_err {
+        contract_findings.insert(0, merr);
+    }
+    contract_findings.extend(explicit_target_errors);
+
+    let muninn_home = resolve_muninn_home();
+    let effective_rules = load_effective_rules(&muninn_home, Some(ws_root));
+
+    for rel in &inspected {
+        let Some((_, full)) = resolve_confined_workspace_file(ws_root, rel) else {
+            continue;
+        };
+        if let Ok(raw) = fs::read_to_string(&full) {
+            if BuiltinLang::from_path(&full).is_some() && !parse_and_mask(&full, &raw).syntax_ok {
+                contract_findings.push(ContractFinding {
+                    kind: "syntax_error".to_string(),
+                    severity: "error".to_string(),
+                    id: "syntax.parse".to_string(),
+                    file: rel.clone(),
+                    message: format!(
+                        "Tree-sitter syntax parse error detected in `{rel}` (unclosed delimiter or invalid grammar)"
+                    ),
+                });
+            }
+            for diag in check_file(&full, rel, &raw, &effective_rules) {
+                let sev = match diag.severity {
+                    DiagSeverity::Error => "error",
+                    DiagSeverity::Warning => "warning",
+                    DiagSeverity::Info => "info",
+                };
+                contract_findings.push(ContractFinding {
+                    kind: "rule_violation".to_string(),
+                    severity: sev.to_string(),
+                    id: diag.code,
+                    file: rel.clone(),
+                    message: format!("L{}: {}", diag.line, diag.message),
+                });
             }
         }
     }
     let syntax_valid = !contract_findings.iter().any(|f| f.kind == "syntax_error");
-    let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
+
+    // Reconcile antibodies ONLY after syntax checks (so mid-edit syntax breaks never retire active antibodies!)
+    let current_head = repo.and_then(|r| read_head_and_branch(r).0);
+    if syntax_valid
+        && private_immunity.reconcile_with_graph(graph, ws_root, current_head.as_deref())
+    {
+        if let Some(r) = repo {
+            let _guard = acquire_state_lock(&r.common_git_dir, 2_000);
+            let _ = private_immunity.save(&r.common_git_dir);
+        }
+    }
 
     let mut caller_breaks = Vec::new();
     if !inspected.is_empty() {
@@ -758,8 +1440,16 @@ pub fn execute_verify(
         if !existing_targets.is_empty() {
             let mut focused = EditCallerGraph::new(ws_root, existing_targets.iter().copied());
             for rel in existing_targets {
-                if let Ok(src) = fs::read_to_string(ws_root.join(rel)) {
-                    caller_breaks.extend(focused.check(ws_root, rel, &src, None));
+                if let Some((_, safe_full)) = resolve_confined_workspace_file(ws_root, rel) {
+                    if let Ok(src) = fs::read_to_string(safe_full) {
+                        let old_head_src = git_show_head_file(ws_root, rel);
+                        caller_breaks.extend(focused.check(
+                            ws_root,
+                            rel,
+                            &src,
+                            old_head_src.as_deref(),
+                        ));
+                    }
                 }
             }
         }
@@ -768,7 +1458,8 @@ pub fn execute_verify(
     // Estimate total workspace verifier targets (so report shows honest causal cone reduction!)
     let total_ws_verifiers = graph.total_verifier_targets_count(ws_root);
 
-    if fast_in_memory_only || inspected.is_empty() {
+    if fast_in_memory_only {
+        let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
         let ok = !has_blocking_contract && caller_breaks.is_empty();
         return Ok(VerifyReport {
             ok,
@@ -785,12 +1476,44 @@ pub fn execute_verify(
         });
     }
 
-    let verifiers = graph.affected_verifiers(ws_root, &verifier_seeds);
+    let mut verifiers = if clean_tree_fallback_all {
+        graph.all_workspace_verifiers(ws_root)
+    } else {
+        graph.affected_verifiers(ws_root, &verifier_seeds)
+    };
+
+    // Wire declarative `[[verifiers]]` from `.muninn/contracts.toml`!
+    for vr in &shared_contracts.verifiers {
+        if muninn_rules::contract::anchor_matches_any_path(&vr.anchor, &inspected) {
+            let resolved = graph.resolve_declared_verifier_target(ws_root, &vr.target, &vr.reason);
+            if resolved.is_empty() {
+                contract_findings.push(ContractFinding {
+                    kind: "verifier_contract_unresolved".to_string(),
+                    severity: "error".to_string(),
+                    id: format!("verifier:{}", vr.target),
+                    file: vr.anchor.clone(),
+                    message: format!(
+                        "Declared contract verifier `{}` did not match any workspace test or check target — {}",
+                        vr.target, vr.reason
+                    ),
+                });
+            } else {
+                for rv in resolved {
+                    if !verifiers.iter().any(|existing| existing.id == rv.id) {
+                        verifiers.push(rv);
+                    }
+                }
+            }
+        }
+    }
+
+    let has_blocking_contract = contract_findings.iter().any(|f| f.severity == "error");
+
     let mut proof_cache = repo
-        .map(|r| VerifyProofCache::load(&r.git_dir))
+        .map(|r| VerifyProofCache::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
     let mut baselines = repo
-        .map(|r| GreenBaselineStore::load(&r.git_dir))
+        .map(|r| GreenBaselineStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
 
     let eff_timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
@@ -811,6 +1534,7 @@ pub fn execute_verify(
             if let Some(hit) = proof_cache.proofs.get(&v.id) {
                 if hit.merkle_hex == merkle {
                     cached_hits += 1;
+                    sync_signals_ledger_for_outcome(repo, v, true, 0);
                     if let Some(ab) = private_immunity.record_recovery(&v.id, &inspected, graph) {
                         learned_antibodies.push(ab.summary);
                         immunity_dirty = true;
@@ -834,11 +1558,16 @@ pub fn execute_verify(
         }
 
         executed_runs += 1;
-        let (exit_code, run_ms, raw_output, traced_reads) =
+        let (mut exit_code, run_ms, mut raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
+        if exit_code == 0 && output_contradicts_zero_exit(v, &raw_output) {
+            exit_code = 1;
+            raw_output.push_str("\n[empty-test-guard] Verifier exited 0 but executed 0 tests.");
+        }
         let raw_bytes = raw_output.len();
 
         if exit_code == 0 {
+            sync_signals_ledger_for_outcome(repo, v, true, 0);
             if dynamic_footprints.record_passing_trace(v, traced_reads, graph) {
                 footprints_dirty = true;
             }
@@ -879,13 +1608,28 @@ pub fn execute_verify(
             });
         } else {
             all_verifiers_ok = false;
+            sync_signals_ledger_for_outcome(repo, v, false, exit_code);
             // Evict any stale green proof for this verifier immediately on failure!
             proof_cache.proofs.remove(&v.id);
             let green_hashes = baselines.templates.get(&v.id).map(Vec::as_slice);
             let anomalies = extract_differential_anomalies(&raw_output, green_hashes);
-            let frame = locate_first_workspace_frame(ws_root, &anomalies);
+            let frame = locate_first_workspace_frame_with_cwd(ws_root, &v.cwd_rel, &anomalies)
+                .or_else(|| {
+                    let tail: Vec<String> = raw_output
+                        .lines()
+                        .rev()
+                        .take(120)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect();
+                    locate_first_workspace_frame_with_cwd(ws_root, &v.cwd_rel, &tail)
+                });
             let headline = anomalies
-                .first()
+                .iter()
+                .find(|l| !l.trim_start().starts_with("> "))
+                .or_else(|| anomalies.first())
                 .cloned()
                 .unwrap_or_else(|| format!("exit {exit_code}"));
             private_immunity.record_failure(
@@ -916,23 +1660,25 @@ pub fn execute_verify(
     }
 
     if let Some(r) = repo {
-        proof_cache.save(&r.git_dir);
-        baselines.save(&r.git_dir);
+        let _guard = acquire_state_lock(&r.common_git_dir, 2_500);
+        proof_cache.save(&r.common_git_dir);
+        baselines.save(&r.common_git_dir);
         if footprints_dirty {
-            dynamic_footprints.save(&r.git_dir);
+            dynamic_footprints.save(&r.common_git_dir);
         }
         if immunity_dirty {
-            let _ = private_immunity.save(&r.git_dir);
+            let _ = private_immunity.save(&r.common_git_dir);
         }
     }
 
+    let selected_units: usize = verifiers.iter().map(|v| v.target_unit_count()).sum();
     let ok = !has_blocking_contract && caller_breaks.is_empty() && all_verifiers_ok;
     Ok(VerifyReport {
         ok,
         elapsed_ms: start.elapsed().as_millis() as u64,
         inspected_files: inspected,
-        total_workspace_verifiers_est: total_ws_verifiers,
-        selected_verifiers: verifiers.len(),
+        total_workspace_verifiers_est: total_ws_verifiers.max(selected_units),
+        selected_verifiers: selected_units,
         cached_hits,
         executed_runs,
         caller_breaks,
@@ -1065,5 +1811,47 @@ mod tests {
         );
         assert!(anomalies[0].contains("row 47 | invalid currency EURR"));
         assert!(anomalies[1].contains("left: \"EURR\", right: \"EUR\""));
+
+        // `0 failed` in green baseline must NOT mask `2 failed` in failing output!
+        store.record_green_output("suite", "Tests: 18 passed, 0 failed\n");
+        let suite_anoms = extract_differential_anomalies(
+            "Tests: 16 passed, 2 failed\n",
+            store.templates.get("suite").map(Vec::as_slice),
+        );
+        assert_eq!(suite_anoms.len(), 1);
+    }
+
+    #[test]
+    fn locate_workspace_frame_handles_nextjs_routes_file_urls_tsc_python_and_skips_tsx_bundle_columns(
+    ) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let next_page = dir.path().join("src/app/[locale]/(admin)/page.tsx");
+        fs::create_dir_all(next_page.parent().unwrap()).unwrap();
+        fs::write(&next_page, "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+
+        let py_file = dir.path().join("services/billing.py");
+        fs::create_dir_all(py_file.parent().unwrap()).unwrap();
+        fs::write(&py_file, "a\nb\nc\nd\n").unwrap();
+
+        let lines = vec![
+            format!("    at Object.<anonymous> ({}:2:2734)", next_page.display()),
+            format!("    at Page (file://{}:4:9)", next_page.display()),
+        ];
+        let frame = locate_first_workspace_frame(dir.path(), &lines).expect("next.js frame");
+        assert_eq!(frame.file, "src/app/[locale]/(admin)/page.tsx");
+        assert_eq!(frame.line, 4);
+
+        let tsc_lines =
+            vec!["src/app/[locale]/(admin)/page.tsx(5,3): error TS2322: Type mismatch".to_string()];
+        let tsc_frame = locate_first_workspace_frame(dir.path(), &tsc_lines).expect("tsc frame");
+        assert_eq!(tsc_frame.line, 5);
+
+        let py_lines = vec![format!(
+            "  File \"{}\", line 3, in charge",
+            py_file.display()
+        )];
+        let py_frame = locate_first_workspace_frame(dir.path(), &py_lines).expect("python frame");
+        assert_eq!(py_frame.file, "services/billing.py");
+        assert_eq!(py_frame.line, 3);
     }
 }

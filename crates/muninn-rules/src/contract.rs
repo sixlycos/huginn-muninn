@@ -10,6 +10,7 @@ use globset::{Glob, GlobSetBuilder};
 use muninn_polyglot::causal::{
     resolve_confined_workspace_file, CausalWorkspaceGraph, ExternalAntibodyNote, ExternalTwinNote,
 };
+use muninn_polyglot::languages::{parse_and_mask, BuiltinLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,16 @@ pub const SHARED_CONTRACTS_REL_PATH: &str = ".muninn/contracts.toml";
 pub struct TwinContract {
     pub anchor: String,
     pub sync: Vec<String>,
+    #[serde(
+        default = "default_error_severity",
+        skip_serializing_if = "is_default_error_severity"
+    )]
+    pub severity: String,
     pub reason: String,
+}
+
+fn is_default_error_severity(s: &str) -> bool {
+    s == "error"
 }
 
 /// Declarative structural invariant evaluated purely in-memory by Muninn's Rust engine.
@@ -176,12 +186,60 @@ fn validate_verifier_target_id(target: &str) -> Result<String> {
         "Verifier target ID must be 1..=160 chars"
     );
     ensure!(
-        trimmed
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/' | ',')),
+        !trimmed.contains("..") && !trimmed.starts_with('/'),
+        "Verifier target ID `{trimmed}` must not traverse paths"
+    );
+    ensure!(
+        trimmed.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '_' | '-' | '.' | ':' | '/' | ',' | '[' | ']' | '(' | ')' | '+' | '@'
+                )
+        }),
         "Verifier target ID `{trimmed}` must be a declarative identifier, never a shell command"
     );
     Ok(trimmed.to_string())
+}
+
+pub fn format_short_verifier_label(verifier_id: &str) -> String {
+    if verifier_id.len() <= 72 && !verifier_id.contains(',') {
+        return verifier_id.to_string();
+    }
+    let parts: Vec<&str> = verifier_id.splitn(3, ':').collect();
+    if parts.len() == 3 {
+        let items: Vec<&str> = parts[2].split(',').filter(|s| !s.is_empty()).collect();
+        if items.len() > 1 {
+            let first_base = items[0].rsplit('/').next().unwrap_or(items[0]);
+            return format!(
+                "{}:{} ({} + {} more tests)",
+                parts[0],
+                parts[1],
+                first_base,
+                items.len() - 1
+            );
+        }
+    }
+    truncate_one_line(verifier_id, 72)
+}
+
+fn verifier_episode_matches(failed_id: &str, passing_id: &str) -> bool {
+    if failed_id == passing_id {
+        return true;
+    }
+    // Handle per-file test runner ID expansion (`node.tsx:.:a.test.ts` -> `node.tsx:.:a.test.ts,b.test.ts`)
+    let f_parts: Vec<&str> = failed_id.splitn(3, ':').collect();
+    let p_parts: Vec<&str> = passing_id.splitn(3, ':').collect();
+    if f_parts.len() == 3
+        && p_parts.len() == 3
+        && f_parts[0] == p_parts[0]
+        && f_parts[1] == p_parts[1]
+    {
+        let p_set: BTreeSet<&str> = p_parts[2].split(',').filter(|s| !s.is_empty()).collect();
+        let f_items: Vec<&str> = f_parts[2].split(',').filter(|s| !s.is_empty()).collect();
+        return !f_items.is_empty() && f_items.iter().all(|item| p_set.contains(item));
+    }
+    false
 }
 
 impl SharedContractManifest {
@@ -368,6 +426,7 @@ impl SharedContractManifest {
             self.twins.push(TwinContract {
                 anchor: clean_anchor,
                 sync: vec![clean_sync],
+                severity: default_error_severity(),
                 reason: redact_secrets(reason),
             });
         }
@@ -386,6 +445,16 @@ impl PrivateImmunityStore {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default()
+    }
+
+    pub fn load_shared(common_git_dir: &Path, worktree_git_dir: &Path) -> Self {
+        let primary = Self::path(common_git_dir);
+        if let Ok(bytes) = fs::read(&primary) {
+            if let Ok(parsed) = serde_json::from_slice(&bytes) {
+                return parsed;
+            }
+        }
+        Self::load(worktree_git_dir)
     }
 
     pub fn save(&self, git_dir: &Path) -> Result<()> {
@@ -430,7 +499,13 @@ impl PrivateImmunityStore {
                     let sym_opt = fnode.symbols.iter().find(|s| &s.name == sym_name);
                     match sym_opt {
                         None => {
-                            if !ab.retired {
+                            // Never retire an antibody while its anchor file currently has a mid-edit syntax error!
+                            let full = ws_root.join(&ab.anchor_file);
+                            let transient_syntax_break = BuiltinLang::from_path(&full).is_some()
+                                && fs::read_to_string(&full)
+                                    .ok()
+                                    .is_some_and(|raw| !parse_and_mask(&full, &raw).syntax_ok);
+                            if !transient_syntax_break && !ab.retired {
                                 ab.retired = true;
                                 changed = true;
                             }
@@ -509,7 +584,7 @@ impl PrivateImmunityStore {
         let idx = self
             .pending_failures
             .iter()
-            .position(|p| p.verifier_id == verifier_id)?;
+            .position(|p| verifier_episode_matches(&p.verifier_id, verifier_id))?;
         let ep = self.pending_failures.remove(idx);
 
         if dirty_files_at_pass.is_empty() && ep.dirty_files.is_empty() {
@@ -526,25 +601,33 @@ impl PrivateImmunityStore {
             return None;
         }
 
-        // Did passing require adding a new partner file to the edit batch? -> ForgottenTwin!
+        // Did passing require adding a new code/config partner file (excluding unrelated docs like CHANGELOG.md)?
         let added_partners: Vec<String> = dirty_files_at_pass
             .iter()
-            .filter(|f| !ep.dirty_files.contains(f))
+            .filter(|f| {
+                !ep.dirty_files.contains(f)
+                    && (graph.files.contains_key(*f) || !f.to_ascii_lowercase().ends_with(".md"))
+            })
             .cloned()
             .collect();
 
+        // Prefer a parsed source file in `ep.dirty_files` as the anchor rather than alphabetical noise
         let anchor_file = ep
             .dirty_files
-            .first()
+            .iter()
+            .find(|f| graph.files.contains_key(*f))
+            .or_else(|| ep.dirty_files.first())
             .or_else(|| dirty_files_at_pass.first())?
             .clone();
+
+        let short_vid = format_short_verifier_label(verifier_id);
 
         let (category, twin_partner, summary) = if let Some(partner) = added_partners.first() {
             (
                 AntibodyCategory::ForgottenTwin,
                 Some(partner.clone()),
                 format!(
-                    "Editing `{anchor_file}` failed `{verifier_id}` ({}) until `{partner}` was updated together",
+                    "Editing `{anchor_file}` failed `{short_vid}` ({}) until `{partner}` was updated together",
                     truncate_one_line(&ep.headline, 90)
                 ),
             )
@@ -553,7 +636,7 @@ impl PrivateImmunityStore {
                 AntibodyCategory::WallHitThrash,
                 None,
                 format!(
-                    "`{anchor_file}` hit {} consecutive `{verifier_id}` failures before passing ({})",
+                    "`{anchor_file}` hit {} consecutive `{short_vid}` failures before passing ({})",
                     ep.consecutive_failures,
                     truncate_one_line(&ep.headline, 90)
                 ),
@@ -563,7 +646,7 @@ impl PrivateImmunityStore {
                 AntibodyCategory::BehavioralTrap,
                 None,
                 format!(
-                    "`{anchor_file}` compiled cleanly but tripped behavioral check `{verifier_id}`: {}",
+                    "`{anchor_file}` compiled cleanly but tripped behavioral check `{short_vid}`: {}",
                     truncate_one_line(&ep.headline, 96)
                 ),
             )
@@ -575,7 +658,12 @@ impl PrivateImmunityStore {
         let (anchor_symbol, anchor_ast_hash) = graph
             .files
             .get(&anchor_file)
-            .and_then(|f| f.symbols.iter().find(|s| !s.is_test))
+            .and_then(|f| {
+                f.symbols
+                    .iter()
+                    .find(|s| !s.is_test && !matches!(s.kind.as_str(), "const"))
+                    .or_else(|| f.symbols.iter().find(|s| !s.is_test))
+            })
             .map(|s| (Some(s.name.clone()), Some(s.ast_hash.clone())))
             .unwrap_or((None, None));
 
@@ -584,7 +672,7 @@ impl PrivateImmunityStore {
             category.as_str(),
             anchor_file,
             twin_partner.as_deref().unwrap_or(""),
-            verifier_id
+            short_vid
         );
         let id = blake3::hash(id_seed.as_bytes()).to_hex().as_str()[..12].to_string();
 
@@ -612,7 +700,7 @@ impl PrivateImmunityStore {
             anchor_symbol,
             anchor_ast_hash,
             twin_partner,
-            verifier_id: Some(verifier_id.to_string()),
+            verifier_id: Some(short_vid),
             summary: redact_secrets(&summary),
             hit_count: 1,
             confirmed_head: None,
@@ -675,10 +763,13 @@ impl PrivateImmunityStore {
                 continue;
             }
             if let Some(partner) = &ab.twin_partner {
-                let reason = format!(
-                    "Coordinated twin obligation verified locally ({})",
-                    ab.verifier_id.as_deref().unwrap_or("causal check")
-                );
+                let short_label = ab
+                    .verifier_id
+                    .as_deref()
+                    .map(format_short_verifier_label)
+                    .unwrap_or_else(|| "causal check".to_string());
+                let reason =
+                    format!("Coordinated twin obligation verified locally ({short_label})");
                 let before = shared.twins.clone();
                 shared.upsert_twin(&ab.anchor_file, partner, &reason)?;
                 if shared.twins != before {
@@ -690,6 +781,42 @@ impl PrivateImmunityStore {
     }
 }
 
+fn clean_rel_norm(s: &str) -> String {
+    let norm = s.trim().replace('\\', "/");
+    norm.strip_prefix("./").unwrap_or(&norm).to_string()
+}
+
+pub fn anchor_matches_any_path(anchor: &str, paths: &[String]) -> bool {
+    let clean_anchor = clean_rel_norm(anchor);
+    let Some(matcher) = build_single_glob(&clean_anchor) else {
+        return false;
+    };
+    paths
+        .iter()
+        .map(|p| clean_rel_norm(p))
+        .any(|p| !p.is_empty() && matcher.is_match(&p))
+}
+
+/// Load `.muninn/contracts.toml` without ever swallowing validation/symlink/parse failures!
+/// (`SharedContractManifest::load` already returns `Ok(default)` when `.muninn/contracts.toml` is absent.)
+pub fn load_shared_contracts_checked(
+    ws_root: &Path,
+) -> (SharedContractManifest, Option<ContractFinding>) {
+    match SharedContractManifest::load(ws_root) {
+        Ok(m) => (m, None),
+        Err(e) => (
+            SharedContractManifest::default(),
+            Some(ContractFinding {
+                kind: "contract_manifest_invalid".to_string(),
+                severity: "error".to_string(),
+                id: "contracts.toml".to_string(),
+                file: ".muninn/contracts.toml".to_string(),
+                message: format!("Invalid `.muninn/contracts.toml`: {e:#}"),
+            }),
+        ),
+    }
+}
+
 /// Evaluate declarative shared contracts + active local twin antibodies against `dirty_files`.
 pub fn evaluate_contracts(
     ws_root: &Path,
@@ -698,38 +825,69 @@ pub fn evaluate_contracts(
     dirty_files: &[String],
 ) -> Vec<ContractFinding> {
     let mut findings = Vec::new();
-    let dirty_set: BTreeSet<String> = dirty_files.iter().map(|s| s.replace('\\', "/")).collect();
+    let dirty_set: BTreeSet<String> = dirty_files
+        .iter()
+        .map(|s| clean_rel_norm(s))
+        .filter(|s| !s.is_empty())
+        .collect();
 
-    // 1. Evaluate shared [[twins]]
+    // 1. Evaluate shared [[twins]] (require ALL sync partners + bidirectional check for exact paths!)
     for tw in &shared.twins {
         let Some(matcher) = build_single_glob(&tw.anchor) else {
             continue;
         };
         let triggered: Vec<&String> = dirty_set.iter().filter(|f| matcher.is_match(f)).collect();
-        if triggered.is_empty() {
-            continue;
-        }
-        let partner_touched = tw.sync.iter().any(|s| {
-            dirty_set.contains(s)
-                || build_single_glob(s).is_some_and(|gm| dirty_set.iter().any(|df| gm.is_match(df)))
-        });
-        if !partner_touched {
-            findings.push(ContractFinding {
-                kind: "twin_missing".to_string(),
-                severity: "warning".to_string(),
-                id: format!("twin:{}", tw.anchor),
-                file: triggered[0].clone(),
-                message: format!(
-                    "Modified `{}` without twin [{}] — {}",
-                    triggered[0],
-                    tw.sync.join(", "),
-                    tw.reason
-                ),
-            });
+        let sev = if tw.severity.trim().is_empty() {
+            "error"
+        } else {
+            tw.severity.as_str()
+        };
+        if !triggered.is_empty() {
+            let missing_sync: Vec<&str> = tw
+                .sync
+                .iter()
+                .filter(|s| {
+                    !(dirty_set.contains(*s)
+                        || build_single_glob(s)
+                            .is_some_and(|gm| dirty_set.iter().any(|df| gm.is_match(df))))
+                })
+                .map(String::as_str)
+                .collect();
+            if !missing_sync.is_empty() {
+                findings.push(ContractFinding {
+                    kind: "twin_missing".to_string(),
+                    severity: sev.to_string(),
+                    id: format!("twin:{}", tw.anchor),
+                    file: triggered[0].clone(),
+                    message: format!(
+                        "Modified `{}` without twin [{}] — {}",
+                        triggered[0],
+                        missing_sync.join(", "),
+                        tw.reason
+                    ),
+                });
+            }
+        } else if !tw.anchor.contains('*') && !tw.anchor.contains('?') {
+            // Bidirectional check when a declared sync partner was edited without `tw.anchor`
+            for s in &tw.sync {
+                if !s.contains('*') && !s.contains('?') && dirty_set.contains(s) {
+                    findings.push(ContractFinding {
+                        kind: "twin_missing".to_string(),
+                        severity: sev.to_string(),
+                        id: format!("twin:{}", tw.anchor),
+                        file: s.clone(),
+                        message: format!(
+                            "Modified `{s}` without twin [{}] — {}",
+                            tw.anchor, tw.reason
+                        ),
+                    });
+                    break;
+                }
+            }
         }
     }
 
-    // 2. Evaluate local active ForgottenTwin antibodies
+    // 2. Evaluate local active ForgottenTwin antibodies (bidirectional)
     for ab in &private.antibodies {
         if ab.retired || ab.category != AntibodyCategory::ForgottenTwin {
             continue;
@@ -737,22 +895,28 @@ pub fn evaluate_contracts(
         let Some(partner) = &ab.twin_partner else {
             continue;
         };
-        if dirty_set.contains(&ab.anchor_file) && !dirty_set.contains(partner) {
-            let dup = findings
-                .iter()
-                .any(|f| f.file == ab.anchor_file && f.message.contains(partner));
-            if !dup {
-                findings.push(ContractFinding {
-                    kind: "twin_missing".to_string(),
-                    severity: "warning".to_string(),
-                    id: format!("antibody:{}", ab.id),
-                    file: ab.anchor_file.clone(),
-                    message: format!(
-                        "Modified `{}` without learned twin `{partner}` — {}",
-                        ab.anchor_file, ab.summary
-                    ),
-                });
-            }
+        let (touched, missing) =
+            if dirty_set.contains(&ab.anchor_file) && !dirty_set.contains(partner) {
+                (&ab.anchor_file, partner)
+            } else if dirty_set.contains(partner) && !dirty_set.contains(&ab.anchor_file) {
+                (partner, &ab.anchor_file)
+            } else {
+                continue;
+            };
+        let dup = findings
+            .iter()
+            .any(|f| &f.file == touched && f.message.contains(missing.as_str()));
+        if !dup {
+            findings.push(ContractFinding {
+                kind: "twin_missing".to_string(),
+                severity: "warning".to_string(),
+                id: format!("antibody:{}", ab.id),
+                file: touched.clone(),
+                message: format!(
+                    "Modified `{touched}` without learned twin `{missing}` — {}",
+                    ab.summary
+                ),
+            });
         }
     }
 
@@ -821,33 +985,35 @@ pub fn slice_context_for_files(
     shared: &SharedContractManifest,
     private: &PrivateImmunityStore,
 ) -> (Vec<ExternalTwinNote>, Vec<ExternalAntibodyNote>) {
-    let mut twins = Vec::new();
+    let mut twins: Vec<ExternalTwinNote> = Vec::new();
     let mut antibodies = Vec::new();
-    let tset: BTreeSet<String> = target_files.iter().map(|s| s.replace('\\', "/")).collect();
+    let tset: BTreeSet<String> = target_files.iter().map(|s| clean_rel_norm(s)).collect();
 
-    for (partner, reason) in cochange_partners {
-        if !tset.contains(partner) {
-            twins.push(ExternalTwinNote {
-                partner: partner.clone(),
-                source: "git-cochange".to_string(),
-                reason: reason.clone(),
-            });
-        }
-    }
-
+    // 1. Explicit shared contracts FIRST so they are never crowded out by heuristic co-change!
     for tw in &shared.twins {
-        if let Some(gm) = build_single_glob(&tw.anchor) {
-            if tset.iter().any(|f| gm.is_match(f)) {
-                for s in &tw.sync {
-                    if !twins.iter().any(|x| &x.partner == s) {
-                        twins.push(ExternalTwinNote {
-                            partner: s.clone(),
-                            source: "shared-contract".to_string(),
-                            reason: tw.reason.clone(),
-                        });
-                    }
+        let anchor_matches =
+            build_single_glob(&tw.anchor).is_some_and(|gm| tset.iter().any(|f| gm.is_match(f)));
+        if anchor_matches {
+            for s in &tw.sync {
+                if !tset.contains(s) && !twins.iter().any(|x| &x.partner == s) {
+                    twins.push(ExternalTwinNote {
+                        partner: s.clone(),
+                        source: "shared-contract".to_string(),
+                        reason: tw.reason.clone(),
+                    });
                 }
             }
+        } else if !tw.anchor.contains('*')
+            && !tw.anchor.contains('?')
+            && tw.sync.iter().any(|s| tset.contains(s))
+            && !tset.contains(&tw.anchor)
+            && !twins.iter().any(|x| x.partner == tw.anchor)
+        {
+            twins.push(ExternalTwinNote {
+                partner: tw.anchor.clone(),
+                source: "shared-contract".to_string(),
+                reason: tw.reason.clone(),
+            });
         }
     }
 
@@ -864,29 +1030,63 @@ pub fn slice_context_for_files(
         }
     }
 
+    // 2. Local active learned antibodies SECOND
     for ab in &private.antibodies {
-        if ab.retired || !tset.contains(&ab.anchor_file) {
+        if ab.retired {
+            continue;
+        }
+        let matches_anchor = tset.contains(&ab.anchor_file);
+        let matches_partner = ab.twin_partner.as_ref().is_some_and(|p| tset.contains(p));
+        if !matches_anchor && !matches_partner {
             continue;
         }
         if let Some(partner) = &ab.twin_partner {
-            if !twins.iter().any(|x| &x.partner == partner) {
+            let other = if matches_anchor {
+                partner
+            } else {
+                &ab.anchor_file
+            };
+            if !tset.contains(other) && !twins.iter().any(|x| x.partner == *other) {
                 twins.push(ExternalTwinNote {
-                    partner: partner.clone(),
+                    partner: other.clone(),
                     source: "learned-twin".to_string(),
                     reason: ab.summary.clone(),
                 });
             }
         }
-        antibodies.push(ExternalAntibodyNote {
-            id: ab.id.clone(),
-            category: ab.category.as_str().to_string(),
-            anchor: ab
-                .anchor_symbol
-                .as_ref()
-                .map(|s| format!("{}::{s}", ab.anchor_file))
-                .unwrap_or_else(|| ab.anchor_file.clone()),
-            summary: ab.summary.clone(),
-        });
+        if matches_anchor && !antibodies.iter().any(|x| x.id == ab.id) {
+            antibodies.push(ExternalAntibodyNote {
+                id: ab.id.clone(),
+                category: ab.category.as_str().to_string(),
+                anchor: ab
+                    .anchor_symbol
+                    .as_ref()
+                    .map(|s| format!("{}::{s}", ab.anchor_file))
+                    .unwrap_or_else(|| ab.anchor_file.clone()),
+                summary: ab.summary.clone(),
+            });
+        }
+    }
+
+    // 3. Git co-change & naming convention partners THIRD (strictly deduplicated!)
+    for (partner, reason) in cochange_partners {
+        let clean_p = clean_rel_norm(partner);
+        if !clean_p.is_empty()
+            && !tset.contains(&clean_p)
+            && !twins.iter().any(|x| x.partner == clean_p)
+        {
+            let source =
+                if reason.starts_with("test partner") || reason.starts_with("source partner") {
+                    "naming-twin"
+                } else {
+                    "git-cochange"
+                };
+            twins.push(ExternalTwinNote {
+                partner: clean_p,
+                source: source.to_string(),
+                reason: reason.clone(),
+            });
+        }
     }
 
     (twins, antibodies)

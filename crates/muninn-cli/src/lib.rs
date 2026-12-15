@@ -174,6 +174,7 @@ struct CheckExecutionResult {
 
 fn execute_checks(
     ws_root: &Path,
+    cwd: &Path,
     git_dir: Option<&Path>,
     cm_home: &Path,
     explicit_files: &[String],
@@ -182,17 +183,8 @@ fn execute_checks(
     let targets = if !explicit_files.is_empty() {
         explicit_files
             .iter()
-            .map(|f| {
-                let p = Path::new(f);
-                if p.is_absolute() {
-                    p.strip_prefix(ws_root)
-                        .unwrap_or(p)
-                        .to_string_lossy()
-                        .replace('\\', "/")
-                } else {
-                    f.replace('\\', "/")
-                }
-            })
+            .map(|f| verify::normalize_cli_path_to_ws_rel(cwd, ws_root, f))
+            .filter(|s| !s.is_empty())
             .collect()
     } else {
         collect_git_dirty_files(ws_root)
@@ -212,13 +204,23 @@ fn execute_checks(
     let mut caller_breaks = Vec::new();
 
     for rel in &targets {
-        let full = ws_root.join(rel);
+        let Some((clean_rel, full)) =
+            muninn_polyglot::causal::resolve_confined_workspace_file(ws_root, rel)
+        else {
+            continue;
+        };
         let Ok(src) = fs::read_to_string(&full) else {
             continue;
         };
-        diagnostics.extend(check_file(&full, rel, &src, &rules));
+        diagnostics.extend(check_file(&full, &clean_rel, &src, &rules));
         if BuiltinLang::from_path(&full).is_some() {
-            caller_breaks.extend(graph.update_file_and_check_callers(ws_root, rel, &src, None));
+            let old_head_src = verify::git_show_head_file(ws_root, &clean_rel);
+            caller_breaks.extend(graph.update_file_and_check_callers(
+                ws_root,
+                &clean_rel,
+                &src,
+                old_head_src.as_deref(),
+            ));
         }
     }
 
@@ -355,15 +357,15 @@ fn run() -> Result<i32> {
     match sub {
         "slice" => {
             let dirty = collect_git_dirty_files_including_deleted(&ws_root);
-            causal_cmd::handle_slice(&ws_root, git_repo.as_ref(), &dirty, rest)
+            causal_cmd::handle_slice(&ws_root, &cwd, git_repo.as_ref(), &dirty, rest)
         }
         "verify" => {
             let dirty = collect_git_dirty_files_including_deleted(&ws_root);
-            causal_cmd::handle_verify(&ws_root, git_repo.as_ref(), &dirty, rest)
+            causal_cmd::handle_verify(&ws_root, &cwd, git_repo.as_ref(), &dirty, rest)
         }
         "contract" => {
             let dirty = collect_git_dirty_files_including_deleted(&ws_root);
-            causal_cmd::handle_contract(&ws_root, git_repo.as_ref(), &dirty, rest)
+            causal_cmd::handle_contract(&ws_root, &cwd, git_repo.as_ref(), &dirty, rest)
         }
         "impact" => impact::handle_impact(&ws_root, git_repo.as_ref(), rest),
         "kernel" => causal_cmd::handle_kernel(&ws_root, git_repo.as_ref(), rest),
@@ -394,6 +396,19 @@ fn run() -> Result<i32> {
             memory::Memory::new(git_repo.as_ref(), &muninn_home).command(sub, rest)
         }
         "init" => {
+            for a in rest {
+                ensure!(
+                    matches!(
+                        a.as_str(),
+                        "--claude"
+                            | "--codex"
+                            | "--codex-workflow"
+                            | "--antigravity"
+                            | "--project-rules"
+                    ),
+                    "Unknown init flag `{a}`. Usage: muninn init [--claude|--codex|--codex-workflow|--antigravity|--project-rules]"
+                );
+            }
             let opts = InitOptions {
                 claude: rest.iter().any(|a| a == "--claude"),
                 codex: rest.iter().any(|a| a == "--codex"),
@@ -573,22 +588,20 @@ fn run() -> Result<i32> {
         }
 
         "brief" => {
-            let as_json = rest.iter().any(|a| a == "--json");
-            let focus_paths: Vec<String> = rest
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .map(|p| {
-                    let pb = Path::new(p);
-                    if pb.is_absolute() {
-                        pb.strip_prefix(&ws_root)
-                            .unwrap_or(pb)
-                            .to_string_lossy()
-                            .replace('\\', "/")
-                    } else {
-                        p.replace('\\', "/")
+            let mut as_json = false;
+            let mut focus_paths = Vec::new();
+            for a in rest {
+                if a == "--json" {
+                    as_json = true;
+                } else if a.starts_with('-') {
+                    bail!("Unknown brief flag `{a}`. Usage: muninn brief [PATHS...] [--json]");
+                } else {
+                    let norm = verify::normalize_cli_path_to_ws_rel(&cwd, &ws_root, a);
+                    if !norm.is_empty() {
+                        focus_paths.push(norm);
                     }
-                })
-                .collect();
+                }
+            }
 
             let graph = match git_repo
                 .as_ref()
@@ -703,16 +716,23 @@ fn run() -> Result<i32> {
         }
 
         "check" => {
-            let fast = rest.iter().any(|a| a == "--fast");
-            let as_json = rest.iter().any(|a| a == "--json");
-            let files: Vec<String> = rest
-                .iter()
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
-                .collect();
+            let mut fast = false;
+            let mut as_json = false;
+            let mut files = Vec::new();
+            for a in rest {
+                match a.as_str() {
+                    "--fast" => fast = true,
+                    "--json" => as_json = true,
+                    flag if flag.starts_with('-') => {
+                        bail!("Unknown check flag `{flag}`. Usage: muninn check [FILES...] [--fast] [--json]");
+                    }
+                    f => files.push(f.to_string()),
+                }
+            }
 
             let res = execute_checks(
                 &ws_root,
+                &cwd,
                 git_repo.as_ref().map(|r| r.git_dir.as_path()),
                 &muninn_home,
                 &files,
@@ -851,25 +871,40 @@ fn run() -> Result<i32> {
         }
 
         "status" => {
-            let as_json = rest.iter().any(|a| a == "--json");
+            let mut as_json = false;
+            let mut short = false;
             let mut target_path: Option<PathBuf> = None;
             let mut i = 0;
             while i < rest.len() {
-                if rest[i] == "--path" && i + 1 < rest.len() {
-                    let p = rest[i + 1].trim();
-                    if !p.is_empty() {
-                        target_path = Some(PathBuf::from(p));
+                match rest[i].as_str() {
+                    "--json" => {
+                        as_json = true;
+                        i += 1;
                     }
-                    i += 2;
-                } else {
-                    i += 1;
+                    "--short" => {
+                        short = true;
+                        i += 1;
+                    }
+                    "--path" => {
+                        let p = rest
+                            .get(i + 1)
+                            .context("Usage: muninn status [--short|--json] [--path <worktree>]")?
+                            .trim();
+                        if !p.is_empty() {
+                            target_path = Some(PathBuf::from(p));
+                        }
+                        i += 2;
+                    }
+                    other => {
+                        bail!("Unknown status argument `{other}`. Usage: muninn status [--short|--json] [--path <worktree>]");
+                    }
                 }
             }
             let effective_path = target_path.unwrap_or_else(|| cwd.clone());
             let rep = build_worktree_status(&effective_path);
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
-            } else if rest.iter().any(|a| a == "--short") {
+            } else if short {
                 if let Some(preview) = rep.blackbox_preview {
                     println!("{preview}");
                 }
@@ -905,9 +940,34 @@ pub fn format_doctor_report(
     git_ok: bool,
 ) -> String {
     let rules = load_effective_rules(muninn_home, Some(ws_root));
+    let shared_contracts = muninn_rules::contract::SharedContractManifest::load(ws_root);
+    let contracts_summary = match &shared_contracts {
+        Ok(c) => format!(
+            "{} twin(s), {} invariant(s), {} verifier(s)",
+            c.twins.len(),
+            c.invariants.len(),
+            c.verifiers.len()
+        ),
+        Err(e) => format!("INVALID ({e})"),
+    };
+    let repo_opt = discover_git_repo(ws_root);
+    let kernel_info = kernel::inspect_kernel_status(ws_root, repo_opt.as_ref());
+    let kernel_summary = if kernel_info.active {
+        format!(
+            "WARM (pid {}, 127.0.0.1:{}, auto-exits to 0 MB after {}s idle)",
+            kernel_info.pid.unwrap_or(0),
+            kernel_info.port.unwrap_or(0),
+            kernel_info.idle_timeout_ms / 1000
+        )
+    } else {
+        format!(
+            "SLEEPING (0 MB resident RAM; on-demand 127.0.0.1 micro-kernel auto-exits after {}s idle)",
+            kernel_info.idle_timeout_ms / 1000
+        )
+    };
     let mut lines = vec![
         format!("muninn doctor v{}:", env!("CARGO_PKG_VERSION")),
-        "  • Binary        : single pure-Rust executable (0 Python, 0 resident daemon, 100% offline)"
+        "  • Binary        : single pure-Rust executable (0 Python daemon, 0 permanent daemon, 100% offline)"
             .to_string(),
         format!(
             "  • Git CLI       : {}",
@@ -915,6 +975,8 @@ pub fn format_doctor_report(
         ),
         format!("  • Global Home   : {}", muninn_home.display()),
         format!("  • Active Rules  : {}", rules.len()),
+        format!("  • Contracts     : {contracts_summary}"),
+        format!("  • Micro-Kernel  : {kernel_summary}"),
     ];
     if legacy_cm_home != muninn_home && legacy_cm_home.exists() {
         lines.push(format!(
@@ -936,17 +998,33 @@ pub fn format_doctor_report(
 }
 
 pub fn cli_main() -> ! {
-    if let Some(arg0) = env::args().next() {
-        if should_emit_cm_alias_warning(&arg0) {
-            eprintln!("{CM_ALIAS_DEPRECATION_MSG}");
+    let wants_json = env::args().skip(1).any(|a| a == "--json");
+    if !wants_json {
+        if let Some(arg0) = env::args().next() {
+            if should_emit_cm_alias_warning(&arg0) {
+                eprintln!("{CM_ALIAS_DEPRECATION_MSG}");
+            }
         }
     }
     // Drop errors (including any temporary files they own) before exiting.
+    // Exit code 2 signals CLI usage / invalid config / runtime invocation errors (distinct from exit 1 verification failure).
     let code = match run() {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("muninn error: {err:#}");
-            1
+            let msg = format!("{err:#}");
+            if wants_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": false,
+                        "exit_code": 2,
+                        "error": msg,
+                    }))
+                    .unwrap_or_else(|_| "{\"ok\":false,\"exit_code\":2}".to_string())
+                );
+            }
+            eprintln!("muninn error: {msg}");
+            2
         }
     };
     process::exit(code)

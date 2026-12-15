@@ -18,7 +18,7 @@ use crate::resolver::{load_tsconfig_aliases, TsPathAliases};
 /// 8-byte file magic identifying a Muninn incremental index cache.
 pub const INDEX_MAGIC: [u8; 8] = *b"MUNIDX01";
 /// Wire format version; bump whenever `PersistedIndex` schema changes.
-pub const INDEX_FORMAT_VERSION: u32 = 1;
+pub const INDEX_FORMAT_VERSION: u32 = 3;
 const HEADER_LEN: usize = 16; // 8B magic + 4B version + 4B crc32
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -190,6 +190,13 @@ fn walk_all_source_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf
                 | ".nuxt"
                 | ".svelte-kit"
                 | ".turbo"
+                | ".wrangler"
+                | ".cloudflare"
+                | ".vercel"
+                | ".netlify"
+                | ".output"
+                | ".cache"
+                | ".pytest_cache"
                 | ".venv"
                 | "venv"
                 | "vendor"
@@ -197,6 +204,7 @@ fn walk_all_source_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf
                 | ".cm"
                 | ".muninn"
                 | ".raven"
+                | ".orca"
         ) {
             continue;
         }
@@ -209,7 +217,7 @@ fn walk_all_source_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf
         } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
             if let Ok(meta) = entry.metadata() {
                 let (mtime, size) = file_mtime_and_size(&meta);
-                if size <= 300 * 1024 {
+                if size <= 2 * 1024 * 1024 {
                     let rel = p
                         .strip_prefix(base)
                         .unwrap_or(&p)
@@ -248,6 +256,10 @@ pub fn build_or_refresh_full_index(ws_root: &Path, git_dir: &Path) -> Result<Per
 
     let mut idx = match existing {
         Some(mut prev) => {
+            if prev.ts_aliases != ts_aliases || prev.report != report {
+                prev.files.clear();
+                prev.reverse_imports.clear();
+            }
             prev.report = report;
             prev.ts_aliases = ts_aliases;
             prev
@@ -464,7 +476,7 @@ pub fn check_callers_using_index(
                         .files
                         .get(&caller_rel)
                         .is_some_and(|e| e.mtime_nanos == mtime && e.size == size);
-                    if !unchanged && size <= 300 * 1024 {
+                    if !unchanged && size <= 2 * 1024 * 1024 {
                         to_reparse.push((caller_rel, dir_path.join(&fname), mtime, size));
                     }
                 }

@@ -10,7 +10,7 @@ use regex::Regex;
 use tree_sitter::{Node, Parser};
 
 use crate::autosense::scan_workspace_topology;
-use crate::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
+use crate::languages::{parse_and_mask, BuiltinLang};
 use crate::resolver::{load_tsconfig_aliases, resolve_import_target, TsPathAliases};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,8 +51,8 @@ pub fn exports_signatures_unchanged(file_path: &Path, old_source: &str, new_sour
     let Some(lang) = BuiltinLang::from_path(file_path) else {
         return true;
     };
-    let old_exports = parse_exports_only(lang, old_source);
-    let new_exports = parse_exports_only(lang, new_source);
+    let old_exports = parse_exports_only(file_path, lang, old_source);
+    let new_exports = parse_exports_only(file_path, lang, new_source);
     if old_exports.len() != new_exports.len() {
         return false;
     }
@@ -63,27 +63,90 @@ pub fn exports_signatures_unchanged(file_path: &Path, old_source: &str, new_sour
     })
 }
 
-fn parse_exports_only(lang: BuiltinLang, raw_source: &str) -> HashMap<String, ExportSig> {
-    let code = if lang == BuiltinLang::WebSfc {
-        extract_sfc_script_preserving_lines(raw_source)
+pub fn imports_lines_unchanged(old_source: &str, new_source: &str) -> bool {
+    fn extract_import_skeleton(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut multi_paren_depth = 0usize;
+        let mut multi_brace_depth = 0usize;
+        for raw_line in s.lines() {
+            let l = raw_line.trim();
+            if l.is_empty() || l.starts_with("//") || l.starts_with('#') {
+                continue;
+            }
+            let in_block = multi_paren_depth > 0 || multi_brace_depth > 0;
+            let starts_imp = l.starts_with("import ")
+                || l.starts_with("import(")
+                || l.starts_with("import{")
+                || l.starts_with("from ")
+                || l.starts_with("use ")
+                || l.starts_with("pub use ")
+                || (l.starts_with("pub(") && l.contains(") use "))
+                || l.starts_with("mod ")
+                || l.starts_with("pub mod ")
+                || (l.starts_with("pub(") && l.contains(") mod "))
+                || l.starts_with("export ")
+                || l.contains("require(")
+                || l.contains("import(");
+            if in_block || starts_imp {
+                out.push(l.to_string());
+                for ch in l.chars() {
+                    match ch {
+                        '(' => multi_paren_depth += 1,
+                        ')' => multi_paren_depth = multi_paren_depth.saturating_sub(1),
+                        '{' => multi_brace_depth += 1,
+                        '}' => multi_brace_depth = multi_brace_depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if l.ends_with(';') && multi_paren_depth == 0 {
+                    multi_brace_depth = 0;
+                }
+            }
+        }
+        out
+    }
+    extract_import_skeleton(old_source) == extract_import_skeleton(new_source)
+}
+
+fn parse_exports_only(
+    file_path: &Path,
+    lang: BuiltinLang,
+    raw_source: &str,
+) -> HashMap<String, ExportSig> {
+    let parsed = parse_and_mask(file_path, raw_source);
+    let code = &parsed.effective_code;
+    let is_astro_or_tsx_sfc = lang == BuiltinLang::WebSfc
+        && (file_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("astro"))
+            || raw_source.to_ascii_lowercase().contains("lang=\"tsx\"")
+            || raw_source.to_ascii_lowercase().contains("lang='tsx'")
+            || raw_source.to_ascii_lowercase().contains("lang=\"jsx\"")
+            || raw_source.to_ascii_lowercase().contains("lang='jsx'"));
+    let ts_lang = if is_astro_or_tsx_sfc {
+        tree_sitter_typescript::LANGUAGE_TSX.into()
     } else {
-        raw_source.to_string()
+        lang.ts_language()
     };
     let mut parser = Parser::new();
-    if parser.set_language(&lang.ts_language()).is_err() {
+    if parser.set_language(&ts_lang).is_err() {
         return HashMap::new();
     }
-    let Some(tree) = parser.parse(&code, None) else {
+    let Some(tree) = parser.parse(code, None) else {
         return HashMap::new();
     };
     let mut exports = HashMap::new();
+    let mut local_fns = HashMap::new();
     let mut calls = Vec::new();
     extract_ast_exports_and_calls(
         tree.root_node(),
         code.as_bytes(),
         lang,
         false,
+        false,
         &mut exports,
+        &mut local_fns,
         &mut calls,
     );
     exports
@@ -149,7 +212,7 @@ impl PolyglotGraph {
     }
 
     fn scan_files(&mut self, ws_root: &Path, targets: Option<&HashSet<String>>) {
-        let mut budget = 800usize;
+        let mut budget = 25_000usize;
         self.walk_index(ws_root, ws_root, &mut budget, targets);
         self.indexed = true;
     }
@@ -180,12 +243,24 @@ impl PolyglotGraph {
                     | "dist"
                     | "build"
                     | ".next"
+                    | ".nuxt"
+                    | ".svelte-kit"
+                    | ".turbo"
+                    | ".wrangler"
+                    | ".cloudflare"
+                    | ".vercel"
+                    | ".netlify"
+                    | ".output"
+                    | ".cache"
+                    | ".pytest_cache"
                     | ".venv"
                     | "venv"
+                    | "vendor"
                     | "__pycache__"
                     | ".cm"
                     | ".muninn"
                     | ".raven"
+                    | ".orca"
             ) {
                 continue;
             }
@@ -197,7 +272,7 @@ impl PolyglotGraph {
                 self.walk_index(base, &p, budget, targets);
             } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
                 if let Ok(meta) = entry.metadata() {
-                    if meta.len() > 300 * 1024 {
+                    if meta.len() > 2 * 1024 * 1024 {
                         continue;
                     }
                 }
@@ -237,17 +312,13 @@ impl PolyglotGraph {
         targets: Option<&HashSet<String>>,
     ) -> Option<FileIndex> {
         let lang = BuiltinLang::from_path(file_path)?;
-        let code = if lang == BuiltinLang::WebSfc {
-            extract_sfc_script_preserving_lines(raw_source)
-        } else {
-            raw_source.to_string()
-        };
+        let parsed = parse_and_mask(file_path, raw_source);
 
         let imports = extract_resolved_imports(
             ws_root,
             rel_path,
             lang,
-            &code,
+            &parsed.comment_masked_code,
             &self.report,
             &self.ts_aliases,
         );
@@ -257,18 +328,35 @@ impl PolyglotGraph {
         }) {
             return None;
         }
+        let is_astro_or_tsx_sfc = lang == BuiltinLang::WebSfc
+            && (file_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("astro"))
+                || raw_source.to_ascii_lowercase().contains("lang=\"tsx\"")
+                || raw_source.to_ascii_lowercase().contains("lang='tsx'")
+                || raw_source.to_ascii_lowercase().contains("lang=\"jsx\"")
+                || raw_source.to_ascii_lowercase().contains("lang='jsx'"));
+        let ts_lang = if is_astro_or_tsx_sfc {
+            tree_sitter_typescript::LANGUAGE_TSX.into()
+        } else {
+            lang.ts_language()
+        };
         let mut parser = Parser::new();
-        parser.set_language(&lang.ts_language()).ok()?;
-        let tree = parser.parse(&code, None)?;
+        parser.set_language(&ts_lang).ok()?;
+        let tree = parser.parse(&parsed.effective_code, None)?;
 
         let mut exports = HashMap::new();
+        let mut local_fns = HashMap::new();
         let mut calls = Vec::new();
         extract_ast_exports_and_calls(
             tree.root_node(),
-            code.as_bytes(),
+            parsed.effective_code.as_bytes(),
             lang,
             false,
+            false,
             &mut exports,
+            &mut local_fns,
             &mut calls,
         );
 
@@ -474,7 +562,11 @@ impl PolyglotGraph {
     }
 }
 
-fn compute_arity_bounds(params_node: Node<'_>, src: &[u8]) -> (usize, Option<usize>) {
+fn compute_arity_bounds(
+    params_node: Node<'_>,
+    src: &[u8],
+    lang: BuiltinLang,
+) -> (usize, Option<usize>) {
     let mut min_a = 0usize;
     let mut max_a = 0usize;
     let mut unbounded = false;
@@ -482,27 +574,75 @@ fn compute_arity_bounds(params_node: Node<'_>, src: &[u8]) -> (usize, Option<usi
     let mut cursor = params_node.walk();
     for child in params_node.named_children(&mut cursor) {
         let k = child.kind();
-        if k.contains("comment") || k == "self_parameter" || k == "receiver" {
+        if k.contains("comment")
+            || k == "self_parameter"
+            || k == "receiver"
+            || k == "positional_separator"
+            || k == "keyword_separator"
+        {
             continue;
         }
         let txt = child.utf8_text(src).unwrap_or("").trim();
-        if txt == "self" || txt == "&self" || txt == "&mut self" || txt == "cls" {
+        if txt.is_empty() || txt == "/" || txt == "*" {
             continue;
         }
+        if txt == "self"
+            || txt == "&self"
+            || txt == "&mut self"
+            || txt == "cls"
+            || (lang == BuiltinLang::Python
+                && (txt.starts_with("self:")
+                    || txt.starts_with("self :")
+                    || txt.starts_with("cls:")
+                    || txt.starts_with("cls :")))
+            || (matches!(
+                lang,
+                BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::WebSfc
+            ) && (txt == "this" || txt.starts_with("this:") || txt.starts_with("this :")))
+        {
+            continue;
+        }
+
+        if lang == BuiltinLang::Go {
+            if k == "variadic_parameter_declaration" {
+                unbounded = true;
+                continue;
+            }
+            if k == "parameter_declaration" {
+                let mut id_count = 0usize;
+                let mut pc = child.walk();
+                for sub in child.named_children(&mut pc) {
+                    if sub.kind() == "identifier" {
+                        id_count += 1;
+                    }
+                }
+                let count = id_count.max(1);
+                min_a += count;
+                max_a += count;
+                continue;
+            }
+        }
+
         if k.contains("rest")
             || k.contains("splat")
             || k.contains("variadic")
             || txt.starts_with("...")
-            || txt.starts_with('*')
+            || (lang == BuiltinLang::Python && txt.starts_with('*'))
         {
             unbounded = true;
             continue;
         }
+
+        // Strict AST-based optional/default detection (never `txt.contains('=') || txt.contains('?')`,
+        // which misclassified required TS callbacks `cb: (x: number) => void` and object types `opts: { a?: number }`!)
         let is_optional = k.contains("optional")
             || k.contains("default")
             || k == "assignment_pattern"
-            || txt.contains('=')
-            || txt.contains('?');
+            || child.child_by_field_name("value").is_some()
+            || child.child_by_field_name("default").is_some()
+            || (0..child.child_count())
+                .filter_map(|i| child.child(i))
+                .any(|c| c.kind() == "?" || c.kind() == "=");
         if !is_optional {
             min_a += 1;
         }
@@ -512,12 +652,15 @@ fn compute_arity_bounds(params_node: Node<'_>, src: &[u8]) -> (usize, Option<usi
     (min_a, if unbounded { None } else { Some(max_a) })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_ast_exports_and_calls(
     node: Node<'_>,
     src: &[u8],
     lang: BuiltinLang,
     parent_exported: bool,
+    in_container: bool,
     exports: &mut HashMap<String, ExportSig>,
+    local_fns: &mut HashMap<String, ExportSig>,
     calls: &mut Vec<CallSite>,
 ) {
     let kind = node.kind();
@@ -527,19 +670,26 @@ fn extract_ast_exports_and_calls(
 
     let is_ts_export = kind == "export_statement";
     let is_rust_pub = lang == BuiltinLang::Rust
+        && !in_container
         && (0..node.child_count())
             .filter_map(|i| node.child(i))
             .any(|c| c.kind() == "visibility_modifier");
-    let is_py_top =
-        lang == BuiltinLang::Python && node.parent().map(|p| p.kind() == "module").unwrap_or(false);
-    let is_go_top = lang == BuiltinLang::Go && kind == "function_declaration";
+    let is_py_top = lang == BuiltinLang::Python
+        && !in_container
+        && node.parent().is_some_and(|p| {
+            p.kind() == "module"
+                || (p.kind() == "decorated_definition"
+                    && p.parent().is_some_and(|gp| gp.kind() == "module"))
+        });
+    let is_go_top = lang == BuiltinLang::Go && !in_container && kind == "function_declaration";
 
-    let exported = parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top;
+    let exported =
+        !in_container && (parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top);
 
-    if exported
+    if !in_container
         && matches!(
             kind,
-            "function_declaration" | "function_definition" | "function_item" | "method_declaration"
+            "function_declaration" | "function_definition" | "function_item"
         )
     {
         if let Some(name_node) = node
@@ -557,20 +707,92 @@ fn extract_ast_exports_and_calls(
                     || clean_name
                         .chars()
                         .next()
-                        .map(|c| c.is_ascii_uppercase())
-                        .unwrap_or(false);
+                        .is_some_and(|c| c.is_ascii_uppercase());
                 if !clean_name.is_empty() && !clean_name.starts_with('_') && go_exported {
                     if let Some(pnode) = node.child_by_field_name("parameters") {
-                        let (min_arity, max_arity) = compute_arity_bounds(pnode, src);
-                        exports.insert(
-                            clean_name.to_string(),
-                            ExportSig {
-                                name: clean_name.to_string(),
-                                min_arity,
-                                max_arity,
-                                line: name_node.start_position().row + 1,
-                            },
-                        );
+                        let (min_arity, max_arity) = compute_arity_bounds(pnode, src, lang);
+                        let sig = ExportSig {
+                            name: clean_name.to_string(),
+                            min_arity,
+                            max_arity,
+                            line: name_node.start_position().row + 1,
+                        };
+                        local_fns.insert(clean_name.to_string(), sig.clone());
+                        if exported {
+                            exports.insert(clean_name.to_string(), sig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // TS/JS arrow functions & function expressions: `export const fetchUser = async (id: string) => ...`
+    if !in_container
+        && matches!(
+            lang,
+            BuiltinLang::TypeScript
+                | BuiltinLang::Tsx
+                | BuiltinLang::JavaScript
+                | BuiltinLang::WebSfc
+        )
+        && kind == "variable_declarator"
+    {
+        if let (Some(name_node), Some(val_node)) = (
+            node.child_by_field_name("name"),
+            node.child_by_field_name("value"),
+        ) {
+            if matches!(val_node.kind(), "arrow_function" | "function_expression") {
+                if let Ok(raw_name) = name_node.utf8_text(src) {
+                    let clean_name = raw_name.trim();
+                    if !clean_name.is_empty()
+                        && clean_name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+                    {
+                        let (min_arity, max_arity) =
+                            if let Some(pnode) = val_node.child_by_field_name("parameters") {
+                                compute_arity_bounds(pnode, src, lang)
+                            } else if val_node.child_by_field_name("parameter").is_some() {
+                                (1, Some(1))
+                            } else {
+                                (0, Some(0))
+                            };
+                        let sig = ExportSig {
+                            name: clean_name.to_string(),
+                            min_arity,
+                            max_arity,
+                            line: name_node.start_position().row + 1,
+                        };
+                        local_fns.insert(clean_name.to_string(), sig.clone());
+                        if parent_exported {
+                            exports.insert(clean_name.to_string(), sig);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // TS/JS trailing `export { foo, bar as baz }` promoting pre-declared top-level functions!
+    if kind == "export_specifier" {
+        let has_source = node
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|gp| gp.child_by_field_name("source"))
+            .is_some();
+        if !has_source {
+            if let Some(orig_node) = node.child_by_field_name("name") {
+                if let Ok(orig_txt) = orig_node.utf8_text(src) {
+                    let orig = orig_txt.trim();
+                    let alias = node
+                        .child_by_field_name("alias")
+                        .and_then(|a| a.utf8_text(src).ok())
+                        .map(str::trim)
+                        .unwrap_or(orig);
+                    if let Some(mut sig) = local_fns.get(orig).cloned() {
+                        sig.name = alias.to_string();
+                        exports.insert(alias.to_string(), sig);
                     }
                 }
             }
@@ -596,20 +818,29 @@ fn extract_ast_exports_and_calls(
                     if a.kind().contains("spread")
                         || a.kind().contains("splat")
                         || at.starts_with("...")
-                        || at.starts_with('*')
+                        || (lang == BuiltinLang::Python && at.starts_with('*'))
                     {
                         has_spread = true;
                     }
                     arg_count += 1;
                 }
 
-                let trimmed = fn_txt.trim();
-                let (qualifier, callee) = if let Some((q, c)) = trimmed.split_once('.') {
+                // Strip Rust turbofish `foo::<T>` or TS generic `foo<T>` before extracting callee
+                let no_generics = fn_txt
+                    .trim()
+                    .split("::<")
+                    .next()
+                    .unwrap_or(fn_txt.trim())
+                    .split('<')
+                    .next()
+                    .unwrap_or(fn_txt.trim())
+                    .trim();
+                let (qualifier, callee) = if let Some((q, c)) = no_generics.split_once('.') {
                     (Some(q.trim().to_string()), c.trim().to_string())
-                } else if let Some((q, c)) = trimmed.split_once("::") {
+                } else if let Some((q, c)) = no_generics.rsplit_once("::") {
                     (Some(q.trim().to_string()), c.trim().to_string())
                 } else {
-                    (None, trimmed.to_string())
+                    (None, no_generics.to_string())
                 };
 
                 if !callee.is_empty()
@@ -631,9 +862,38 @@ fn extract_ast_exports_and_calls(
         }
     }
 
+    let child_in_container = in_container
+        || matches!(
+            kind,
+            "impl_item"
+                | "trait_item"
+                | "class_declaration"
+                | "class_body"
+                | "class_definition"
+                | "function_declaration"
+                | "function_definition"
+                | "function_item"
+                | "arrow_function"
+        );
+    let propagate_export = is_ts_export
+        || (parent_exported
+            && matches!(
+                kind,
+                "lexical_declaration" | "variable_declaration" | "export_clause"
+            ));
+
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        extract_ast_exports_and_calls(child, src, lang, is_ts_export, exports, calls);
+        extract_ast_exports_and_calls(
+            child,
+            src,
+            lang,
+            propagate_export,
+            child_in_container,
+            exports,
+            local_fns,
+            calls,
+        );
     }
 }
 
@@ -652,10 +912,12 @@ fn extract_resolved_imports(
         | BuiltinLang::Tsx
         | BuiltinLang::JavaScript
         | BuiltinLang::WebSfc => {
-            // Named imports: `import { a, b as c } from 'spec'`
+            // Named imports & re-exports: `import [Def,] { a, b as c } from 'spec'` / `export { a } from 'spec'`
             static NAMED_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r#"(?m)import\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]"#)
-                    .unwrap()
+                Regex::new(
+                    r#"(?ms)(?:import|export)\s+(?:type\s+)?(?:[A-Za-z0-9_$]+\s*,\s*)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]"#,
+                )
+                .unwrap()
             });
             for cap in NAMED_RE.captures_iter(code) {
                 let items = &cap[1];
@@ -706,18 +968,31 @@ fn extract_resolved_imports(
             }
         }
         BuiltinLang::Python => {
-            static PY_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#]+)").unwrap()
+            // Multi-line parenthesized imports (`from pkg import (\n a,\n b\n)`) + single-line `from pkg import a, b`
+            static PY_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?ms)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s*\(([^)]*)\)").unwrap()
             });
-            for cap in PY_FROM_RE.captures_iter(code) {
-                let spec = &cap[1];
-                let items = cap[2].trim().trim_matches(|c| c == '(' || c == ')');
-                let Some(target_path) =
-                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
-                else {
-                    continue;
-                };
-                for part in items.split(',') {
+            static PY_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?m)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s+([^\n#(]+)").unwrap()
+            });
+            for (spec, items_raw) in PY_PAREN_RE
+                .captures_iter(code)
+                .map(|c| (c[1].to_string(), c[2].to_string()))
+                .chain(
+                    PY_LINE_RE
+                        .captures_iter(code)
+                        .map(|c| (c[1].to_string(), c[2].to_string())),
+                )
+            {
+                let direct_target = resolve_import_target(
+                    ws_root,
+                    caller_rel_path,
+                    lang,
+                    &spec,
+                    report,
+                    ts_aliases,
+                );
+                for part in items_raw.split(',') {
                     let clean = part.trim();
                     if clean.is_empty() || clean == "*" {
                         continue;
@@ -727,34 +1002,123 @@ fn extract_resolved_imports(
                     } else {
                         (clean, clean)
                     };
-                    bindings.insert(
-                        local.to_string(),
-                        ImportBinding {
-                            target_path: target_path.clone(),
-                            exported_name: orig.to_string(),
-                        },
-                    );
+                    // Handle `from . import calc` where `.calc` resolves to `calc.py`!
+                    let sub_spec = if spec.ends_with('.') {
+                        format!("{spec}{orig}")
+                    } else {
+                        format!("{spec}.{orig}")
+                    };
+                    if let Some(sub_mod_path) = resolve_import_target(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        &sub_spec,
+                        report,
+                        ts_aliases,
+                    ) {
+                        bindings.insert(
+                            local.to_string(),
+                            ImportBinding {
+                                target_path: sub_mod_path,
+                                exported_name: "*".to_string(),
+                            },
+                        );
+                    } else if let Some(ref target_path) = direct_target {
+                        bindings.insert(
+                            local.to_string(),
+                            ImportBinding {
+                                target_path: target_path.clone(),
+                                exported_name: orig.to_string(),
+                            },
+                        );
+                    }
                 }
             }
         }
         BuiltinLang::Rust => {
-            // `use crate::foo::bar::baz;` or `use crate::foo::{a, b as c};`
+            // Grouped `use [pub] path::{a, b as c};` AND single `use [pub] path::sym [as alias];`
+            static RS_GROUP_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                    r"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([A-Za-z0-9_:]+)::\{([^}]+)\}\s*;",
+                )
+                .unwrap()
+            });
+            for cap in RS_GROUP_RE.captures_iter(code) {
+                let mod_path = cap[1].trim();
+                let items = &cap[2];
+                for part in items.split(',') {
+                    let clean = part.trim();
+                    if clean.is_empty() || clean == "self" {
+                        continue;
+                    }
+                    let (orig, local) = if let Some((o, l)) = clean.split_once(" as ") {
+                        (o.trim(), l.trim())
+                    } else {
+                        (clean, clean)
+                    };
+                    let full_spec = format!("{mod_path}::{orig}");
+                    let resolved = resolve_import_target(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        &full_spec,
+                        report,
+                        ts_aliases,
+                    )
+                    .or_else(|| {
+                        resolve_import_target(
+                            ws_root,
+                            caller_rel_path,
+                            lang,
+                            mod_path,
+                            report,
+                            ts_aliases,
+                        )
+                    });
+                    if let Some(target_path) = resolved {
+                        let sym = orig.rsplit("::").next().unwrap_or(orig);
+                        let loc = local.rsplit("::").next().unwrap_or(local);
+                        bindings.insert(
+                            loc.to_string(),
+                            ImportBinding {
+                                target_path,
+                                exported_name: sym.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
             static RS_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?m)^\s*use\s+((?:crate|super|self)(?:::[A-Za-z0-9_]+)+)\s*;").unwrap()
+                Regex::new(
+                    r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([A-Za-z0-9_]+(?:::[A-Za-z0-9_]+)+)(?:\s+as\s+([A-Za-z0-9_]+))?\s*;",
+                )
+                .unwrap()
             });
             for cap in RS_SINGLE_RE.captures_iter(code) {
                 let full = &cap[1];
                 if let Some((mod_path, sym)) = full.rsplit_once("::") {
-                    if let Some(target_path) = resolve_import_target(
+                    let local = cap.get(2).map(|m| m.as_str()).unwrap_or(sym);
+                    let resolved = resolve_import_target(
                         ws_root,
                         caller_rel_path,
                         lang,
                         mod_path,
                         report,
                         ts_aliases,
-                    ) {
+                    )
+                    .or_else(|| {
+                        resolve_import_target(
+                            ws_root,
+                            caller_rel_path,
+                            lang,
+                            full,
+                            report,
+                            ts_aliases,
+                        )
+                    });
+                    if let Some(target_path) = resolved {
                         bindings.insert(
-                            sym.to_string(),
+                            local.to_string(),
                             ImportBinding {
                                 target_path,
                                 exported_name: sym.to_string(),
@@ -766,7 +1130,7 @@ fn extract_resolved_imports(
         }
         BuiltinLang::Go => {
             static GO_IMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r#"(?m)^\s*(?:import\s+)?(?:([A-Za-z0-9_]+)\s+)?"([^"]+)""#).unwrap()
+                Regex::new(r#"(?m)^\s*(?:import\s+)?(?:([A-Za-z0-9_.]+)\s+)?"([^"]+)""#).unwrap()
             });
             for cap in GO_IMP_RE.captures_iter(code) {
                 let spec = &cap[2];
@@ -774,6 +1138,9 @@ fn extract_resolved_imports(
                     .get(1)
                     .map(|m| m.as_str().to_string())
                     .unwrap_or_else(|| spec.rsplit('/').next().unwrap_or(spec).to_string());
+                if alias == "_" {
+                    continue;
+                }
                 if let Some(target_dir) =
                     resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
                 {

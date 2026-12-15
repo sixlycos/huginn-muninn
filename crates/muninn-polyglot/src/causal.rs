@@ -67,6 +67,8 @@ pub struct CausalSymbol {
     pub signature: String,
     /// 16-hex-char BLAKE3 digest of whitespace-normalized AST text for antibody lifecycle anchoring.
     pub ast_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_type: Option<String>,
     pub type_refs: Vec<String>,
     pub callees: Vec<String>,
 }
@@ -147,13 +149,22 @@ impl AffectedVerifier {
     pub fn target_unit_count(&self) -> usize {
         if matches!(
             self.kind,
-            VerifierKind::NodeTestFiles | VerifierKind::PytestFiles
+            VerifierKind::NodeTestFiles | VerifierKind::PytestFiles | VerifierKind::GoPackages
         ) {
             if let Some(csv) = self.id.splitn(3, ':').nth(2) {
-                let n = csv.split(',').filter(|s| !s.is_empty()).count();
-                if n > 0 {
-                    return n;
+                let items: Vec<&str> = csv
+                    .split(',')
+                    .filter(|s| !s.is_empty() && *s != "./...")
+                    .collect();
+                if !items.is_empty() {
+                    return items.len();
                 }
+            }
+            if self.args.len() >= 3
+                && self.args[0] == "-c"
+                && self.args[1] == PY_UNIVERSAL_TEST_RUNNER
+            {
+                return self.args[2..].len().max(1);
             }
         }
         1
@@ -242,8 +253,26 @@ pub struct CausalSliceReport {
     pub naive_full_read_tokens_est: usize,
     pub compression_ratio: f64,
     pub focal: Vec<FocalSnippet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in_file: Vec<String>,
     pub boundary_types: Vec<BoundaryTypeSnippet>,
     pub call_sites: Vec<CallerSiteSnippet>,
+    #[serde(default)]
+    pub total_call_sites: usize,
+    #[serde(default)]
+    pub prod_call_sites: usize,
+    #[serde(default)]
+    pub test_call_sites: usize,
+    #[serde(default)]
+    pub total_caller_files: usize,
+    #[serde(default)]
+    pub prod_caller_files: usize,
+    #[serde(default)]
+    pub test_caller_files: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbol_caller_counts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unshown_prod_caller_files: Vec<String>,
     pub coupled_twins: Vec<ExternalTwinNote>,
     pub verifiers: Vec<VerifierHint>,
     pub antibodies: Vec<ExternalAntibodyNote>,
@@ -286,6 +315,7 @@ const IGNORED_DIRS: &[&str] = &[
     ".cm",
     ".muninn",
     ".raven",
+    ".orca",
 ];
 
 pub const PY_UNIVERSAL_TEST_RUNNER: &str = concat!(
@@ -601,8 +631,10 @@ fn is_watched_manifest_name(file_name: &str) -> bool {
         file_name,
         "Cargo.toml"
             | "Cargo.lock"
+            | "config.toml"
             | "rust-toolchain.toml"
             | "package.json"
+            | "pnpm-workspace.yaml"
             | "tsconfig.json"
             | "jsconfig.json"
             | "pyproject.toml"
@@ -612,8 +644,12 @@ fn is_watched_manifest_name(file_name: &str) -> bool {
             | "uv.lock"
             | "requirements.txt"
             | "go.mod"
+            | "go.work"
             | "contracts.toml"
-    )
+            | "rules.toml"
+    ) || (file_name.starts_with("tsconfig.") && file_name.ends_with(".json"))
+        || file_name.starts_with("vitest.config.")
+        || file_name.starts_with("jest.config.")
 }
 
 fn hash_manifests(mut manifests: Vec<(String, u64, u64)>) -> String {
@@ -633,7 +669,7 @@ impl CausalWorkspaceGraph {
         if let Some(gd) = git_dir {
             let cache_path = gd.join("muninn").join("causal.bin");
             if let Ok(bytes) = fs::read(&cache_path) {
-                if bytes.starts_with(b"MUNCSL03") {
+                if bytes.starts_with(b"MUNCSL05") {
                     if let Ok(mut cached) = postcard::from_bytes::<Self>(&bytes[8..]) {
                         let changed = cached.refresh_incremental(ws_root);
                         if changed > 0 {
@@ -656,7 +692,7 @@ impl CausalWorkspaceGraph {
         if fs::create_dir_all(&dir).is_ok() {
             if let Ok(body) = postcard::to_stdvec(self) {
                 let mut out = Vec::with_capacity(8 + body.len());
-                out.extend_from_slice(b"MUNCSL03");
+                out.extend_from_slice(b"MUNCSL05");
                 out.extend_from_slice(&body);
                 let p = dir.join("causal.bin");
                 let tmp = dir.join(format!("causal.bin.tmp.{}", std::process::id()));
@@ -707,6 +743,8 @@ impl CausalWorkspaceGraph {
         let mut seen = BTreeSet::new();
         let mut reparsed = usize::from(manifest_reloaded);
         let mut topology_changed = manifest_reloaded;
+        let mut changed_stems: BTreeSet<String> = BTreeSet::new();
+        let mut unchanged_candidates: Vec<(String, PathBuf, u64, u64)> = Vec::new();
 
         for (rel, full_path, mtime, size) in disk {
             seen.insert(rel.clone());
@@ -716,6 +754,7 @@ impl CausalWorkspaceGraph {
                     .get(&rel)
                     .is_some_and(|n| n.mtime_nanos == mtime && n.size == size);
             if unchanged {
+                unchanged_candidates.push((rel, full_path, mtime, size));
                 continue;
             }
             let Ok(raw_src) = fs::read_to_string(&full_path) else {
@@ -723,6 +762,11 @@ impl CausalWorkspaceGraph {
             };
             if !self.files.contains_key(&rel) {
                 topology_changed = true;
+                if let Some(stem) = Path::new(&rel).file_stem().and_then(|s| s.to_str()) {
+                    if !stem.is_empty() {
+                        changed_stems.insert(stem.to_string());
+                    }
+                }
             }
             let node = parse_causal_file(
                 ws_root,
@@ -748,6 +792,11 @@ impl CausalWorkspaceGraph {
         if !removed.is_empty() {
             topology_changed = true;
             for k in removed {
+                if let Some(stem) = Path::new(&k).file_stem().and_then(|s| s.to_str()) {
+                    if !stem.is_empty() {
+                        changed_stems.insert(stem.to_string());
+                    }
+                }
                 self.files.remove(&k);
             }
         }
@@ -755,6 +804,32 @@ impl CausalWorkspaceGraph {
         if topology_changed && !manifest_reloaded {
             self.rust_packages = discover_rust_packages(ws_root);
         }
+
+        // When files were newly added or deleted (e.g. `B.ts` created after `A.ts` already wrote `import './B'`,
+        // or `git checkout` replaced `B.js` with `B.ts`), re-resolve unchanged files referencing those stems!
+        if !changed_stems.is_empty() && !force_reparse_all {
+            for (rel, full_path, mtime, size) in unchanged_candidates {
+                let Ok(raw_src) = fs::read_to_string(&full_path) else {
+                    continue;
+                };
+                if changed_stems.iter().any(|st| raw_src.contains(st.as_str())) {
+                    let node = parse_causal_file(
+                        ws_root,
+                        &rel,
+                        &full_path,
+                        &raw_src,
+                        mtime,
+                        size,
+                        &self.report,
+                        &self.ts_aliases,
+                        &self.rust_packages,
+                    );
+                    self.files.insert(rel, node);
+                    reparsed += 1;
+                }
+            }
+        }
+
         if reparsed > 0 || topology_changed {
             self.rebuild_reverse_edges();
         }
@@ -792,7 +867,11 @@ impl CausalWorkspaceGraph {
         let mut queue = VecDeque::new();
 
         for raw in seed_files {
-            let norm = raw.replace('\\', "/");
+            let tmp = raw.trim().replace('\\', "/");
+            let norm = tmp.strip_prefix("./").unwrap_or(&tmp).to_string();
+            if norm.is_empty() {
+                continue;
+            }
             if visited.insert(norm.clone()) {
                 queue.push_back(norm.clone());
             }
@@ -922,10 +1001,22 @@ impl CausalWorkspaceGraph {
                         continue;
                     }
 
-                    let lib_or_bin_touched = pkg_cone.iter().any(|f| {
-                        let sub = f.strip_prefix(&pkg_prefix).unwrap_or(f);
-                        sub.starts_with("src/") || sub == "Cargo.toml" || sub == "build.rs"
+                    let rust_ws_cfg_touched = cone.iter().any(|f| {
+                        f == ".cargo/config.toml"
+                            || f == ".cargo/config"
+                            || f == "rust-toolchain.toml"
                     });
+                    let lib_or_bin_touched = rust_ws_cfg_touched
+                        || pkg_cone.iter().any(|f| {
+                            let sub = f.strip_prefix(&pkg_prefix).unwrap_or(f);
+                            sub.starts_with("src/")
+                                || sub == "Cargo.toml"
+                                || sub == "build.rs"
+                                || sub.starts_with("templates/")
+                                || sub.starts_with("migrations/")
+                                || sub.ends_with(".proto")
+                                || sub.ends_with(".sql")
+                        });
 
                     if lib_or_bin_touched {
                         let id = format!("rust.lib:{}", pkg.name);
@@ -1043,12 +1134,25 @@ impl CausalWorkspaceGraph {
             full_zone_inputs.dedup();
 
             if zone.ecosystem == "python" {
-                let py_tests: Vec<String> = zone_cone
+                let has_py_or_data = zone_cone.iter().any(|f| {
+                    let sub = f.strip_prefix(&z_prefix).unwrap_or(f);
+                    f.ends_with(".py")
+                        || f.ends_with(".pyi")
+                        || is_watched_manifest_name(sub.rsplit('/').next().unwrap_or(sub))
+                        || matches!(
+                            f.rsplit_once('.').map(|(_, e)| e),
+                            Some("json" | "yaml" | "yml" | "toml" | "sql" | "csv")
+                        )
+                });
+                if !has_py_or_data {
+                    continue;
+                }
+                let py_tests_ws_rel: Vec<String> = zone_cone
                     .iter()
                     .filter(|f| {
                         f.ends_with(".py") && is_test_rel_path(f) && ws_root.join(f).is_file()
                     })
-                    .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string())
+                    .cloned()
                     .collect();
                 let cwd_rel = if zone.rel_root.is_empty() {
                     ".".to_string()
@@ -1085,14 +1189,18 @@ impl CausalWorkspaceGraph {
                         true,
                     )
                 };
-                if !py_tests.is_empty() {
+                if !py_tests_ws_rel.is_empty() {
                     if uses_universal_py {
                         args.extend(["-c".into(), PY_UNIVERSAL_TEST_RUNNER.into()]);
                     } else {
                         args.push("--".into());
                     }
-                    args.extend(py_tests.clone());
-                    let id = format!("python.pytest:{}:{}", cwd_rel, py_tests.join(","));
+                    args.extend(
+                        py_tests_ws_rel
+                            .iter()
+                            .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string()),
+                    );
+                    let id = format!("python.pytest:{}:{}", cwd_rel, py_tests_ws_rel.join(","));
                     verifiers.insert(
                         id.clone(),
                         AffectedVerifier {
@@ -1106,7 +1214,7 @@ impl CausalWorkspaceGraph {
                         },
                     );
                 } else {
-                    let all_zone_py_tests: Vec<String> = self
+                    let all_zone_py_tests_ws_rel: Vec<String> = self
                         .files
                         .keys()
                         .filter(|f| {
@@ -1115,12 +1223,24 @@ impl CausalWorkspaceGraph {
                                 && is_test_rel_path(f)
                                 && ws_root.join(f).is_file()
                         })
-                        .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string())
+                        .cloned()
                         .collect();
+                    let id = if !all_zone_py_tests_ws_rel.is_empty() {
+                        format!(
+                            "python.pytest_all:{cwd_rel}:{}",
+                            all_zone_py_tests_ws_rel.join(",")
+                        )
+                    } else {
+                        format!("python.pytest_all:{cwd_rel}")
+                    };
                     if uses_universal_py {
-                        if !all_zone_py_tests.is_empty() {
+                        if !all_zone_py_tests_ws_rel.is_empty() {
                             args.extend(["-c".into(), PY_UNIVERSAL_TEST_RUNNER.into()]);
-                            args.extend(all_zone_py_tests);
+                            args.extend(
+                                all_zone_py_tests_ws_rel
+                                    .iter()
+                                    .map(|f| f.strip_prefix(&z_prefix).unwrap_or(f).to_string()),
+                            );
                         } else {
                             args.extend([
                                 "-m".into(),
@@ -1133,7 +1253,6 @@ impl CausalWorkspaceGraph {
                             ]);
                         }
                     }
-                    let id = format!("python.pytest_all:{cwd_rel}");
                     verifiers.insert(
                         id.clone(),
                         AffectedVerifier {
@@ -1148,6 +1267,20 @@ impl CausalWorkspaceGraph {
                     );
                 }
             } else if zone.ecosystem == "go" {
+                let has_go_or_data = zone_cone.iter().any(|f| {
+                    let sub = f.strip_prefix(&z_prefix).unwrap_or(f);
+                    f.ends_with(".go")
+                        || sub == "go.mod"
+                        || sub == "go.sum"
+                        || sub == "go.work"
+                        || matches!(
+                            f.rsplit_once('.').map(|(_, e)| e),
+                            Some("json" | "yaml" | "yml" | "toml" | "sql" | "proto")
+                        )
+                });
+                if !has_go_or_data {
+                    continue;
+                }
                 let mut pkgs = BTreeSet::new();
                 for f in &zone_cone {
                     if f.ends_with(".go") {
@@ -1215,14 +1348,6 @@ impl CausalWorkspaceGraph {
                     continue;
                 }
 
-                let zone_js_ts_count = self
-                    .files
-                    .keys()
-                    .filter(|f| {
-                        (z_prefix.is_empty() || f.starts_with(&z_prefix)) && is_js_ts_rel_path(f)
-                    })
-                    .count();
-
                 if is_node_ts_zone && !node_manifest_changed {
                     if let Some((runner_tag, prog, mut base_args)) = per_file_runner {
                         let affected_unit_tests: Vec<String> = zone_cone
@@ -1241,7 +1366,8 @@ impl CausalWorkspaceGraph {
 
                         let affected_arg_bytes: usize =
                             affected_unit_tests.iter().map(|s| s.len() + 3).sum();
-                        if !affected_unit_tests.is_empty() && affected_arg_bytes <= 24_000 {
+                        let max_arg_bytes = if cfg!(windows) { 24_000 } else { 131_072 };
+                        if !affected_unit_tests.is_empty() && affected_arg_bytes <= max_arg_bytes {
                             if matches!(runner_tag.as_str(), "tsx" | "node_test")
                                 && affected_unit_tests.len() >= 4
                             {
@@ -1279,31 +1405,30 @@ impl CausalWorkspaceGraph {
                                     cone_files: closure.into_iter().collect(),
                                 },
                             );
-                            // Also run zone check_cmd ONLY when the TS project is small/medium (<=300 files)
-                            if zone_js_ts_count <= 300 {
-                                if let Some(c) = zone.check_cmd.as_deref() {
-                                    if zone.test_cmd.as_deref() != Some(c) {
-                                        let parts: Vec<String> =
-                                            c.split_whitespace().map(str::to_string).collect();
-                                        if let Some((cprog, crest)) = parts.split_first() {
-                                            let cid =
-                                                format!("zone.{}.check:{cwd_rel}", zone.ecosystem);
-                                            verifiers.insert(
-                                                cid.clone(),
-                                                AffectedVerifier {
-                                                    id: cid,
-                                                    kind: VerifierKind::ZoneCommand,
-                                                    cwd_rel: cwd_rel.clone(),
-                                                    program: cprog.clone(),
-                                                    args: crest.to_vec(),
-                                                    reason: format!(
-                                                        "Affected {} typecheck",
-                                                        zone.ecosystem
-                                                    ),
-                                                    cone_files: full_zone_inputs.clone(),
-                                                },
-                                            );
-                                        }
+                            // Always run `zone.check_cmd` (`tsc --noEmit` / `typecheck`) alongside unit tests too,
+                            // because `tsx --test` and `vitest` erase TypeScript types without validating them!
+                            if let Some(c) = zone.check_cmd.as_deref() {
+                                if zone.test_cmd.as_deref() != Some(c) {
+                                    let parts: Vec<String> =
+                                        c.split_whitespace().map(str::to_string).collect();
+                                    if let Some((cprog, crest)) = parts.split_first() {
+                                        let cid =
+                                            format!("zone.{}.check:{cwd_rel}", zone.ecosystem);
+                                        verifiers.insert(
+                                            cid.clone(),
+                                            AffectedVerifier {
+                                                id: cid,
+                                                kind: VerifierKind::ZoneCommand,
+                                                cwd_rel: cwd_rel.clone(),
+                                                program: cprog.clone(),
+                                                args: crest.to_vec(),
+                                                reason: format!(
+                                                    "Affected {} typecheck",
+                                                    zone.ecosystem
+                                                ),
+                                                cone_files: full_zone_inputs.clone(),
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -1451,6 +1576,50 @@ impl CausalWorkspaceGraph {
         verifiers.into_values().collect()
     }
 
+    pub fn all_workspace_verifiers(&self, ws_root: &Path) -> Vec<AffectedVerifier> {
+        let mut seeds: Vec<String> = self.files.keys().cloned().collect();
+        for z in &self.report.zones {
+            if !z.manifest.is_empty() && !seeds.contains(&z.manifest) {
+                seeds.push(z.manifest.clone());
+            }
+        }
+        self.affected_verifiers(ws_root, &seeds)
+    }
+
+    /// Resolve a declarative `[[verifiers]]` contract `target` identifier (e.g. `rust.test:muninn-cli:entry_points`,
+    /// `zone.node/ts.check:.`, or a workspace test file path `tests/auth.test.ts`) strictly against allowlisted
+    /// auto-sensed verifiers (never executing arbitrary shell strings!).
+    pub fn resolve_declared_verifier_target(
+        &self,
+        ws_root: &Path,
+        target_id: &str,
+        contract_reason: &str,
+    ) -> Vec<AffectedVerifier> {
+        let trimmed = target_id.trim().trim_start_matches("./");
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        // 1. Direct workspace test/manifest path
+        if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, trimmed) {
+            let mut matched = self.affected_verifiers(ws_root, std::slice::from_ref(&clean_rel));
+            for v in &mut matched {
+                v.reason = format!("Contract verifier `{trimmed}` — {contract_reason}");
+            }
+            if !matched.is_empty() {
+                return matched;
+            }
+        }
+        // 2. Allowlisted verifier ID match across discovered workspace verifiers
+        let mut out = Vec::new();
+        for mut v in self.all_workspace_verifiers(ws_root) {
+            if v.id == trimmed || v.display_target_labels().iter().any(|l| l == trimmed) {
+                v.reason = format!("Contract verifier `{trimmed}` — {contract_reason}");
+                out.push(v);
+            }
+        }
+        out
+    }
+
     pub fn total_verifier_targets_count(&self, ws_root: &Path) -> usize {
         let mut count = 0usize;
         for pkg in &self.rust_packages {
@@ -1460,14 +1629,34 @@ impl CausalWorkspaceGraph {
             if zone.ecosystem == "rust" {
                 continue;
             }
-            if zone.ecosystem == "python" || zone.ecosystem == "go" {
-                count += 1;
+            let z_prefix = if zone.rel_root.is_empty() || zone.rel_root == "." {
+                String::new()
             } else {
-                let z_prefix = if zone.rel_root.is_empty() || zone.rel_root == "." {
-                    String::new()
-                } else {
-                    format!("{}/", zone.rel_root)
-                };
+                format!("{}/", zone.rel_root)
+            };
+            if zone.ecosystem == "python" {
+                let py_unit_count = self
+                    .files
+                    .keys()
+                    .filter(|f| {
+                        (z_prefix.is_empty() || f.starts_with(&z_prefix))
+                            && f.ends_with(".py")
+                            && is_test_rel_path(f)
+                    })
+                    .count();
+                count += py_unit_count.max(1);
+            } else if zone.ecosystem == "go" {
+                let mut go_test_dirs = BTreeSet::new();
+                for f in self.files.keys() {
+                    if (z_prefix.is_empty() || f.starts_with(&z_prefix)) && f.ends_with("_test.go")
+                    {
+                        let sub = f.strip_prefix(&z_prefix).unwrap_or(f);
+                        let dir = sub.rsplit_once('/').map_or(".", |(d, _)| d);
+                        go_test_dirs.insert(dir.to_string());
+                    }
+                }
+                count += go_test_dirs.len().max(1);
+            } else {
                 let zone_dir = if zone.rel_root.is_empty() || zone.rel_root == "." {
                     ws_root.to_path_buf()
                 } else {
@@ -1651,7 +1840,7 @@ impl CausalWorkspaceGraph {
         twins: &[ExternalTwinNote],
         antibodies: &[ExternalAntibodyNote],
     ) -> CausalSliceReport {
-        let budget = token_budget.clamp(120, 8192);
+        let budget = token_budget.clamp(120, 16384);
         let char_budget = budget * 4;
         let query_label = query_target
             .filter(|s| !s.trim().is_empty())
@@ -1664,70 +1853,303 @@ impl CausalWorkspaceGraph {
                 }
             });
 
-        let matched_targets = self.resolve_query_targets(query_target, dirty_files);
+        let resolved_q = self.resolve_query_targets_rich(ws_root, query_target, dirty_files);
 
         let mut naive_files = BTreeSet::<String>::new();
         let mut focal = Vec::new();
+        let mut also_in_file = Vec::new();
         let mut focal_chars = 0usize;
-        let focal_cap = (char_budget * 46) / 100;
+        let focal_cap = if resolved_q.direct_file.is_some() || resolved_q.explicit_window.is_some()
+        {
+            (char_budget * 58) / 100
+        } else {
+            (char_budget * 52) / 100
+        };
 
         let mut needed_types = BTreeSet::<String>::new();
         let mut target_files = BTreeSet::<String>::new();
         let mut target_symbol_names = BTreeSet::<String>::new();
+        let mut target_owner_types = BTreeSet::<String>::new();
+        let mut shown_same_file_spans = BTreeSet::<(String, usize, usize)>::new();
 
-        let direct_file_query = query_target.and_then(|q| {
-            let trimmed = q.trim();
-            (!trimmed.contains("::") && !trimmed.contains(':'))
-                .then(|| self.match_file_suffix(&trimmed.replace('\\', "/")))
-                .flatten()
-        });
-
-        for (rel, sym_idx) in &matched_targets {
-            naive_files.insert(rel.clone());
-            target_files.insert(rel.clone());
-            let Some(fnode) = self.files.get(rel) else {
-                continue;
-            };
-            let Some(sym) = fnode.symbols.get(*sym_idx) else {
-                continue;
-            };
-            target_symbol_names.insert(sym.name.clone());
-            for tr in &sym.type_refs {
-                needed_types.insert(tr.clone());
+        // Mode A: Explicit line-range window (`muninn slice path/file.ts:120-160` or `path#L120-L160`)
+        if let Some((ref wfile, wstart, wend)) = resolved_q.explicit_window {
+            naive_files.insert(wfile.clone());
+            target_files.insert(wfile.clone());
+            let raw_src = fs::read_to_string(ws_root.join(wfile)).unwrap_or_default();
+            let total_lines = raw_src.lines().count().max(1);
+            let s = wstart.clamp(1, total_lines);
+            let e = wend.clamp(s, total_lines);
+            let snippet = extract_numbered_lines(&raw_src, s, e, focal_cap.max(400));
+            shown_same_file_spans.insert((wfile.clone(), s, e));
+            let mut label_syms = Vec::new();
+            if let Some(fnode) = self.files.get(wfile) {
+                for (_, sym_idx) in &resolved_q.targets {
+                    if let Some(sym) = fnode.symbols.get(*sym_idx) {
+                        target_symbol_names.insert(sym.name.clone());
+                        if let Some(ot) = &sym.owner_type {
+                            target_owner_types.insert(ot.clone());
+                        }
+                        for tr in &sym.type_refs {
+                            needed_types.insert(tr.clone());
+                        }
+                        if !label_syms.contains(&sym.name) {
+                            label_syms.push(sym.name.clone());
+                        }
+                    }
+                }
             }
-
-            if focal_chars >= focal_cap && !focal.is_empty() {
-                continue;
-            }
-            let raw_src = fs::read_to_string(ws_root.join(rel)).unwrap_or_default();
-            let remaining = focal_cap.saturating_sub(focal_chars).max(240);
-            let snippet = extract_numbered_lines(&raw_src, sym.start_line, sym.end_line, remaining);
-            focal_chars += snippet.len();
+            let sym_title = if label_syms.is_empty() {
+                format!("L{s}-L{e}")
+            } else {
+                label_syms.join(", ")
+            };
             focal.push(FocalSnippet {
-                file: rel.clone(),
-                symbol: sym.name.clone(),
-                kind: sym.kind.as_str().to_string(),
-                start_line: sym.start_line,
-                end_line: sym.end_line,
-                ast_hash: sym.ast_hash.clone(),
+                file: wfile.clone(),
+                symbol: sym_title,
+                kind: "lines".to_string(),
+                start_line: s,
+                end_line: e,
+                ast_hash: short_ast_hash(&snippet),
                 code: snippet,
             });
-        }
-
-        // When slicing an entire module file path (e.g. `muninn slice src/core/i18n/navigation.ts`),
-        // include ALL exported non-test symbols of that file in `target_symbol_names` so Layer 4 captures callers of every export!
-        if let Some(df) = &direct_file_query {
+        } else if let Some(ref df) = resolved_q.direct_file {
+            // Mode B: Direct file query (`muninn slice src/shared/lib/sign-in-return.ts`)
+            naive_files.insert(df.clone());
+            target_files.insert(df.clone());
+            let raw_src = fs::read_to_string(ws_root.join(df)).unwrap_or_default();
+            let total_lines = raw_src.lines().count().max(1);
             if let Some(fnode) = self.files.get(df) {
                 for s in &fnode.symbols {
-                    if s.exported && !s.is_test {
-                        target_symbol_names.insert(s.name.clone());
+                    if !s.is_test {
+                        if s.exported {
+                            target_symbol_names.insert(s.name.clone());
+                        }
+                        for tr in &s.type_refs {
+                            needed_types.insert(tr.clone());
+                        }
+                    }
+                }
+                if target_symbol_names.is_empty() {
+                    for s in &fnode.symbols {
+                        if !s.is_test {
+                            target_symbol_names.insert(s.name.clone());
+                        }
+                    }
+                }
+
+                if raw_src.len() <= focal_cap && total_lines <= 150 {
+                    // Complete module fits cleanly within focal budget -> emit 100% contiguous file (zero missing imports/helpers/consts!)
+                    let full_code =
+                        extract_numbered_lines(&raw_src, 1, total_lines, focal_cap + 640);
+                    shown_same_file_spans.insert((df.clone(), 1, total_lines));
+                    let exported_names: Vec<&str> = fnode
+                        .symbols
+                        .iter()
+                        .filter(|s| s.exported && !s.is_test)
+                        .map(|s| s.name.as_str())
+                        .take(5)
+                        .collect();
+                    let label = if exported_names.is_empty() {
+                        "<module>".to_string()
+                    } else if exported_names.len() == 1 {
+                        exported_names[0].to_string()
+                    } else {
+                        exported_names.join(", ")
+                    };
+                    focal.push(FocalSnippet {
+                        file: df.clone(),
+                        symbol: label,
+                        kind: "module".to_string(),
+                        start_line: 1,
+                        end_line: total_lines,
+                        ast_hash: short_ast_hash(&raw_src),
+                        code: full_code,
+                    });
+                } else {
+                    // Large file: deduplicate identical `(start_line, end_line)` spans (e.g. destructured exports),
+                    // include top imports header, prioritize substantive functions/types/multi-line tables over 1-line scalar flags,
+                    // sort selected blocks top-to-bottom, and list remaining symbols in `also_in_file`!
+                    if let Some((imp_end, imp_hdr)) = extract_top_import_block(&raw_src, 14, 440) {
+                        focal_chars += imp_hdr.len();
+                        shown_same_file_spans.insert((df.clone(), 1, imp_end));
+                        focal.push(FocalSnippet {
+                            file: df.clone(),
+                            symbol: "<imports>".to_string(),
+                            kind: "imports".to_string(),
+                            start_line: 1,
+                            end_line: imp_end,
+                            ast_hash: short_ast_hash(&imp_hdr),
+                            code: imp_hdr,
+                        });
+                    }
+
+                    let grouped = group_file_symbols_for_slice(&fnode.symbols);
+                    let mut chosen = Vec::new();
+                    let mut skipped = Vec::new();
+                    for grp in grouped {
+                        let est_len =
+                            estimate_line_range_chars(&raw_src, grp.start_line, grp.end_line);
+                        if chosen.is_empty() || focal_chars + est_len <= focal_cap {
+                            let rem = focal_cap.saturating_sub(focal_chars).max(480);
+                            let snippet =
+                                extract_numbered_lines(&raw_src, grp.start_line, grp.end_line, rem);
+                            focal_chars += snippet.len();
+                            shown_same_file_spans.insert((
+                                df.clone(),
+                                grp.start_line,
+                                grp.end_line,
+                            ));
+                            chosen.push(FocalSnippet {
+                                file: df.clone(),
+                                symbol: grp.names.join(", "),
+                                kind: grp.kind.as_str().to_string(),
+                                start_line: grp.start_line,
+                                end_line: grp.end_line,
+                                ast_hash: grp.ast_hash,
+                                code: snippet,
+                            });
+                        } else {
+                            skipped.push(format!(
+                                "{} {} [L{}-L{}]",
+                                grp.kind.as_str(),
+                                grp.names.join(", "),
+                                grp.start_line,
+                                grp.end_line
+                            ));
+                        }
+                    }
+                    chosen.sort_by_key(|f| f.start_line);
+                    focal.extend(chosen);
+                    also_in_file = skipped;
+                }
+            }
+        } else {
+            // Mode C: Symbol / dirty-tree query (`muninn slice signInReturnCookie`, `muninn slice MINGLI_QUESTION_PACKS`)
+            let mut seen_spans = BTreeSet::<(String, usize, usize)>::new();
+            for (rel, sym_idx) in &resolved_q.targets {
+                naive_files.insert(rel.clone());
+                target_files.insert(rel.clone());
+                let Some(fnode) = self.files.get(rel) else {
+                    continue;
+                };
+                let Some(sym) = fnode.symbols.get(*sym_idx) else {
+                    continue;
+                };
+                target_symbol_names.insert(sym.name.clone());
+                if let Some(ot) = &sym.owner_type {
+                    target_owner_types.insert(ot.clone());
+                }
+                for tr in &sym.type_refs {
+                    needed_types.insert(tr.clone());
+                }
+                if !seen_spans.insert((rel.clone(), sym.start_line, sym.end_line)) {
+                    continue;
+                }
+                if focal_chars >= focal_cap && !focal.is_empty() {
+                    continue;
+                }
+                let raw_src = fs::read_to_string(ws_root.join(rel)).unwrap_or_default();
+                let remaining = focal_cap.saturating_sub(focal_chars).max(360);
+                let snippet =
+                    extract_numbered_lines(&raw_src, sym.start_line, sym.end_line, remaining);
+                focal_chars += snippet.len();
+                shown_same_file_spans.insert((rel.clone(), sym.start_line, sym.end_line));
+                focal.push(FocalSnippet {
+                    file: rel.clone(),
+                    symbol: sym.name.clone(),
+                    kind: sym.kind.as_str().to_string(),
+                    start_line: sym.start_line,
+                    end_line: sym.end_line,
+                    ast_hash: sym.ast_hash.clone(),
+                    code: snippet,
+                });
+            }
+
+            // Enrich single-file symbol queries with directly coupled same-file helper constants/functions
+            // so `muninn slice signInReturnCookie` or `muninn slice MINGLI_QUESTION_PACKS` includes local siblings in 1 turn!
+            if target_files.len() == 1 && !focal.is_empty() {
+                let primary_rel = focal[0].file.clone();
+                if let Some(fnode) = self.files.get(&primary_rel) {
+                    let raw_src =
+                        fs::read_to_string(ws_root.join(&primary_rel)).unwrap_or_default();
+                    let primary_blob: String = focal
+                        .iter()
+                        .map(|f| f.code.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let grouped = group_file_symbols_for_slice(&fnode.symbols);
+                    for grp in grouped {
+                        if seen_spans.contains(&(primary_rel.clone(), grp.start_line, grp.end_line))
+                            || shown_same_file_spans
+                                .iter()
+                                .any(|(_, s, e)| grp.start_line >= *s && grp.end_line <= *e)
+                        {
+                            continue;
+                        }
+                        if grp.kind.is_type_like()
+                            && grp.names.iter().any(|n| needed_types.contains(n))
+                        {
+                            // Let Layer 3 (`[3/5 Boundary Types]`) render referenced types cleanly
+                            continue;
+                        }
+                        let grp_txt = slice_raw_lines(&raw_src, grp.start_line, grp.end_line);
+                        let is_coupled_sibling = grp
+                            .names
+                            .iter()
+                            .any(|n| contains_word_ident(&primary_blob, n))
+                            || target_symbol_names
+                                .iter()
+                                .any(|tn| contains_word_ident(&grp_txt, tn));
+                        let est_len =
+                            estimate_line_range_chars(&raw_src, grp.start_line, grp.end_line);
+                        if is_coupled_sibling && focal_chars + est_len <= focal_cap {
+                            seen_spans.insert((primary_rel.clone(), grp.start_line, grp.end_line));
+                            shown_same_file_spans.insert((
+                                primary_rel.clone(),
+                                grp.start_line,
+                                grp.end_line,
+                            ));
+                            let snippet = extract_numbered_lines(
+                                &raw_src,
+                                grp.start_line,
+                                grp.end_line,
+                                focal_cap.saturating_sub(focal_chars).max(280),
+                            );
+                            focal_chars += snippet.len();
+                            for tr in fnode
+                                .symbols
+                                .iter()
+                                .filter(|s| s.start_line == grp.start_line)
+                                .flat_map(|s| s.type_refs.iter())
+                            {
+                                needed_types.insert(tr.clone());
+                            }
+                            focal.push(FocalSnippet {
+                                file: primary_rel.clone(),
+                                symbol: grp.names.join(", "),
+                                kind: grp.kind.as_str().to_string(),
+                                start_line: grp.start_line,
+                                end_line: grp.end_line,
+                                ast_hash: grp.ast_hash,
+                                code: snippet,
+                            });
+                        } else {
+                            also_in_file.push(format!(
+                                "{} {} [L{}-L{}]",
+                                grp.kind.as_str(),
+                                grp.names.join(", "),
+                                grp.start_line,
+                                grp.end_line
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        // Fallback when target matched a confined regular workspace file with no parsed AST symbols
-        if focal.is_empty() {
+        // Fallback when target matched a confined regular workspace file with no parsed AST symbols (e.g. `.toml`, `.sql`, `.json`)
+        if focal.is_empty() && !resolved_q.rejected_missing_path {
             if let Some(q) = query_target {
                 let raw_part = q.split([':', '#']).next().unwrap_or(q);
                 if let Some((clean_file, candidate)) =
@@ -1737,13 +2159,13 @@ impl CausalWorkspaceGraph {
                     target_files.insert(clean_file.clone());
                     let raw = fs::read_to_string(&candidate).unwrap_or_default();
                     let total_lines = raw.lines().count().max(1);
-                    let snippet = extract_numbered_lines(&raw, 1, total_lines.min(60), focal_cap);
+                    let snippet = extract_numbered_lines(&raw, 1, total_lines.min(90), focal_cap);
                     focal.push(FocalSnippet {
                         file: clean_file,
                         symbol: "<file>".to_string(),
                         kind: "file".to_string(),
                         start_line: 1,
-                        end_line: total_lines.min(60),
+                        end_line: total_lines.min(90),
                         ast_hash: short_ast_hash(&raw),
                         code: snippet,
                     });
@@ -1751,61 +2173,34 @@ impl CausalWorkspaceGraph {
             }
         }
 
-        // Layer 2: Cross-file Boundary Types (~18% budget)
-        let type_cap = (char_budget * 18) / 100;
+        // Layer 3: Boundary Types (~18% budget, up to 900 chars per struct/interface/type!)
+        let type_cap = ((char_budget * 18) / 100).max(520);
         let mut type_chars = 0usize;
         let mut boundary_types = Vec::new();
         let mut seen_types = BTreeSet::new();
 
-        // Check resolved imports of focal files first for 0-false-positive type lookup
-        let mut candidate_type_files = Vec::new();
-        for tf in &target_files {
-            if let Some(fnode) = self.files.get(tf) {
-                for imp in &fnode.imports {
-                    candidate_type_files.push((imp.exported_name.clone(), imp.target_file.clone()));
-                }
-            }
-        }
         for tname in &needed_types {
-            if target_symbol_names.contains(tname) || !seen_types.insert(tname.clone()) {
+            if !seen_types.insert(tname.clone()) {
                 continue;
             }
             if type_chars >= type_cap {
                 break;
             }
-            let hit = candidate_type_files
-                .iter()
-                .find_map(|(ename, tfile)| {
-                    if ename == tname || ename == "*" {
-                        self.files.get(tfile).and_then(|fn_node| {
-                            fn_node
-                                .symbols
-                                .iter()
-                                .find(|s| &s.name == tname && s.kind.is_type_like())
-                                .map(|s| (tfile.clone(), s))
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .or_else(|| {
-                    self.files.iter().find_map(|(rel, fn_node)| {
-                        fn_node
-                            .symbols
-                            .iter()
-                            .find(|s| &s.name == tname && s.kind.is_type_like() && s.exported)
-                            .map(|s| (rel.clone(), s))
-                    })
-                });
-
-            if let Some((tfile, sym)) = hit {
+            if let Some((tfile, sym)) = self.lookup_boundary_type(&target_files, tname) {
+                // Skip if this exact type span was already rendered inside `[2/5 Focal Implementation]`
+                if shown_same_file_spans
+                    .iter()
+                    .any(|(f, s, e)| f == &tfile && sym.start_line >= *s && sym.end_line <= *e)
+                {
+                    continue;
+                }
                 naive_files.insert(tfile.clone());
                 let raw = fs::read_to_string(ws_root.join(&tfile)).unwrap_or_default();
                 let def = extract_numbered_lines(
                     &raw,
                     sym.start_line,
-                    sym.end_line.min(sym.start_line + 12),
-                    280,
+                    sym.end_line.min(sym.start_line + 28),
+                    900,
                 );
                 type_chars += def.len();
                 boundary_types.push(BoundaryTypeSnippet {
@@ -1818,114 +2213,288 @@ impl CausalWorkspaceGraph {
             }
         }
 
-        // Layer 3: Proven Call Sites (~22% budget)
-        let caller_cap = (char_budget * 22) / 100;
-        let mut caller_chars = 0usize;
-        let mut call_sites = Vec::new();
+        // Layer 4: Proven Call Sites (~26% base budget + rollover from unused focal/type budget!)
+        let used_focal_chars: usize = focal.iter().map(|f| f.code.len()).sum();
+        let unspent_rollover =
+            (focal_cap.saturating_sub(used_focal_chars) + type_cap.saturating_sub(type_chars)) / 2;
+        let caller_cap = (((char_budget * 26) / 100) + unspent_rollover)
+            .clamp(720, ((char_budget * 58) / 100).max(900));
+        let importer_bindings = self.collect_importers_with_reexports(
+            &target_files,
+            &target_symbol_names,
+            &target_owner_types,
+            resolved_q.direct_file.as_deref(),
+        );
 
-        let mut importer_candidates = BTreeSet::new();
-        for tf in &target_files {
-            if let Some(imps) = self.reverse_importers.get(tf) {
-                importer_candidates.extend(imps.iter().cloned());
-            }
-            let pkg_tag = format!("dir:{}", tf.rsplit_once('/').map_or("", |(d, _)| d));
-            if let Some(imps) = self.reverse_importers.get(&pkg_tag) {
-                importer_candidates.extend(imps.iter().cloned());
-            }
-            // Same-file internal callers too!
-            importer_candidates.insert(tf.clone());
-        }
+        let mut prod_candidates: Vec<CallerSiteSnippet> = Vec::new();
+        let mut test_candidates: Vec<CallerSiteSnippet> = Vec::new();
+        let mut barrel_reexports: Vec<CallerSiteSnippet> = Vec::new();
 
-        for caller_rel in &importer_candidates {
+        for (caller_rel, bound_names) in &importer_bindings {
             let Some(cnode) = self.files.get(caller_rel) else {
                 continue;
             };
-            let mut file_matched_any = false;
             let mut cached_raw: Option<String> = None;
+            let mut recorded_lines = BTreeSet::<usize>::new();
 
             for cs in &cnode.call_sites {
-                if !target_symbol_names.is_empty() && !target_symbol_names.contains(&cs.callee) {
+                let q_head_opt = cs
+                    .qualifier
+                    .as_deref()
+                    .map(|q| q.split(['.', ':']).next().unwrap_or(q).trim());
+                let matched_via_owner_or_ns = q_head_opt.is_some_and(|qh| {
+                    bound_names.contains(&format!("owner:{qh}"))
+                        && (target_symbol_names.is_empty()
+                            || target_symbol_names.contains(&cs.callee))
+                });
+                let matched_direct = bound_names.contains(&cs.callee)
+                    || (bound_names.contains("*")
+                        && (target_symbol_names.is_empty()
+                            || target_symbol_names.contains(&cs.callee)));
+                if !matched_direct && !matched_via_owner_or_ns {
                     continue;
                 }
-                // Skip self-recursive header line if same symbol
-                if caller_rel == focal.first().map(|f| f.file.as_str()).unwrap_or("")
-                    && cs.caller_symbol.as_deref() == focal.first().map(|f| f.symbol.as_str())
+                // Skip self-span lines already inside primary focal blocks
+                if shown_same_file_spans
+                    .iter()
+                    .any(|(f, s, e)| f == caller_rel && cs.line >= *s && cs.line <= *e)
                 {
                     continue;
                 }
-                file_matched_any = true;
-                if caller_chars >= caller_cap || call_sites.len() >= 6 {
-                    continue;
+                // Strict qualifier / owner-type verification: prevent `VerifyProofCache::load` matching `SharedContractManifest::load`!
+                if let Some(q_head) = q_head_opt {
+                    if !target_owner_types.is_empty()
+                        && q_head
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                        && !target_owner_types.contains(q_head)
+                        && !bound_names.contains(&format!("owner:{q_head}"))
+                        && !bound_names.contains(q_head)
+                    {
+                        continue;
+                    }
+                    if !target_files.contains(caller_rel)
+                        && cnode.imports.iter().any(|imp| {
+                            imp.local_name == q_head
+                                && !importer_bindings.contains_key(&imp.target_file)
+                                && !target_files.contains(&imp.target_file)
+                        })
+                    {
+                        continue;
+                    }
                 }
+
                 let raw = cached_raw.get_or_insert_with(|| {
                     fs::read_to_string(ws_root.join(caller_rel)).unwrap_or_default()
                 });
-                let start = cs.line.saturating_sub(1).max(1);
-                let end = cs.line + 2;
-                let excerpt = extract_numbered_lines(raw, start, end, 200);
-                caller_chars += excerpt.len();
-                call_sites.push(CallerSiteSnippet {
+                recorded_lines.insert(cs.line);
+                let excerpt = extract_call_site_excerpt(raw, cs.line, 360);
+                let caller_is_test = cnode.is_test_file
+                    || cs
+                        .caller_symbol
+                        .as_deref()
+                        .is_some_and(|sn| cnode.symbols.iter().any(|s| s.name == sn && s.is_test));
+                let snip = CallerSiteSnippet {
                     file: caller_rel.clone(),
                     line: cs.line,
                     caller_symbol: cs.caller_symbol.clone(),
                     callee: cs.callee.clone(),
                     excerpt,
-                });
+                };
+                if caller_is_test {
+                    test_candidates.push(snip);
+                } else {
+                    prod_candidates.push(snip);
+                }
             }
-            // Also account for AST-proven named/wildcard imports (e.g. Drizzle schema tables passed by value `from(users)` or barrel re-exports)
-            if !file_matched_any && !target_files.contains(caller_rel) {
-                if let Some(matched_imp) = cnode.imports.iter().find(|imp| {
-                    target_files.contains(&imp.target_file)
-                        && (target_symbol_names.is_empty()
-                            || imp.exported_name == "*"
-                            || target_symbol_names.contains(&imp.exported_name)
-                            || direct_file_query.as_deref() == Some(imp.target_file.as_str()))
-                }) {
-                    file_matched_any = true;
-                    if caller_chars < caller_cap && call_sites.len() < 6 {
-                        let raw = cached_raw.get_or_insert_with(|| {
-                            fs::read_to_string(ws_root.join(caller_rel)).unwrap_or_default()
-                        });
-                        let needle = if matched_imp.local_name != "*" {
-                            matched_imp.local_name.as_str()
-                        } else {
-                            matched_imp.exported_name.as_str()
-                        };
-                        let use_line = find_symbol_usage_line(raw, needle).unwrap_or(1);
-                        let start = use_line.saturating_sub(1).max(1);
-                        let excerpt = extract_numbered_lines(raw, start, use_line + 2, 200);
-                        caller_chars += excerpt.len();
-                        call_sites.push(CallerSiteSnippet {
+
+            // Also capture pass-by-value / iterable / JSX / API-fetch usages & barrel re-exports not in `cnode.call_sites`!
+            if !target_files.contains(caller_rel) {
+                let raw = cached_raw.get_or_insert_with(|| {
+                    fs::read_to_string(ws_root.join(caller_rel)).unwrap_or_default()
+                });
+                let search_names: Vec<&str> = if bound_names.contains("fetch") {
+                    vec!["/api/"]
+                } else if bound_names.contains("*") {
+                    target_symbol_names.iter().map(String::as_str).collect()
+                } else {
+                    bound_names
+                        .iter()
+                        .filter(|s| s.as_str() != "*" && !s.starts_with("owner:"))
+                        .map(String::as_str)
+                        .collect()
+                };
+
+                let mut found_value_use = false;
+                for needle in search_names {
+                    for use_line in find_symbol_value_usage_lines(raw, needle, 2) {
+                        if recorded_lines.insert(use_line) {
+                            found_value_use = true;
+                            let excerpt = extract_call_site_excerpt(raw, use_line, 360);
+                            let snip = CallerSiteSnippet {
+                                file: caller_rel.clone(),
+                                line: use_line,
+                                caller_symbol: enclosing_symbol_at_line(&cnode.symbols, use_line),
+                                callee: needle.to_string(),
+                                excerpt,
+                            };
+                            if cnode.is_test_file {
+                                test_candidates.push(snip);
+                            } else {
+                                prod_candidates.push(snip);
+                            }
+                        }
+                    }
+                }
+
+                // Genuine barrel re-export (`export * from './env'` or `export { foo } from './bar'` or `pub use ...`)
+                if !found_value_use && recorded_lines.is_empty() {
+                    if let Some(reexp_line) = find_reexport_line(raw) {
+                        let excerpt = extract_call_site_excerpt(raw, reexp_line, 260);
+                        barrel_reexports.push(CallerSiteSnippet {
                             file: caller_rel.clone(),
-                            line: use_line,
-                            caller_symbol: None,
-                            callee: needle.to_string(),
+                            line: reexp_line,
+                            caller_symbol: Some("<re-export>".to_string()),
+                            callee: "re-export".to_string(),
                             excerpt,
                         });
                     }
                 }
             }
-
-            if file_matched_any
-                || (target_symbol_names.is_empty() && !target_files.contains(caller_rel))
-            {
-                naive_files.insert(caller_rel.clone());
-            }
         }
 
-        // Layer 5: Guardian Verifiers (unit tests + integration tests + affected verifier commands)
+        let prod_call_sites = prod_candidates.len() + barrel_reexports.len();
+        let test_call_sites = test_candidates.len();
+        let total_call_sites = prod_call_sites + test_call_sites;
+
+        let prod_file_set: BTreeSet<String> = prod_candidates
+            .iter()
+            .chain(barrel_reexports.iter())
+            .map(|c| c.file.clone())
+            .collect();
+        let test_file_set: BTreeSet<String> =
+            test_candidates.iter().map(|c| c.file.clone()).collect();
+        let mut all_caller_file_set = prod_file_set.clone();
+        all_caller_file_set.extend(test_file_set.iter().cloned());
+        let prod_caller_files = prod_file_set.len();
+        let test_caller_files = test_file_set.len();
+        let total_caller_files = all_caller_file_set.len();
+
+        // Build per-symbol `(X prod, Y test)` breakdown when multiple target symbols are sliced (e.g. file-level slice)
+        let mut per_sym_counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for cs in &prod_candidates {
+            per_sym_counts.entry(cs.callee.clone()).or_default().0 += 1;
+        }
+        for cs in &test_candidates {
+            per_sym_counts.entry(cs.callee.clone()).or_default().1 += 1;
+        }
+        let symbol_caller_counts: Vec<String> = if per_sym_counts.len() > 1 {
+            let mut entries: Vec<(String, usize, usize)> = per_sym_counts
+                .into_iter()
+                .map(|(k, (p, t))| (k, p, t))
+                .collect();
+            entries.sort_by(|a, b| {
+                b.1.cmp(&a.1)
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            entries
+                .into_iter()
+                .map(|(k, p, t)| format!("{k} ({p} prod, {t} test)"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // Identify function/method names in `target_files` so Pass 0 prioritizes function callers ahead of scalar constant reads!
+        let fn_like_targets: BTreeSet<String> = target_files
+            .iter()
+            .filter_map(|tf| self.files.get(tf))
+            .flat_map(|n| n.symbols.iter())
+            .filter(|s| {
+                matches!(
+                    s.kind,
+                    CausalSymbolKind::Function | CausalSymbolKind::Method
+                )
+            })
+            .map(|s| s.name.clone())
+            .collect();
+
+        let call_sites = select_ranked_call_sites(
+            prod_candidates,
+            barrel_reexports,
+            test_candidates,
+            &fn_like_targets,
+            caller_cap,
+            10,
+        );
+        for cs in &call_sites {
+            naive_files.insert(cs.file.clone());
+        }
+        let shown_files: BTreeSet<&str> = call_sites.iter().map(|c| c.file.as_str()).collect();
+        let unshown_prod_caller_files: Vec<String> = prod_file_set
+            .into_iter()
+            .filter(|f| !shown_files.contains(f.as_str()))
+            .collect();
+
+        // Layer 5: Concise Actionable Verifiers (<80 tokens; never a 240-file 3,500-token wall!)
         let seed_vec: Vec<String> = target_files.iter().cloned().collect();
         let affected = self.affected_verifiers(ws_root, &seed_vec);
         let mut verifiers = Vec::new();
 
-        // Also surface specific test functions inside target files or importer test files
-        for rel in target_files.iter().chain(importer_candidates.iter()) {
+        if let Some(primary_seed) = target_files.iter().next() {
+            let total_aff_units: usize = affected.iter().map(|v| v.target_unit_count()).sum();
+            let cmd = if target_files.len() == 1 {
+                format!("muninn verify {primary_seed}")
+            } else {
+                "muninn verify".to_string()
+            };
+            if total_aff_units > 0 {
+                verifiers.push(VerifierHint {
+                    id: format!("muninn.verify:{total_aff_units}_targets"),
+                    file: Some(primary_seed.clone()),
+                    symbol: None,
+                    line: None,
+                    command: cmd,
+                });
+            }
+        }
+
+        // Surface up to 2 direct test functions/files (prioritizing direct test importers of `target_files`!)
+        let mut direct_test_rels: Vec<String> = target_files
+            .iter()
+            .chain(importer_bindings.keys())
+            .filter(|rel| {
+                self.files
+                    .get(*rel)
+                    .is_some_and(|n| n.is_test_file || n.symbols.iter().any(|s| s.is_test))
+            })
+            .cloned()
+            .collect();
+        direct_test_rels.dedup();
+
+        for rel in &direct_test_rels {
             if verifiers.len() >= 4 {
                 break;
             }
             let Some(fnode) = self.files.get(rel) else {
                 continue;
             };
+            if fnode.is_test_file && is_js_ts_rel_path(rel) {
+                naive_files.insert(rel.clone());
+                let cmd = format!("muninn verify {rel}");
+                if !verifiers.iter().any(|v: &VerifierHint| v.command == cmd) {
+                    verifiers.push(VerifierHint {
+                        id: format!("test:{rel}"),
+                        file: Some(rel.clone()),
+                        symbol: None,
+                        line: Some(1),
+                        command: cmd,
+                    });
+                }
+                continue;
+            }
             for sym in &fnode.symbols {
                 if !sym.is_test {
                     continue;
@@ -1951,20 +2520,25 @@ impl CausalWorkspaceGraph {
                 }
             }
         }
-        for av in affected.iter().take(3) {
-            let cmd = format_verifier_command_display(av);
-            if !verifiers.iter().any(|v| v.command == cmd) {
-                verifiers.push(VerifierHint {
-                    id: av.id.clone(),
-                    file: None,
-                    symbol: None,
-                    line: None,
-                    command: cmd,
-                });
+
+        for av in &affected {
+            if verifiers.len() >= 5 {
+                break;
+            }
+            if let Some(cmd) = format_concise_verifier_hint(av, &direct_test_rels) {
+                if !verifiers.iter().any(|v| v.command == cmd) {
+                    verifiers.push(VerifierHint {
+                        id: av.id.clone(),
+                        file: None,
+                        symbol: None,
+                        line: None,
+                        command: cmd,
+                    });
+                }
             }
         }
 
-        // Calculate transparent, auditable naive full-file read cost across `naive_files`
+        // Calculate transparent, auditable naive full-file read cost ONLY across `naive_files` actually represented in this slice!
         let mut naive_bytes = 0usize;
         for nf in &naive_files {
             if let Some(fnode) = self.files.get(nf) {
@@ -1984,8 +2558,17 @@ impl CausalWorkspaceGraph {
             naive_full_read_tokens_est: naive_tokens,
             compression_ratio: 1.0,
             focal,
+            also_in_file,
             boundary_types,
             call_sites,
+            total_call_sites,
+            prod_call_sites,
+            test_call_sites,
+            total_caller_files,
+            prod_caller_files,
+            test_caller_files,
+            symbol_caller_counts,
+            unshown_prod_caller_files,
             coupled_twins: twins.iter().take(5).cloned().collect(),
             verifiers,
             antibodies: antibodies.iter().take(5).cloned().collect(),
@@ -2025,80 +2608,223 @@ impl CausalWorkspaceGraph {
         format!("muninn verify {rel}")
     }
 
-    fn resolve_query_targets(
+    fn resolve_query_targets_rich(
         &self,
+        ws_root: &Path,
         query: Option<&str>,
         dirty_files: &[String],
-    ) -> Vec<(String, usize)> {
+    ) -> ResolvedSliceQuery {
         let Some(raw_q) = query.map(str::trim).filter(|s| !s.is_empty()) else {
-            // Default to modified/top exported symbols in dirty files
+            // Dirty working tree: inspect `git diff -U0 HEAD` hunks to select the ACTUAL modified symbols!
+            let diff_ranges = read_git_diff_modified_ranges(ws_root, dirty_files);
             let mut hits = Vec::new();
-            for df in dirty_files.iter().take(3) {
+            for df in dirty_files.iter().take(5) {
                 let norm = df.replace('\\', "/");
-                if let Some(fnode) = self.files.get(&norm) {
+                let clean = norm.strip_prefix("./").unwrap_or(&norm);
+                let Some(fnode) = self.files.get(clean) else {
+                    continue;
+                };
+                if let Some(ranges) = diff_ranges.get(clean) {
+                    for &(rs, re) in ranges {
+                        for idx in find_innermost_overlapping_symbols(&fnode.symbols, rs, re) {
+                            let pair = (clean.to_string(), idx);
+                            if !hits.contains(&pair) {
+                                hits.push(pair);
+                                if hits.len() >= 5 {
+                                    return ResolvedSliceQuery {
+                                        targets: hits,
+                                        direct_file: None,
+                                        explicit_window: None,
+                                        rejected_missing_path: false,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                }
+                if !hits.iter().any(|(f, _)| f == clean) {
                     for (idx, sym) in fnode.symbols.iter().enumerate() {
-                        if !sym.is_test {
-                            hits.push((norm.clone(), idx));
-                            if hits.len() >= 3 {
-                                return hits;
+                        if !sym.is_test
+                            && (sym.kind != CausalSymbolKind::Const
+                                || sym.end_line > sym.start_line)
+                        {
+                            hits.push((clean.to_string(), idx));
+                            if hits.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                    if !hits.iter().any(|(f, _)| f == clean) {
+                        for (idx, sym) in fnode.symbols.iter().enumerate() {
+                            if !sym.is_test {
+                                hits.push((clean.to_string(), idx));
+                                break;
                             }
                         }
                     }
                 }
             }
-            return hits;
+            return ResolvedSliceQuery {
+                targets: hits,
+                direct_file: None,
+                explicit_window: None,
+                rejected_missing_path: false,
+            };
         };
 
-        // 1. Check `path::symbol` or `path:line` or exact `path`
         let norm_q = raw_q.replace('\\', "/");
-        if let Some((path_part, sym_part)) = norm_q.split_once("::") {
-            if let Some(rel) = self.match_file_suffix(path_part) {
+
+        // 1. Check `path::symbol` or `path::Owner::method` or `Owner::method`
+        if let Some((left_part, right_part)) = norm_q.split_once("::") {
+            if let Some(rel) = self.match_file_suffix(left_part) {
                 if let Some(fnode) = self.files.get(&rel) {
+                    let (owner_opt, sym_name) = right_part
+                        .split_once("::")
+                        .or_else(|| right_part.split_once('.'))
+                        .map_or((None, right_part), |(o, m)| (Some(o), m));
                     if let Some((idx, _)) = fnode
                         .symbols
                         .iter()
                         .enumerate()
-                        .find(|(_, s)| s.name == sym_part)
+                        .find(|(_, s)| {
+                            s.name == sym_name
+                                && owner_opt.is_none_or(|o| s.owner_type.as_deref() == Some(o))
+                        })
+                        .or_else(|| {
+                            fnode
+                                .symbols
+                                .iter()
+                                .enumerate()
+                                .find(|(_, s)| s.name == sym_name)
+                        })
                     {
-                        return vec![(rel, idx)];
+                        return ResolvedSliceQuery {
+                            targets: vec![(rel, idx)],
+                            direct_file: None,
+                            explicit_window: None,
+                            rejected_missing_path: false,
+                        };
                     }
                 }
-            }
-        }
-        if let Some((path_part, line_part)) = norm_q.rsplit_once(':') {
-            if let Ok(line_no) = line_part.parse::<usize>() {
-                if let Some(rel) = self.match_file_suffix(path_part) {
-                    if let Some(fnode) = self.files.get(&rel) {
-                        if let Some((idx, _)) = fnode
-                            .symbols
-                            .iter()
-                            .enumerate()
-                            .find(|(_, s)| line_no >= s.start_line && line_no <= s.end_line)
-                        {
-                            return vec![(rel, idx)];
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(rel) = self.match_file_suffix(&norm_q) {
-            if let Some(fnode) = self.files.get(&rel) {
-                let mut out: Vec<(String, usize)> = fnode
-                    .symbols
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.exported && !s.is_test)
-                    .take(3)
-                    .map(|(i, _)| (rel.clone(), i))
-                    .collect();
-                if out.is_empty() && !fnode.symbols.is_empty() {
-                    out.push((rel, 0));
-                }
-                return out;
+                return ResolvedSliceQuery {
+                    targets: Vec::new(),
+                    direct_file: None,
+                    explicit_window: None,
+                    rejected_missing_path: true,
+                };
+            } else if looks_like_file_path_query(left_part) {
+                return ResolvedSliceQuery {
+                    targets: Vec::new(),
+                    direct_file: None,
+                    explicit_window: None,
+                    rejected_missing_path: true,
+                };
             }
         }
 
-        // 2. Symbol / keyword scoring across workspace
+        // 2. Check `path:start-end`, `path:line:col`, `path:line`, `path#Lstart-Lend`, `path#Lline`
+        if let Some((path_part, start_ln, end_ln_opt)) = parse_file_line_spec(&norm_q) {
+            if let Some(rel) = self.match_file_suffix(path_part) {
+                if let Some(fnode) = self.files.get(&rel) {
+                    if let Some(end_ln) = end_ln_opt {
+                        let idxs =
+                            find_innermost_overlapping_symbols(&fnode.symbols, start_ln, end_ln);
+                        let targets = idxs.into_iter().map(|i| (rel.clone(), i)).collect();
+                        return ResolvedSliceQuery {
+                            targets,
+                            direct_file: None,
+                            explicit_window: Some((rel, start_ln, end_ln)),
+                            rejected_missing_path: false,
+                        };
+                    } else if let Some(idx) =
+                        find_innermost_symbol_at_line(&fnode.symbols, start_ln)
+                    {
+                        return ResolvedSliceQuery {
+                            targets: vec![(rel, idx)],
+                            direct_file: None,
+                            explicit_window: None,
+                            rejected_missing_path: false,
+                        };
+                    } else {
+                        return ResolvedSliceQuery {
+                            targets: Vec::new(),
+                            direct_file: None,
+                            explicit_window: Some((
+                                rel,
+                                start_ln.saturating_sub(6).max(1),
+                                start_ln + 14,
+                            )),
+                            rejected_missing_path: false,
+                        };
+                    }
+                }
+            } else if let Some((clean_file, _)) =
+                resolve_confined_workspace_file(ws_root, path_part)
+            {
+                let end_ln = end_ln_opt.unwrap_or(start_ln + 20);
+                return ResolvedSliceQuery {
+                    targets: Vec::new(),
+                    direct_file: None,
+                    explicit_window: Some((
+                        clean_file,
+                        start_ln
+                            .saturating_sub(if end_ln_opt.is_some() { 0 } else { 4 })
+                            .max(1),
+                        end_ln,
+                    )),
+                    rejected_missing_path: false,
+                };
+            } else if looks_like_file_path_query(path_part) {
+                return ResolvedSliceQuery {
+                    targets: Vec::new(),
+                    direct_file: None,
+                    explicit_window: None,
+                    rejected_missing_path: true,
+                };
+            }
+        }
+
+        // 3. Direct file query (`muninn slice src/shared/lib/sign-in-return.ts`)
+        if let Some(rel) = self.match_file_suffix(&norm_q) {
+            let targets: Vec<(String, usize)> = self
+                .files
+                .get(&rel)
+                .map(|fnode| {
+                    fnode
+                        .symbols
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| !s.is_test)
+                        .map(|(i, _)| (rel.clone(), i))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return ResolvedSliceQuery {
+                targets,
+                direct_file: Some(rel),
+                explicit_window: None,
+                rejected_missing_path: false,
+            };
+        }
+
+        // 4. Hallucination guard: if query clearly looks like a file path (`src/missing.ts`, `../secret.txt`),
+        // NEVER fall through to random workspace keyword matching!
+        if looks_like_file_path_query(&norm_q) {
+            let exists_non_ast = resolve_confined_workspace_file(ws_root, &norm_q).is_some();
+            return ResolvedSliceQuery {
+                targets: Vec::new(),
+                direct_file: None,
+                explicit_window: None,
+                rejected_missing_path: !exists_non_ast,
+            };
+        }
+
+        // 5. Symbol / `Owner::method` / `Owner.method` / keyword scoring across workspace
+        let owner_method_pair = norm_q
+            .split_once("::")
+            .or_else(|| norm_q.split_once('.'))
+            .filter(|(o, m)| !o.is_empty() && !m.is_empty() && !o.contains('/'));
+
         let terms: Vec<String> = raw_q
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .filter(|t| !t.is_empty())
@@ -2116,6 +2842,18 @@ impl CausalWorkspaceGraph {
             for (idx, sym) in fnode.symbols.iter().enumerate() {
                 let name_lower = sym.name.to_ascii_lowercase();
                 let mut score = 0i64;
+                if let Some((oq, mq)) = owner_method_pair {
+                    if sym.name == mq && sym.owner_type.as_deref() == Some(oq) {
+                        score += 1800;
+                    } else if sym.name.eq_ignore_ascii_case(mq)
+                        && sym
+                            .owner_type
+                            .as_deref()
+                            .is_some_and(|ot| ot.eq_ignore_ascii_case(oq))
+                    {
+                        score += 1500;
+                    }
+                }
                 if sym.name == raw_q {
                     score += 1000;
                 } else if name_lower == raw_lower {
@@ -2150,8 +2888,7 @@ impl CausalWorkspaceGraph {
                 .then_with(|| a.2.cmp(&b.2))
         });
 
-        // If top hit is an exact symbol match, take top 1-2; otherwise top 3
-        if scored.first().is_some_and(|s| s.0 >= 850) {
+        let targets = if scored.first().is_some_and(|s| s.0 >= 850) {
             let top_score = scored[0].0;
             scored
                 .into_iter()
@@ -2161,6 +2898,12 @@ impl CausalWorkspaceGraph {
                 .collect()
         } else {
             scored.into_iter().take(3).map(|(_, r, i)| (r, i)).collect()
+        };
+        ResolvedSliceQuery {
+            targets,
+            direct_file: None,
+            explicit_window: None,
+            rejected_missing_path: false,
         }
     }
 
@@ -2171,6 +2914,725 @@ impl CausalWorkspaceGraph {
         }
         let suffix = format!("/{trimmed}");
         self.files.keys().find(|k| k.ends_with(&suffix)).cloned()
+    }
+
+    fn lookup_boundary_type(
+        &self,
+        target_files: &BTreeSet<String>,
+        tname: &str,
+    ) -> Option<(String, &CausalSymbol)> {
+        // 1. Same-file non-exported or exported helper types (`interface Props`, `type Tier`)
+        for tf in target_files {
+            if let Some(fnode) = self.files.get(tf) {
+                if let Some(sym) = fnode
+                    .symbols
+                    .iter()
+                    .find(|s| s.name == tname && s.kind.is_type_like())
+                {
+                    return Some((tf.clone(), sym));
+                }
+            }
+        }
+        // 2. Imported types (including aliased `import type { Foo as MyFoo }`, barrel re-exports, and Go `"dir:pkg"`)
+        for tf in target_files {
+            let Some(fnode) = self.files.get(tf) else {
+                continue;
+            };
+            for imp in &fnode.imports {
+                let lookup_name = if imp.local_name == tname {
+                    if imp.exported_name == "*" || imp.exported_name == "default" {
+                        tname
+                    } else {
+                        imp.exported_name.as_str()
+                    }
+                } else if imp.exported_name == tname || imp.exported_name == "*" {
+                    tname
+                } else {
+                    continue;
+                };
+                if let Some(hit) =
+                    self.find_type_in_target_or_barrel(&imp.target_file, lookup_name, 0)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        // 3. Workspace-wide exported type fallback
+        self.files.iter().find_map(|(rel, fn_node)| {
+            fn_node
+                .symbols
+                .iter()
+                .find(|s| s.name == tname && s.kind.is_type_like() && s.exported)
+                .map(|s| (rel.clone(), s))
+        })
+    }
+
+    fn find_type_in_target_or_barrel<'a>(
+        &'a self,
+        target_file: &str,
+        lookup_name: &str,
+        depth: usize,
+    ) -> Option<(String, &'a CausalSymbol)> {
+        if depth > 2 {
+            return None;
+        }
+        if let Some(go_dir) = target_file.strip_prefix("dir:") {
+            let prefix = if go_dir.is_empty() {
+                String::new()
+            } else {
+                format!("{go_dir}/")
+            };
+            for (rel, fn_node) in &self.files {
+                let in_pkg = if prefix.is_empty() {
+                    !rel.contains('/')
+                } else {
+                    rel.starts_with(&prefix) && !rel[prefix.len()..].contains('/')
+                };
+                if in_pkg && rel.ends_with(".go") {
+                    if let Some(sym) = fn_node
+                        .symbols
+                        .iter()
+                        .find(|s| s.name == lookup_name && s.kind.is_type_like())
+                    {
+                        return Some((rel.clone(), sym));
+                    }
+                }
+            }
+            return None;
+        }
+        let fn_node = self.files.get(target_file)?;
+        // Prefer real struct/interface/enum/class/type definition over a 1-line `export type { Foo }` re-export!
+        if let Some(real_sym) = fn_node.symbols.iter().find(|s| {
+            s.name == lookup_name
+                && s.kind.is_type_like()
+                && !s.signature.starts_with("type ")
+                && !s.signature.contains(" as ")
+                || (s.name == lookup_name
+                    && s.kind.is_type_like()
+                    && !fn_node
+                        .imports
+                        .iter()
+                        .any(|i| i.local_name == lookup_name || i.exported_name == lookup_name))
+        }) {
+            return Some((target_file.to_string(), real_sym));
+        }
+        // Follow 1-2 barrel re-export hops (`export type { Foo } from './types'` or `export * from './types'`)
+        for imp in &fn_node.imports {
+            if imp.local_name == lookup_name
+                || imp.exported_name == lookup_name
+                || imp.exported_name == "*"
+            {
+                let next_name = if imp.local_name == lookup_name
+                    && imp.exported_name != "*"
+                    && imp.exported_name != "default"
+                {
+                    imp.exported_name.as_str()
+                } else {
+                    lookup_name
+                };
+                if let Some(hit) =
+                    self.find_type_in_target_or_barrel(&imp.target_file, next_name, depth + 1)
+                {
+                    return Some(hit);
+                }
+            }
+        }
+        fn_node
+            .symbols
+            .iter()
+            .find(|s| s.name == lookup_name && s.kind.is_type_like())
+            .map(|s| (target_file.to_string(), s))
+    }
+
+    /// Collect direct importers AND 1-2 hop barrel re-export importers, mapping each `caller_rel`
+    /// to the set of local bound identifier names referring to `target_symbols` (or `"owner:<alias>"` for owner/namespace qualifiers).
+    fn collect_importers_with_reexports(
+        &self,
+        target_files: &BTreeSet<String>,
+        target_symbols: &BTreeSet<String>,
+        target_owners: &BTreeSet<String>,
+        direct_file_query: Option<&str>,
+    ) -> BTreeMap<String, BTreeSet<String>> {
+        let mut bindings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // Queue items: `(provider_file, exported_symbols_available, hop_depth)`
+        let mut queue: VecDeque<(String, BTreeSet<String>, usize)> = VecDeque::new();
+
+        for tf in target_files {
+            let mut same_set = target_symbols.clone();
+            for ot in target_owners {
+                same_set.insert(format!("owner:{ot}"));
+            }
+            if same_set.is_empty() {
+                same_set.insert("*".to_string());
+            }
+            bindings
+                .entry(tf.clone())
+                .or_default()
+                .extend(same_set.iter().cloned());
+            queue.push_back((tf.clone(), target_symbols.clone(), 0));
+        }
+
+        let mut visited_barrels = BTreeSet::<String>::new();
+        while let Some((provider, avail_syms, depth)) = queue.pop_front() {
+            let mut imps_for_provider = BTreeSet::new();
+            if let Some(imps) = self.reverse_importers.get(&provider) {
+                imps_for_provider.extend(imps.iter().cloned());
+            }
+            let pkg_tag = format!("dir:{}", provider.rsplit_once('/').map_or("", |(d, _)| d));
+            if let Some(imps) = self.reverse_importers.get(&pkg_tag) {
+                imps_for_provider.extend(imps.iter().cloned());
+            }
+
+            for caller_rel in imps_for_provider {
+                let Some(cnode) = self.files.get(&caller_rel) else {
+                    continue;
+                };
+                let mut local_bound = BTreeSet::new();
+                let mut reexported_syms = BTreeSet::new();
+                let mut has_star_from_provider = false;
+
+                for imp in &cnode.imports {
+                    if imp.target_file != provider && imp.target_file != pkg_tag {
+                        continue;
+                    }
+                    if imp.local_name == "fetch" {
+                        local_bound.insert("fetch".to_string());
+                        continue;
+                    }
+                    if target_owners.contains(&imp.exported_name) {
+                        local_bound.insert(format!("owner:{}", imp.local_name));
+                        if cnode
+                            .symbols
+                            .iter()
+                            .any(|s| s.exported && s.name == imp.local_name)
+                        {
+                            reexported_syms.insert(imp.local_name.clone());
+                        }
+                        continue;
+                    }
+                    let matches_sym = avail_syms.is_empty()
+                        || imp.exported_name == "*"
+                        || imp.exported_name == "default"
+                        || avail_syms.contains(&imp.exported_name)
+                        || direct_file_query == Some(provider.as_str());
+                    if !matches_sym {
+                        continue;
+                    }
+                    if imp.local_name == "*" {
+                        has_star_from_provider = true;
+                        if avail_syms.is_empty() {
+                            local_bound.insert("*".to_string());
+                        } else {
+                            local_bound.extend(avail_syms.iter().cloned());
+                            reexported_syms.extend(avail_syms.iter().cloned());
+                        }
+                    } else if imp.exported_name == "*" {
+                        // Namespace / module import (`import * as ns`, Python `import pricing`, Go `import "pkg"`)
+                        local_bound.insert(format!("owner:{}", imp.local_name));
+                        local_bound.insert(imp.local_name.clone());
+                    } else {
+                        local_bound.insert(imp.local_name.clone());
+                        if cnode
+                            .symbols
+                            .iter()
+                            .any(|s| s.exported && s.name == imp.local_name)
+                        {
+                            reexported_syms.insert(imp.local_name.clone());
+                        }
+                    }
+                }
+
+                if !local_bound.is_empty() {
+                    bindings
+                        .entry(caller_rel.clone())
+                        .or_default()
+                        .extend(local_bound);
+                }
+
+                // Follow up to 2 barrel re-export hops (`index.ts`, `mod.rs`, `lib.rs`, `__init__.py`, or explicit re-exports)
+                if depth < 2
+                    && (has_star_from_provider || !reexported_syms.is_empty())
+                    && visited_barrels.insert(caller_rel.clone())
+                {
+                    let next_syms = if !reexported_syms.is_empty() {
+                        reexported_syms
+                    } else {
+                        avail_syms.clone()
+                    };
+                    queue.push_back((caller_rel, next_syms, depth + 1));
+                }
+            }
+        }
+
+        bindings
+    }
+}
+
+struct ResolvedSliceQuery {
+    targets: Vec<(String, usize)>,
+    direct_file: Option<String>,
+    explicit_window: Option<(String, usize, usize)>,
+    rejected_missing_path: bool,
+}
+
+struct GroupedSymbolSpan {
+    names: Vec<String>,
+    kind: CausalSymbolKind,
+    exported: bool,
+    start_line: usize,
+    end_line: usize,
+    ast_hash: String,
+}
+
+fn group_file_symbols_for_slice(symbols: &[CausalSymbol]) -> Vec<GroupedSymbolSpan> {
+    let mut groups: Vec<GroupedSymbolSpan> = Vec::new();
+    for s in symbols {
+        if s.is_test {
+            continue;
+        }
+        // Merge symbols sharing identical `(start_line, end_line)` (e.g. destructured `export const { a, b, c } = nav`)!
+        if let Some(existing) = groups
+            .iter_mut()
+            .find(|g| g.start_line == s.start_line && g.end_line == s.end_line)
+        {
+            if !existing.names.contains(&s.name) {
+                existing.names.push(s.name.clone());
+            }
+            existing.exported |= s.exported;
+            continue;
+        }
+        groups.push(GroupedSymbolSpan {
+            names: vec![s.name.clone()],
+            kind: s.kind,
+            exported: s.exported,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            ast_hash: s.ast_hash.clone(),
+        });
+    }
+    // Order substantive exported implementations & multi-line config tables ahead of 1-line scalar constants
+    groups.sort_by(|a, b| {
+        let rank = |g: &GroupedSymbolSpan| -> u8 {
+            let is_substantive = g.kind != CausalSymbolKind::Const || g.end_line > g.start_line;
+            match (g.exported, is_substantive) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            }
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+    groups
+}
+
+fn extract_top_import_block(
+    raw_src: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> Option<(usize, String)> {
+    let mut last_imp_line = 0usize;
+    let mut in_multiline_imp = false;
+    for (idx, line) in raw_src.lines().take(40).enumerate() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with('#')
+            || t.starts_with("/*")
+            || t.starts_with('*')
+        {
+            continue;
+        }
+        if in_multiline_imp {
+            last_imp_line = idx + 1;
+            if t.contains("from ") || t.ends_with(';') || t.ends_with(')') || t.ends_with('}') {
+                in_multiline_imp = false;
+            }
+            continue;
+        }
+        if t.starts_with("import ")
+            || t.starts_with("from ")
+            || t.starts_with("use ")
+            || t.starts_with("pub use ")
+            || t.starts_with("'use ")
+            || t.starts_with("\"use ")
+        {
+            last_imp_line = idx + 1;
+            if (t.contains('{') && !t.contains('}')) || (t.contains('(') && !t.contains(')')) {
+                in_multiline_imp = true;
+            }
+        } else if last_imp_line > 0 {
+            break;
+        }
+    }
+    if last_imp_line == 0 {
+        return None;
+    }
+    let capped_end = last_imp_line.min(max_lines);
+    let block = extract_numbered_lines(raw_src, 1, capped_end, max_chars);
+    (!block.is_empty()).then_some((capped_end, block))
+}
+
+fn estimate_line_range_chars(raw_src: &str, start_line: usize, end_line: usize) -> usize {
+    let lines: Vec<&str> = raw_src.lines().collect();
+    if lines.is_empty() || start_line == 0 {
+        return 0;
+    }
+    let s = start_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let e = end_line.min(lines.len()).max(s + 1);
+    lines[s..e].iter().map(|l| l.len() + 12).sum()
+}
+
+fn slice_raw_lines(raw_src: &str, start_line: usize, end_line: usize) -> String {
+    let lines: Vec<&str> = raw_src.lines().collect();
+    if lines.is_empty() || start_line == 0 {
+        return String::new();
+    }
+    let s = start_line
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let e = end_line.min(lines.len()).max(s + 1);
+    lines[s..e].join("\n")
+}
+
+fn contains_word_ident(haystack: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.len() > bytes.len() {
+        return false;
+    }
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut pos = 0usize;
+    while let Some(rel_idx) = haystack[pos..].find(ident) {
+        let abs_idx = pos + rel_idx;
+        let before_ok = abs_idx == 0 || !is_ident_byte(bytes[abs_idx - 1]);
+        let after_idx = abs_idx + needle.len();
+        let after_ok = after_idx >= bytes.len() || !is_ident_byte(bytes[after_idx]);
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = abs_idx + needle.len();
+    }
+    false
+}
+
+fn parse_file_line_spec(norm_q: &str) -> Option<(&str, usize, Option<usize>)> {
+    // 1. GitHub-style `path#L120-L160` or `path#L120`
+    if let Some((path_part, frag)) = norm_q.rsplit_once('#') {
+        let clean = frag.trim_start_matches('L').trim_start_matches('l');
+        if let Some((s_str, e_str)) = clean.split_once('-') {
+            let e_clean = e_str.trim_start_matches('L').trim_start_matches('l');
+            if let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_clean.parse::<usize>()) {
+                if s > 0 {
+                    return Some((path_part, s, Some(e.max(s))));
+                }
+            }
+        } else if let Ok(s) = clean.parse::<usize>() {
+            if s > 0 {
+                return Some((path_part, s, None));
+            }
+        }
+    }
+    // 2. `path:start-end`, `path:line:col`, or `path:line`
+    let mut parts = norm_q.rsplitn(3, ':');
+    let last = parts.next()?;
+    let mid = parts.next()?;
+    if let Some(first_path) = parts.next() {
+        // `path:line:col` (provided `first_path` is not empty / single Windows drive letter handled)
+        if !first_path.is_empty() {
+            if let (Ok(line_no), Ok(_col_no)) = (mid.parse::<usize>(), last.parse::<usize>()) {
+                if line_no > 0 {
+                    return Some((first_path, line_no, None));
+                }
+            }
+        }
+    }
+    // Re-split once from right for `path:start-end` or `path:line`
+    let (path_part, spec) = norm_q.rsplit_once(':')?;
+    if path_part.is_empty() || path_part.ends_with(':') {
+        return None;
+    }
+    if let Some((s_str, e_str)) = spec.split_once('-') {
+        if let (Ok(s), Ok(e)) = (s_str.trim().parse::<usize>(), e_str.trim().parse::<usize>()) {
+            if s > 0 {
+                return Some((path_part, s, Some(e.max(s))));
+            }
+        }
+    } else if let Ok(s) = spec.trim().parse::<usize>() {
+        if s > 0 {
+            return Some((path_part, s, None));
+        }
+    }
+    None
+}
+
+pub fn looks_like_file_path_query(q: &str) -> bool {
+    let base = q.split([':', '#']).next().unwrap_or(q).trim();
+    if base.contains('/') || base.contains('\\') || base.starts_with("..") || base.starts_with("./")
+    {
+        return true;
+    }
+    if let Some((_, ext)) = base.rsplit_once('.') {
+        return matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "rs" | "ts"
+                | "tsx"
+                | "mts"
+                | "cts"
+                | "js"
+                | "jsx"
+                | "mjs"
+                | "cjs"
+                | "py"
+                | "go"
+                | "vue"
+                | "svelte"
+                | "astro"
+                | "toml"
+                | "json"
+                | "yaml"
+                | "yml"
+                | "md"
+                | "txt"
+                | "sql"
+                | "css"
+                | "html"
+        );
+    }
+    false
+}
+
+fn find_innermost_symbol_at_line(symbols: &[CausalSymbol], line_no: usize) -> Option<usize> {
+    symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| line_no >= s.start_line && line_no <= s.end_line)
+        .min_by_key(|(_, s)| s.end_line.saturating_sub(s.start_line))
+        .map(|(idx, _)| idx)
+}
+
+fn find_innermost_overlapping_symbols(
+    symbols: &[CausalSymbol],
+    range_start: usize,
+    range_end: usize,
+) -> Vec<usize> {
+    let overlapping: Vec<(usize, &CausalSymbol)> = symbols
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| !s.is_test && s.end_line >= range_start && s.start_line <= range_end)
+        .collect();
+    let mut out = Vec::new();
+    for &(idx, s) in &overlapping {
+        let has_smaller_child = overlapping.iter().any(|&(other_idx, other)| {
+            other_idx != idx
+                && other.start_line >= s.start_line
+                && other.end_line <= s.end_line
+                && (other.end_line - other.start_line) < (s.end_line - s.start_line)
+        });
+        if !has_smaller_child {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn enclosing_symbol_at_line(symbols: &[CausalSymbol], line_no: usize) -> Option<String> {
+    find_innermost_symbol_at_line(symbols, line_no).map(|idx| symbols[idx].name.clone())
+}
+
+fn read_git_diff_modified_ranges(
+    ws_root: &Path,
+    dirty_files: &[String],
+) -> HashMap<String, Vec<(usize, usize)>> {
+    let mut map: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    if dirty_files.is_empty() {
+        return map;
+    }
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(ws_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["diff", "--no-ext-diff", "-U0", "HEAD", "--"]);
+    for df in dirty_files.iter().take(8) {
+        cmd.arg(df);
+    }
+    let Ok(out) = cmd.output() else {
+        return map;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    static HUNK_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@").unwrap());
+    let mut cur_file: Option<String> = None;
+    for line in text.lines() {
+        if let Some(plus_path) = line.strip_prefix("+++ b/") {
+            cur_file = Some(plus_path.trim().to_string());
+        } else if line.starts_with("@@ ") {
+            if let (Some(ref cf), Some(cap)) = (&cur_file, HUNK_RE.captures(line)) {
+                if let Ok(start) = cap[1].parse::<usize>() {
+                    let count = cap
+                        .get(2)
+                        .and_then(|m| m.as_str().parse::<usize>().ok())
+                        .unwrap_or(1);
+                    let s = start.max(1);
+                    let e = s + count.saturating_sub(1);
+                    map.entry(cf.clone()).or_default().push((s, e));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn select_ranked_call_sites(
+    mut prod: Vec<CallerSiteSnippet>,
+    barrels: Vec<CallerSiteSnippet>,
+    tests: Vec<CallerSiteSnippet>,
+    fn_like_targets: &BTreeSet<String>,
+    caller_cap: usize,
+    max_items: usize,
+) -> Vec<CallerSiteSnippet> {
+    let mut out = Vec::new();
+    let mut used_chars = 0usize;
+    let mut seen_file_line = BTreeSet::<(String, usize)>::new();
+    let mut seen_prod_files = BTreeSet::<String>::new();
+    let mut seen_callees = BTreeSet::<String>::new();
+
+    // Order `prod` so function/method exports precede scalar constant reads during per-symbol Pass 0!
+    prod.sort_by_key(|cs| {
+        if fn_like_targets.contains(&cs.callee) {
+            0u8
+        } else {
+            1u8
+        }
+    });
+
+    // Pass 0: Guarantee at least 1 production call site for EACH distinct exported symbol (`cs.callee`)!
+    let mut after_pass0 = Vec::new();
+    for cs in prod {
+        if seen_callees.insert(cs.callee.clone()) {
+            if out.len() < max_items
+                && (used_chars + cs.excerpt.len() <= caller_cap || out.is_empty())
+                && seen_file_line.insert((cs.file.clone(), cs.line))
+            {
+                seen_prod_files.insert(cs.file.clone());
+                used_chars += cs.excerpt.len();
+                out.push(cs);
+            }
+        } else {
+            after_pass0.push(cs);
+        }
+    }
+
+    // Pass 1: 1st production call site from each remaining distinct production file (cross-file breadth!)
+    let mut deferred_prod = Vec::new();
+    for cs in after_pass0 {
+        if seen_prod_files.insert(cs.file.clone()) {
+            if out.len() < max_items
+                && (used_chars + cs.excerpt.len() <= caller_cap || out.is_empty())
+                && seen_file_line.insert((cs.file.clone(), cs.line))
+            {
+                used_chars += cs.excerpt.len();
+                out.push(cs);
+            }
+        } else {
+            deferred_prod.push(cs);
+        }
+    }
+    // Pass 2: Remaining production call sites
+    for cs in deferred_prod {
+        if out.len() >= max_items || used_chars + cs.excerpt.len() > caller_cap {
+            break;
+        }
+        if seen_file_line.insert((cs.file.clone(), cs.line)) {
+            used_chars += cs.excerpt.len();
+            out.push(cs);
+        }
+    }
+    // Pass 3: Barrel re-exports (`export * from './env'`)
+    for cs in barrels {
+        if out.len() >= max_items || used_chars + cs.excerpt.len() > caller_cap {
+            break;
+        }
+        if seen_file_line.insert((cs.file.clone(), cs.line)) {
+            used_chars += cs.excerpt.len();
+            out.push(cs);
+        }
+    }
+    // Pass 4: Representative test call sites (at most 2 if prod callers exist, otherwise up to max_items; 1 per test file first!)
+    let test_cap_items = if out.is_empty() {
+        max_items
+    } else {
+        (out.len() + 2).min(max_items)
+    };
+    let mut seen_test_files = BTreeSet::<String>::new();
+    for cs in tests {
+        if out.len() >= test_cap_items || used_chars + cs.excerpt.len() > caller_cap {
+            break;
+        }
+        if seen_test_files.insert(cs.file.clone())
+            && seen_file_line.insert((cs.file.clone(), cs.line))
+        {
+            used_chars += cs.excerpt.len();
+            out.push(cs);
+        }
+    }
+    out
+}
+
+fn format_concise_verifier_hint(
+    av: &AffectedVerifier,
+    direct_test_rels: &[String],
+) -> Option<String> {
+    if matches!(
+        av.kind,
+        VerifierKind::NodeTestFiles | VerifierKind::PytestFiles | VerifierKind::GoPackages
+    ) {
+        let targets = av.display_target_labels();
+        if targets.len() > 3 {
+            // Do NOT dump a 240-file `node --import tsx --test ...` command wall!
+            // If we have 1-2 direct test files for this module, emit a surgical single-file runner command;
+            // `muninn verify <file>` is already listed first to run all transitive affected targets!
+            let matching_direct: Vec<&String> = direct_test_rels
+                .iter()
+                .filter(|d| targets.iter().any(|t| t == *d))
+                .take(2)
+                .collect();
+            if matching_direct.is_empty() {
+                return None;
+            }
+            if av.kind == VerifierKind::NodeTestFiles {
+                let prefix_flags: Vec<&str> = av
+                    .args
+                    .iter()
+                    .take_while(|a| a.starts_with('-') || *a == "tsx" || a.contains("tsx"))
+                    .map(String::as_str)
+                    .collect();
+                let files_str = matching_direct
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Some(format!(
+                    "{} {} {}",
+                    av.program,
+                    prefix_flags.join(" "),
+                    files_str
+                ));
+            }
+            return None;
+        }
+    }
+    let full = format_verifier_command_display(av);
+    if full.len() > 180 {
+        None
+    } else {
+        Some(full)
     }
 }
 
@@ -2206,6 +3668,20 @@ pub fn format_causal_slice_human(rep: &CausalSliceReport) -> String {
             ));
             out.push(f.code.clone());
         }
+        if !rep.also_in_file.is_empty() {
+            let preview: Vec<&str> = rep
+                .also_in_file
+                .iter()
+                .map(String::as_str)
+                .take(8)
+                .collect();
+            let extra = if rep.also_in_file.len() > 8 {
+                format!(" (+{} more)", rep.also_in_file.len() - 8)
+            } else {
+                String::new()
+            };
+            out.push(format!("  • Also in file: {}{extra}", preview.join(", ")));
+        }
     }
 
     if !rep.boundary_types.is_empty() {
@@ -2220,14 +3696,57 @@ pub fn format_causal_slice_human(rep: &CausalSliceReport) -> String {
     }
 
     if !rep.call_sites.is_empty() {
-        out.push("\n[4/5 Proven Call Sites]".to_string());
+        let count_hdr = if rep.total_call_sites > 0 {
+            format!(
+                "\n[4/5 Proven Call Sites · {} sites across {} files ({} prod in {} files, {} test in {} files) — showing {}]",
+                rep.total_call_sites,
+                rep.total_caller_files,
+                rep.prod_call_sites,
+                rep.prod_caller_files,
+                rep.test_call_sites,
+                rep.test_caller_files,
+                rep.call_sites.len()
+            )
+        } else {
+            "\n[4/5 Proven Call Sites]".to_string()
+        };
+        out.push(count_hdr);
+        if !rep.symbol_caller_counts.is_empty() {
+            out.push(format!(
+                "  • By export: {}",
+                rep.symbol_caller_counts.join(", ")
+            ));
+        }
         for cs in &rep.call_sites {
             let caller = cs.caller_symbol.as_deref().unwrap_or("<top>");
+            let verb = if cs.callee == "re-export" {
+                "re-exports module".to_string()
+            } else {
+                format!("uses `{}`", cs.callee)
+            };
             out.push(format!(
-                "  {}:{} in `{caller}` -> calls `{}`:",
-                cs.file, cs.line, cs.callee
+                "  {}:{} in `{caller}` -> {verb}:",
+                cs.file, cs.line
             ));
             out.push(cs.excerpt.clone());
+        }
+        if !rep.unshown_prod_caller_files.is_empty() {
+            let preview: Vec<&str> = rep
+                .unshown_prod_caller_files
+                .iter()
+                .map(String::as_str)
+                .take(8)
+                .collect();
+            let more = if rep.unshown_prod_caller_files.len() > 8 {
+                format!(" (+{} more)", rep.unshown_prod_caller_files.len() - 8)
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "  • +{} more prod caller file(s): {}{more}",
+                rep.unshown_prod_caller_files.len(),
+                preview.join(", ")
+            ));
         }
     }
 
@@ -2264,17 +3783,17 @@ fn extract_numbered_lines(
     let mut buf = String::new();
     for (idx, line) in lines[s..e].iter().enumerate() {
         let formatted = format!("    {:>4} | {}\n", s + idx + 1, line);
-        if buf.len() + formatted.len() > max_chars && !buf.is_empty() {
-            if e > s + idx + 1 {
-                let tail_line = format!(
-                    "    {:>4} | ... ({} lines elided) ...\n    {:>4} | {}",
-                    s + idx + 1,
-                    e - (s + idx + 1),
-                    e,
-                    lines[e - 1]
-                );
-                buf.push_str(&tail_line);
-            }
+        let remaining_lines = e - (s + idx);
+        // Never elide 1-3 trailing lines when the elision banner itself costs ~60 chars and breaks `edit_file`!
+        if buf.len() + formatted.len() > max_chars && !buf.is_empty() && remaining_lines > 3 {
+            let tail_line = format!(
+                "    {:>4} | ... ({} lines elided) ...\n    {:>4} | {}",
+                s + idx + 1,
+                e - (s + idx + 1),
+                e,
+                lines[e - 1]
+            );
+            buf.push_str(&tail_line);
             break;
         }
         buf.push_str(&formatted);
@@ -2283,6 +3802,55 @@ fn extract_numbered_lines(
         buf.pop();
     }
     buf
+}
+
+/// Center excerpt strictly around `call_line`, NEVER eliding `call_line` itself!
+fn extract_call_site_excerpt(src: &str, call_line: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = src.lines().collect();
+    if lines.is_empty() || call_line == 0 {
+        return String::new();
+    }
+    let target_idx = call_line.saturating_sub(1).min(lines.len() - 1);
+    let fmt_line = |i: usize| -> String {
+        let raw = lines[i];
+        let capped = if raw.len() > 220 {
+            let mut cut = 220;
+            while cut > 0 && !raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}...", &raw[..cut])
+        } else {
+            raw.to_string()
+        };
+        format!("    {:>4} | {}", i + 1, capped)
+    };
+
+    let mut chosen = Vec::new();
+    // 1 line above if short enough
+    if target_idx > 0 {
+        let prev = fmt_line(target_idx - 1);
+        if prev.len() <= max_chars / 3 {
+            chosen.push(prev);
+        }
+    }
+    // Always include `call_line` itself!
+    chosen.push(fmt_line(target_idx));
+    let mut used: usize = chosen.iter().map(|s| s.len() + 1).sum();
+
+    // Include up to 3 lines below so multi-line arguments / JSX props / return values are completely visible!
+    for offset in 1..=3 {
+        let next_idx = target_idx + offset;
+        if next_idx >= lines.len() {
+            break;
+        }
+        let nxt = fmt_line(next_idx);
+        if used + nxt.len() > max_chars {
+            break;
+        }
+        used += nxt.len() + 1;
+        chosen.push(nxt);
+    }
+    chosen.join("\n")
 }
 
 fn rust_parent_module_candidates(rel: &str) -> Vec<String> {
@@ -2394,6 +3962,36 @@ fn collect_cargo_manifests(cur: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
+pub fn resolve_confined_workspace_dir(
+    ws_root: &Path,
+    candidate: &str,
+) -> Option<(String, PathBuf)> {
+    let trimmed = candidate.trim().trim_start_matches("./").replace('\\', "/");
+    if trimmed == "." || trimmed.is_empty() {
+        let canon_root = fs::canonicalize(ws_root).ok()?;
+        return Some((String::new(), canon_root));
+    }
+    if trimmed.starts_with('/') || trimmed.contains("..") || trimmed.contains(':') {
+        return None;
+    }
+    let canon_root = fs::canonicalize(ws_root).ok()?;
+    let joined = ws_root.join(&trimmed);
+    let meta = fs::symlink_metadata(&joined).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let canon_dir = fs::canonicalize(&joined).ok()?;
+    if !canon_dir.starts_with(&canon_root) {
+        return None;
+    }
+    let rel = canon_dir
+        .strip_prefix(&canon_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    Some((rel, canon_dir))
+}
+
 pub fn resolve_confined_workspace_file(
     ws_root: &Path,
     candidate: &str,
@@ -2499,7 +4097,7 @@ fn walk_workspace_sources(
             if BuiltinLang::from_path(&p).is_some() {
                 if let Ok(meta) = entry.metadata() {
                     let (mtime, size) = file_mtime_and_size(&meta);
-                    if size <= 350 * 1024 {
+                    if size <= 2 * 1024 * 1024 {
                         let rel = p
                             .strip_prefix(base)
                             .unwrap_or(&p)
@@ -2513,26 +4111,91 @@ fn walk_workspace_sources(
     }
 }
 
-fn find_symbol_usage_line(raw: &str, symbol: &str) -> Option<usize> {
+fn find_symbol_value_usage_lines(raw: &str, symbol: &str, max_hits: usize) -> Vec<usize> {
     if symbol.is_empty() || symbol == "*" {
-        return None;
+        return Vec::new();
     }
-    let mut import_fallback = None;
+    let mut hits = Vec::new();
+    let mut in_import_stmt = false;
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("//") || trimmed.starts_with('#') || !line.contains(symbol) {
+        if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
             continue;
         }
-        let line_no = idx + 1;
-        if trimmed.starts_with("import ") || trimmed.starts_with("from ") {
-            if import_fallback.is_none() {
-                import_fallback = Some(line_no);
+        if in_import_stmt {
+            if trimmed.contains("from ") || trimmed.ends_with(';') || trimmed.ends_with(')') {
+                in_import_stmt = false;
             }
+            continue;
+        }
+        if trimmed.starts_with("import ")
+            || trimmed.starts_with("from ")
+            || (trimmed.starts_with("export ") && trimmed.contains(" from "))
+            || trimmed.starts_with("use ")
+            || trimmed.starts_with("pub use ")
+        {
+            if (trimmed.contains('{') && !trimmed.contains('}'))
+                || (trimmed.contains('(') && !trimmed.contains(')'))
+            {
+                in_import_stmt = true;
+            }
+            continue;
+        }
+        let matched = if symbol.starts_with('/') {
+            line.contains(symbol)
         } else {
-            return Some(line_no);
+            contains_word_ident(line, symbol)
+        };
+        if matched {
+            hits.push(idx + 1);
+            if hits.len() >= max_hits {
+                break;
+            }
         }
     }
-    import_fallback
+    hits
+}
+
+fn find_reexport_line(raw: &str) -> Option<usize> {
+    for (idx, line) in raw.lines().enumerate() {
+        let t = line.trim();
+        if (t.starts_with("export ") && (t.contains(" from ") || t.starts_with("export *")))
+            || t.starts_with("pub use ")
+        {
+            return Some(idx + 1);
+        }
+    }
+    None
+}
+
+fn resolve_implicit_api_route_file(ws_root: &Path, api_path: &str) -> Option<String> {
+    let clean = api_path.trim_matches('/');
+    if clean.is_empty() || clean.contains("..") {
+        return None;
+    }
+    const ROUTE_CANDIDATES: &[(&str, &str)] = &[
+        ("src/app", "/route.ts"),
+        ("src/app", "/route.tsx"),
+        ("src/app", "/route.js"),
+        ("app", "/route.ts"),
+        ("app", "/route.tsx"),
+        ("app", "/route.js"),
+        ("src/pages", ".ts"),
+        ("src/pages", ".tsx"),
+        ("src/pages", ".js"),
+        ("pages", ".ts"),
+        ("pages", ".tsx"),
+        ("pages", ".js"),
+        ("functions", ".ts"),
+        ("functions", ".js"),
+    ];
+    for &(prefix, suffix) in ROUTE_CANDIDATES {
+        let rel = format!("{prefix}/{clean}{suffix}");
+        if resolve_confined_workspace_file(ws_root, &rel).is_some() {
+            return Some(rel);
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2597,6 +4260,7 @@ fn parse_causal_file(
                 false,
                 false,
                 None,
+                None,
                 &mut symbols,
                 &mut call_sites,
             );
@@ -2626,6 +4290,7 @@ fn collect_symbols_and_calls(
     parent_exported: bool,
     prev_sibling_test_attr: bool,
     enclosing_symbol: Option<&str>,
+    enclosing_owner: Option<&str>,
     symbols: &mut Vec<CausalSymbol>,
     call_sites: &mut Vec<CausalCallSite>,
 ) {
@@ -2639,23 +4304,68 @@ fn collect_symbols_and_calls(
         && (0..node.child_count())
             .filter_map(|i| node.child(i))
             .any(|c| c.kind() == "visibility_modifier");
-    let is_py_top =
-        lang == BuiltinLang::Python && node.parent().is_some_and(|p| p.kind() == "module");
+    let is_py_top = lang == BuiltinLang::Python
+        && node.parent().is_some_and(|p| {
+            p.kind() == "module"
+                || (p.kind() == "decorated_definition"
+                    && p.parent().is_some_and(|gp| gp.kind() == "module"))
+        });
     let is_go_top = lang == BuiltinLang::Go
         && matches!(
             kind,
             "function_declaration" | "method_declaration" | "type_declaration"
         );
     let exported = parent_exported || is_ts_export || is_rust_pub || is_py_top || is_go_top;
-    // Propagate `export const foo = () => ...` through `lexical_declaration` / `variable_declaration`!
+    // Propagate export through TS `lexical_declaration` / `variable_declaration`, Go `type_declaration -> type_spec`, and Python `decorated_definition`!
     let propagate_export_to_children = is_ts_export
-        || (parent_exported && matches!(kind, "lexical_declaration" | "variable_declaration"));
+        || (parent_exported
+            && matches!(
+                kind,
+                "lexical_declaration"
+                    | "variable_declaration"
+                    | "type_declaration"
+                    | "decorated_definition"
+            ))
+        || (lang == BuiltinLang::Go && kind == "type_declaration");
+
+    let mut next_owner = enclosing_owner.map(str::to_string);
+    if kind == "impl_item" && lang == BuiltinLang::Rust {
+        if let Some(ty_node) = node.child_by_field_name("type") {
+            if let Ok(ty_txt) = ty_node.utf8_text(src) {
+                let base_ty = ty_txt
+                    .split(['<', ' '])
+                    .next()
+                    .unwrap_or(ty_txt)
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or(ty_txt)
+                    .trim();
+                if !base_ty.is_empty() {
+                    next_owner = Some(base_ty.to_string());
+                }
+            }
+        }
+    }
 
     let sym_kind_opt = classify_symbol_node_with_context(node, kind, lang, exported);
     let mut next_enclosing = enclosing_symbol.map(str::to_string);
 
     if let Some(mut sym_kind) = sym_kind_opt {
         if let Some(sym_name) = extract_symbol_name(node, src, lang) {
+            if lang == BuiltinLang::Rust
+                && sym_kind == CausalSymbolKind::Function
+                && enclosing_owner.is_some()
+            {
+                sym_kind = CausalSymbolKind::Method;
+            }
+            let sym_owner = if lang == BuiltinLang::Go && kind == "method_declaration" {
+                extract_go_receiver_type(node, src).or_else(|| enclosing_owner.map(str::to_string))
+            } else if matches!(sym_kind, CausalSymbolKind::Method) {
+                enclosing_owner.map(str::to_string)
+            } else {
+                None
+            };
+
             let is_test = prev_sibling_test_attr
                 || (lang == BuiltinLang::Python && sym_name.starts_with("test_"))
                 || (lang == BuiltinLang::Go && sym_name.starts_with("Test"));
@@ -2669,13 +4379,32 @@ fn collect_symbols_and_calls(
                     .is_some_and(|c| c.is_ascii_uppercase());
             let effective_exported = exported && go_exported && !is_test;
 
-            let start_line = node.start_position().row + 1;
-            let end_line = node.end_position().row + 1;
-            let raw_node_txt = node.utf8_text(src).unwrap_or("");
+            // Include immediately preceding `@decorator` lines for Python `decorated_definition`
+            let span_node = if lang == BuiltinLang::Python {
+                node.parent()
+                    .filter(|p| p.kind() == "decorated_definition")
+                    .unwrap_or(node)
+            } else {
+                node
+            };
+            let start_line = span_node.start_position().row + 1;
+            let end_line = span_node.end_position().row + 1;
+            let raw_node_txt = span_node.utf8_text(src).unwrap_or("");
             let signature = extract_signature_header(raw_node_txt);
-            let type_refs = extract_capitalized_types(&signature, &sym_name);
+            let mut ast_types = BTreeSet::new();
+            collect_ast_type_refs(node, src, &sym_name, &mut ast_types);
+            for sig_ty in extract_capitalized_types(&signature, &sym_name) {
+                ast_types.insert(sig_ty);
+            }
             let mut inner_callees = BTreeSet::new();
             collect_inner_callees(node, src, &mut inner_callees);
+
+            if matches!(
+                sym_kind,
+                CausalSymbolKind::Class | CausalSymbolKind::Trait | CausalSymbolKind::Interface
+            ) {
+                next_owner = Some(sym_name.clone());
+            }
 
             symbols.push(CausalSymbol {
                 name: sym_name.clone(),
@@ -2686,7 +4415,8 @@ fn collect_symbols_and_calls(
                 end_line,
                 signature,
                 ast_hash: short_ast_hash(raw_node_txt),
-                type_refs,
+                owner_type: sym_owner,
+                type_refs: ast_types.into_iter().collect(),
                 callees: inner_callees.into_iter().collect(),
             });
             next_enclosing = Some(sym_name);
@@ -2694,7 +4424,7 @@ fn collect_symbols_and_calls(
     }
 
     // Top-level JS/TS destructured exports (`export const { Link, useRouter, redirect } = navigation;`)
-    // and barrel re-exports (`export { Link, foo as bar } from './mod'`)!
+    // and barrel re-exports (`export { Link, foo as bar } from './mod'` / `export type { Foo }`)!
     if matches!(
         lang,
         BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::JavaScript | BuiltinLang::WebSfc
@@ -2727,6 +4457,7 @@ fn collect_symbols_and_calls(
                                     end_line,
                                     signature: signature.clone(),
                                     ast_hash: short_ast_hash(raw_node_txt),
+                                    owner_type: None,
                                     type_refs: extract_capitalized_types(&signature, &bname),
                                     callees: callees_vec.clone(),
                                 });
@@ -2736,6 +4467,13 @@ fn collect_symbols_and_calls(
                 }
             }
         } else if kind == "export_specifier" {
+            let raw_spec_txt = node.utf8_text(src).unwrap_or("").trim();
+            let parent_is_type_export = node
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|gp| gp.utf8_text(src).ok())
+                .is_some_and(|t| t.trim_start().starts_with("export type"));
+            let is_type_reexport = parent_is_type_export || raw_spec_txt.starts_with("type ");
             let orig_clean = node
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(src).ok())
@@ -2760,13 +4498,18 @@ fn collect_symbols_and_calls(
                             let raw_txt = node.utf8_text(src).unwrap_or(clean);
                             symbols.push(CausalSymbol {
                                 name: clean.to_string(),
-                                kind: CausalSymbolKind::Const,
+                                kind: if is_type_reexport {
+                                    CausalSymbolKind::Type
+                                } else {
+                                    CausalSymbolKind::Const
+                                },
                                 exported: true,
                                 is_test: false,
                                 start_line: line,
                                 end_line: node.end_position().row + 1,
                                 signature: extract_signature_header(raw_txt),
                                 ast_hash: short_ast_hash(raw_txt),
+                                owner_type: None,
                                 type_refs: Vec::new(),
                                 callees: Vec::new(),
                             });
@@ -2881,7 +4624,7 @@ fn collect_symbols_and_calls(
         let ck = child.kind();
         if lang == BuiltinLang::Rust && ck == "attribute_item" {
             let attr_txt = child.utf8_text(src).unwrap_or("");
-            if attr_txt.contains("test") {
+            if is_rust_test_attribute(attr_txt) {
                 pending_test_attr = true;
             }
             continue;
@@ -2893,6 +4636,7 @@ fn collect_symbols_and_calls(
             propagate_export_to_children,
             pending_test_attr,
             next_enclosing.as_deref(),
+            next_owner.as_deref(),
             symbols,
             call_sites,
         );
@@ -2900,6 +4644,30 @@ fn collect_symbols_and_calls(
             pending_test_attr = false;
         }
     }
+}
+
+fn is_rust_test_attribute(attr_txt: &str) -> bool {
+    let compact: String = attr_txt.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.contains("cfg(not(test") || compact.starts_with("#[cfg(") {
+        return false;
+    }
+    compact == "#[test]"
+        || compact.starts_with("#[test(")
+        || compact.contains("::test]")
+        || compact.contains("::test(")
+        || compact.starts_with("#[rstest")
+}
+
+fn extract_go_receiver_type(node: Node<'_>, src: &[u8]) -> Option<String> {
+    let recv = node.child_by_field_name("receiver")?;
+    let txt = recv.utf8_text(src).ok()?;
+    static GO_RECV_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\*?\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\)").unwrap()
+    });
+    GO_RECV_RE
+        .captures(txt)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
 }
 
 fn is_valid_js_ident(s: &str) -> bool {
@@ -3075,34 +4843,176 @@ fn extract_symbol_name(node: Node<'_>, src: &[u8], _lang: BuiltinLang) -> Option
 }
 
 fn extract_signature_header(raw_node_txt: &str) -> String {
-    let head = raw_node_txt
-        .split('{')
-        .next()
-        .unwrap_or(raw_node_txt)
+    // Only split at `{` when outside `(...)` and `<...>` so TS destructured parameters
+    // (`function Page({ params }: PageProps): Promise<PageOut> {`) keep their parameter & return types!
+    let mut end_byte = raw_node_txt.len();
+    let mut paren_depth = 0usize;
+    for (idx, ch) in raw_node_txt.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' if paren_depth == 0 => {
+                end_byte = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let head = raw_node_txt[..end_byte]
         .lines()
-        .take(12)
+        .take(14)
         .collect::<Vec<_>>()
         .join(" ");
     let collapsed = head.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() > 240 {
-        collapsed.chars().take(240).collect()
+    if collapsed.chars().count() > 260 {
+        collapsed.chars().take(260).collect()
     } else {
         collapsed
     }
 }
 
+const BUILTIN_STD_TYPES_SKIP: &[&str] = &[
+    "String",
+    "Vec",
+    "Option",
+    "Result",
+    "Box",
+    "Arc",
+    "Rc",
+    "Mutex",
+    "RwLock",
+    "HashMap",
+    "HashSet",
+    "BTreeMap",
+    "BTreeSet",
+    "VecDeque",
+    "Path",
+    "PathBuf",
+    "Cow",
+    "Self",
+    "Pin",
+    "Future",
+    "Promise",
+    "Array",
+    "ReadonlyArray",
+    "Record",
+    "Readonly",
+    "Partial",
+    "Required",
+    "Pick",
+    "Omit",
+    "Exclude",
+    "Extract",
+    "NonNullable",
+    "ReturnType",
+    "Parameters",
+    "InstanceType",
+    "Awaited",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Date",
+    "RegExp",
+    "Error",
+    "TypeError",
+    "SyntaxError",
+    "Uint8Array",
+    "Buffer",
+    "Response",
+    "Request",
+    "Headers",
+    "URL",
+    "URLSearchParams",
+    "AbortSignal",
+    "React",
+    "JSX",
+    "ReactNode",
+    "ReactElement",
+    "HTMLElement",
+    "HTMLInputElement",
+    "Any",
+    "Dict",
+    "List",
+    "Tuple",
+    "Optional",
+    "Union",
+    "Callable",
+    "Sequence",
+    "Iterable",
+    "Mapping",
+    "Context",
+    "Boolean",
+    "Number",
+    "Object",
+    "Symbol",
+    "BigInt",
+];
+
+fn is_candidate_custom_type_name(t: &str, self_name: &str) -> bool {
+    if t == self_name || t.len() < 2 || BUILTIN_STD_TYPES_SKIP.contains(&t) {
+        return false;
+    }
+    let mut chars = t.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    // Exclude screaming-snake constants (`SIGN_IN_COOKIE`, `MAX_RETRY`, `API`, `URL`) while allowing 2-letter types (`Db`, `Tx`, `Id`)!
+    let has_lower = t.chars().any(|c| c.is_ascii_lowercase());
+    has_lower
+}
+
+fn collect_ast_type_refs(node: Node<'_>, src: &[u8], self_name: &str, out: &mut BTreeSet<String>) {
+    let k = node.kind();
+    if matches!(
+        k,
+        "type_identifier"
+            | "type_annotation"
+            | "generic_type"
+            | "scoped_type_identifier"
+            | "nested_type_identifier"
+            | "field_declaration"
+            | "property_signature"
+            | "typed_parameter"
+            | "typed_default_parameter"
+    ) {
+        if let Ok(txt) = node.utf8_text(src) {
+            for ty in extract_capitalized_types(txt, self_name) {
+                out.insert(ty);
+            }
+        }
+    }
+    if node.child_by_field_name("return_type").is_some()
+        || node.child_by_field_name("type").is_some()
+    {
+        for field in ["type", "return_type", "result"] {
+            if let Some(tn) = node.child_by_field_name(field) {
+                if let Ok(txt) = tn.utf8_text(src) {
+                    for ty in extract_capitalized_types(txt, self_name) {
+                        out.insert(ty);
+                    }
+                }
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.kind().contains("comment") {
+            collect_ast_type_refs(child, src, self_name, out);
+        }
+    }
+}
+
 fn extract_capitalized_types(signature: &str, self_name: &str) -> Vec<String> {
     static TYPE_IDENT_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b([A-Z][A-Za-z0-9_]{2,})\b").unwrap());
-    const STD_SKIP: &[&str] = &[
-        "String", "Vec", "Option", "Result", "Box", "Arc", "Rc", "HashMap", "HashSet", "BTreeMap",
-        "BTreeSet", "Path", "PathBuf", "Cow", "Self", "Promise", "Array", "Record", "Map", "Set",
-        "Error", "Any", "Dict", "List", "Tuple", "Optional",
-    ];
+        LazyLock::new(|| Regex::new(r"\b([A-Z][A-Za-z0-9_]{1,})\b").unwrap());
     let mut out = BTreeSet::new();
     for cap in TYPE_IDENT_RE.captures_iter(signature) {
         let t = &cap[1];
-        if t != self_name && !STD_SKIP.contains(&t) {
+        if is_candidate_custom_type_name(t, self_name) {
             out.insert(t.to_string());
         }
     }
@@ -3366,18 +5276,47 @@ fn resolve_all_file_imports(
                     });
                 }
             }
+            // Implicit Next.js / Workers `/api/...` route edges (`fetch('/api/checkout')` -> `src/app/api/checkout/route.ts`)!
+            static API_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"\b(?:fetch|axios(?:\.[a-z]+)?)\s*\(\s*[`'"](/api/[A-Za-z0-9_./-]+)"#)
+                    .unwrap()
+            });
+            for cap in API_FETCH_RE.captures_iter(code) {
+                let api_path = cap[1].trim_end_matches('/');
+                if let Some(route_rel) = resolve_implicit_api_route_file(ws_root, api_path) {
+                    if route_rel != caller_rel {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: "fetch".to_string(),
+                            exported_name: "*".to_string(),
+                            target_file: route_rel,
+                        });
+                    }
+                }
+            }
         }
         BuiltinLang::Python => {
             static PY_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?m)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+([^\r\n#]+)")
-                    .unwrap()
+                Regex::new(
+                    r"(?ms)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n#]+))",
+                )
+                .unwrap()
             });
             for cap in PY_FROM_RE.captures_iter(code) {
                 let spec = &cap[1];
                 let pkg_target =
                     resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases);
-                for part in cap[2].trim().trim_matches(['(', ')']).split(',') {
-                    let clean = part.trim();
+                let raw_list = cap
+                    .get(2)
+                    .or_else(|| cap.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                let cleaned_list: String = raw_list
+                    .lines()
+                    .map(|l| l.split('#').next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                for part in cleaned_list.split(',') {
+                    let clean = part.trim().trim_matches(['(', ')', '\\']);
                     if clean.is_empty() {
                         continue;
                     }

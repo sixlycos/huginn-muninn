@@ -607,7 +607,7 @@ pub struct CallerBreak {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubProjectZone {
     pub rel_root: String,
     pub ecosystem: String,
@@ -619,7 +619,7 @@ pub struct SubProjectZone {
     pub go_module: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolyglotScanReport {
     pub workspace_root: String,
     pub zones: Vec<SubProjectZone>,
