@@ -230,7 +230,7 @@ fn review(
         });
     }
     let mut remaining = LIMIT;
-    for (file, old, new) in changes {
+    for ((file, old, new), comparison) in changes.iter().zip(&comparisons) {
         let mut names = related.tests(repo, file);
         // Add only previously mapped tests for this exact source revision.
         let indexed = related.index.files().find(|e| {
@@ -248,11 +248,14 @@ fn review(
         }
         let paths: Vec<_> = names.iter().take(remaining).map(String::as_str).collect();
         if paths.is_empty() {
+            if let Some(note) = comparison.example_note(std::iter::empty()) {
+                return Some(note);
+            }
             continue;
         }
         let edge = signals::edge(file, old, new);
         let literals = signals::removed(old, new);
-        if edge.is_none() && literals.is_empty() {
+        if comparison.example.is_none() && edge.is_none() && literals.is_empty() {
             continue;
         }
         remaining -= paths.len();
@@ -267,6 +270,12 @@ fn review(
                     "? expectation · {file} lost a literal still asserted at {test}:{n}"
                 ));
             }
+        }
+        if comparison.example.is_some() {
+            if let Some(note) = comparison.example_note(texts.values()) {
+                return Some(note);
+            }
+            continue;
         }
         if let Some((line, kind)) = edge {
             // A changed test may already cover this case. Do not imply we ran it.
@@ -397,6 +406,12 @@ pub(super) fn edited(
                                     || l.contains("function ")
                                     || l.contains("import ")
                                     || l.contains("class ")
+                                    || l.contains("===")
+                                    || l.contains("!==")
+                                    || l.contains("(null)")
+                                    || l.contains("(undefined)")
+                                    || l.contains("('')")
+                                    || l.contains("(\"\")")
                                     || l.contains(':')))
                                 || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
                                 || (l.starts_with('+')
@@ -567,6 +582,7 @@ pub(crate) fn verification(
         .collect();
     let previous = locales::previous(&repo.repo_top, &changed).unwrap_or_default();
     let mut reviews = Vec::new();
+    let mut test_budget = LIMIT;
     for file in roots {
         let Some(new) = input.get(file) else { continue };
         let old = previous
@@ -580,6 +596,35 @@ pub(crate) fn verification(
                     r.entry.tests.insert(t.clone(), digest(raw));
                 }
             }
+        }
+        if r.example.is_some() {
+            let mut names: Vec<_> = links
+                .get(file)
+                .into_iter()
+                .flatten()
+                .filter(|t| safe(t) && is_test_rel_path(t))
+                .cloned()
+                .collect();
+            names.extend(test_paths(file, None).into_iter().filter(|t| {
+                safe(t) && eligibility::existing_candidate(&repo.repo_top, &repo.repo_top.join(t))
+            }));
+            let mut seen = BTreeSet::new();
+            names.retain(|t| seen.insert(t.clone()));
+            names.truncate(test_budget);
+            test_budget -= names.len();
+            let extra = read(
+                repo,
+                names
+                    .iter()
+                    .filter(|t| !input.contains_key(*t))
+                    .map(String::as_str)
+                    .collect(),
+            );
+            r.local = r.example_note(
+                names
+                    .iter()
+                    .filter_map(|n| input.get(n).or_else(|| extra.get(n))),
+            );
         }
         reviews.push(r);
     }

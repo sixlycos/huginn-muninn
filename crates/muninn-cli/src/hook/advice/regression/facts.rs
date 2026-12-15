@@ -162,6 +162,7 @@ pub(super) struct Review {
     notes: Vec<Finding>,
     pub(super) lost: Vec<String>,
     pub(super) local: Option<String>,
+    pub(super) example: Option<muninn_polyglot::transition::Example>,
     moved: BTreeMap<u64, u64>,
     pub(super) entry: Entry,
     pub(super) prior: u64,
@@ -229,8 +230,9 @@ impl Review {
             prior: digest(old),
             ..Self::default()
         };
-        use muninn_polyglot::transition::{compare as compare_code, LostReference};
-        review.local = compare_code(file, old, new).map(|found| match found {
+        use muninn_polyglot::transition::{analyze, Behavior, LostReference};
+        let analysis = analyze(file, old, new).unwrap_or_default();
+        review.local = analysis.lost.map(|found| match found {
             LostReference::Binding { first_line, count } => {
                 let noun = if count == 1 { "binding" } else { "bindings" };
                 format!("? reference · {file}:{first_line} · {count} removed {noun} still referenced")
@@ -241,6 +243,15 @@ impl Review {
                 format!("? registry · {file}{at} · {count} unresolved {noun} in a previously complete lookup")
             }
         });
+        if review.local.is_none() {
+            match analysis.behavior {
+                Some(Behavior::BeforeReturn { write, exit }) => {
+                    review.local=Some(format!("? failure path · {file}:{write} · new state write before early return at line {exit} · test whether rejected input keeps its value"));
+                }
+                Some(Behavior::Boundary(example)) => review.example = Some(example),
+                None => {}
+            }
+        }
         if !matches!(
             file.rsplit('.').next(),
             Some("json" | "jsx" | "tsx" | "html" | "htm")
@@ -279,6 +290,20 @@ impl Review {
             }
         }
         review
+    }
+
+    pub(super) fn example_note<'a>(
+        &self,
+        tests: impl Iterator<Item = &'a String>,
+    ) -> Option<String> {
+        let sample = self.example.as_ref()?;
+        if tests.into_iter().any(|t| sample.asserted_by(t)) {
+            return None;
+        }
+        Some(format!(
+            "? boundary · {}:{} · input {} · {} → {} · check intended result",
+            self.entry.path, sample.line, sample.input, sample.before, sample.after
+        ))
     }
 
     pub(super) fn observation(&self) -> Observation<'_> {

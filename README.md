@@ -255,6 +255,8 @@ On supported edits and delivery checks, Muninn compares the previous and current
 
 Muninn can also flag a removed JavaScript or TypeScript declaration that still has readers, a new dangling reference between static configuration lists, or a removed link to an unchanged page with the same filename in a neighboring directory. It uses local syntax and Git evidence. It never starts a project linter on save.
 
+For simple integer predicates it can show one input that changes the result. For local state changes it can suggest checking an early return that now follows a state write.
+
 `muninn verify --json` separates test links from execution evidence. A changed test alone cannot prove a pass. Repeated repairs can raise a hint’s priority without creating a rule. [See examples, privacy and limits](docs/CLI.md#local-relationship-checks).
 
 ## What stays on disk

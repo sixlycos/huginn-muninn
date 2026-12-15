@@ -1858,3 +1858,44 @@ fn local_references_avoid_stale_missing_private_redirected_and_rewritten_routes(
     );
     assert_eq!(p.workflow(p.bash("git diff --check")), json!({}));
 }
+
+#[test]
+fn behavior_witness_distinguishes_relevant_assertions_from_other_test_edits() {
+    let p = Project::new();
+    let path = "src/range.ts";
+    let before = "export function fits(x: number) { return x >= 1 && x <= 8; }";
+    let after = "export function fits(x: number) { return x >= 1 && x < 8; }";
+    save(&p, path, before);
+    save(&p, "src/range.test.ts", "assert.equal(fits(2), true);");
+    baseline(&p);
+    save(&p, path, after);
+    save(&p, "src/range.test.ts", "assert.equal(fits(3), true);");
+    let text = p.workflow(saved(&p, path, before, after)).to_string();
+    assert!(
+        text.contains("input 8") && text.contains("true → false"),
+        "{text}"
+    );
+    assert!(!text.contains("permissionDecision"));
+    save(&p, "src/range.test.ts", "assert.equal(fits(8), false);");
+    let mut ev = p.bash("git diff --check");
+    ev["turn_id"] = json!("after");
+    assert_eq!(p.workflow(ev), json!({}));
+}
+
+#[test]
+fn behavior_witness_traces_a_new_state_write_before_an_existing_rejection() {
+    let p = Project::new();
+    let start="function Form() { const [selection, change] = useState(''); function submit() { const value=clean(selection); ";
+    let end = " const result=send(value); if (!result.ok) { warn(); return; } done(result); }}";
+    let before = format!("{start}{end}");
+    let after = format!("{start}if (value !== selection) change(value);{end}");
+    save(&p, "editor.tsx", &before);
+    baseline(&p);
+    save(&p, "editor.tsx", &after);
+    let text = p.workflow(p.bash("git diff --check")).to_string();
+    assert!(
+        text.contains("state write") && text.contains("early return"),
+        "{text}"
+    );
+    assert!(!text.contains("selection") && !text.contains("permissionDecision"));
+}

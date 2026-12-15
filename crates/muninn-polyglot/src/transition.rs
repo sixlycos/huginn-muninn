@@ -8,7 +8,14 @@ use std::{
 };
 use tree_sitter::{Node, ParseOptions, Parser};
 
+mod behavior;
 mod registry;
+pub use behavior::{Behavior, Example};
+#[derive(Default)]
+pub struct Analysis {
+    pub lost: Option<LostReference>,
+    pub behavior: Option<Behavior>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum LostReference {
@@ -30,6 +37,10 @@ pub fn script(file: &str) -> bool {
 }
 
 pub fn compare(file: &str, old: &str, new: &str) -> Option<LostReference> {
+    analyze(file, old, new)?.lost
+}
+
+pub fn analyze(file: &str, old: &str, new: &str) -> Option<Analysis> {
     if old.is_empty() || new.is_empty() || old == new || old.len().max(new.len()) > 300 * 1024 {
         return None;
     }
@@ -37,7 +48,10 @@ pub fn compare(file: &str, old: &str, new: &str) -> Option<LostReference> {
         if !old.contains('[') || !new.contains('[') {
             return None;
         }
-        return registry::json(old, new);
+        return Some(Analysis {
+            lost: registry::json(old, new),
+            behavior: None,
+        });
     }
     if !script(file)
         || !["const ", "let ", "var ", "function ", "import ", "class "]
@@ -50,8 +64,9 @@ pub fn compare(file: &str, old: &str, new: &str) -> Option<LostReference> {
     parser
         .set_language(&BuiltinLang::from_path(Path::new(file))?.ts_language())
         .ok()?;
-    let before = scan(&mut parser, old)?;
-    if before.tables.is_empty()
+    let before = scan(&mut parser, old, None)?;
+    if before.behavior.is_empty()
+        && before.tables.is_empty()
         && !before
             .declared
             .iter()
@@ -59,7 +74,7 @@ pub fn compare(file: &str, old: &str, new: &str) -> Option<LostReference> {
     {
         return None;
     }
-    let after = scan(&mut parser, new)?;
+    let after = scan(&mut parser, new, Some(&before.declared))?;
     let mut lost = before
         .declared
         .iter()
@@ -77,12 +92,18 @@ pub fn compare(file: &str, old: &str, new: &str) -> Option<LostReference> {
         && !new.contains("declare global")
     {
         lost.sort_unstable();
-        return Some(LostReference::Binding {
-            first_line: lost[0],
-            count: lost.len(),
+        return Some(Analysis {
+            lost: Some(LostReference::Binding {
+                first_line: lost[0],
+                count: lost.len(),
+            }),
+            behavior: None,
         });
     }
-    registry::compare(&before.tables, &after.tables)
+    Some(Analysis {
+        lost: registry::compare(&before.tables, &after.tables),
+        behavior: behavior::compare(&before.behavior, &after.behavior),
+    })
 }
 
 fn host_name(name: &str) -> bool {
@@ -155,9 +176,14 @@ struct Snapshot<'a> {
     bound: BTreeSet<&'a str>,
     reads: BTreeMap<&'a str, usize>,
     tables: registry::Tables,
+    behavior: behavior::Inventory<'a>,
 }
 
-fn scan<'a>(parser: &mut Parser, src: &'a str) -> Option<Snapshot<'a>> {
+fn scan<'a>(
+    parser: &mut Parser,
+    src: &'a str,
+    tracked: Option<&BTreeSet<&str>>,
+) -> Option<Snapshot<'a>> {
     let start = Instant::now();
     let mut stop = |_: &tree_sitter::ParseState| start.elapsed() > Duration::from_millis(25);
     let opts = ParseOptions::new().progress_callback(&mut stop);
@@ -167,7 +193,10 @@ fn scan<'a>(parser: &mut Parser, src: &'a str) -> Option<Snapshot<'a>> {
     if root.has_error() {
         return None;
     }
-    let mut result = Snapshot::default();
+    let mut result = Snapshot {
+        behavior: behavior::collect(root, src),
+        ..Snapshot::default()
+    };
     let mut cursor = root.walk();
     let mut visited = 0;
     loop {
@@ -179,7 +208,11 @@ fn scan<'a>(parser: &mut Parser, src: &'a str) -> Option<Snapshot<'a>> {
         match n.kind() {
             "identifier"
             | "shorthand_property_identifier"
-            | "shorthand_property_identifier_pattern" => result.identifier(n, src),
+            | "shorthand_property_identifier_pattern"
+                if tracked.is_none_or(|names| names.contains(&src[n.byte_range()])) =>
+            {
+                result.identifier(n, src)
+            }
             "variable_declarator" => registry::collect(&mut result.tables, n, src),
             _ => {}
         }

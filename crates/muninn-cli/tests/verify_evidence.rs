@@ -631,18 +631,9 @@ test('route values',async()=>{
     assert_eq!(check(root, &verify, 1)["executed_runs"], 1);
 }
 
-#[test]
-fn removed_binding_is_advisory_even_when_no_verifier_is_available() {
-    let tmp = fixture();
-    let root = tmp.path();
-    let file = root.join("labels.js");
-    fs::write(
-        &file,
-        "const keyLabel = 'label';\nexport const labels = [keyLabel];\n",
-    )
-    .unwrap();
+fn commit_fixture(root: &Path, name: &str) {
     for args in [
-        &["add", "labels.js"][..],
+        &["add", name][..],
         &[
             "-c",
             "user.name=Fixture",
@@ -660,6 +651,19 @@ fn removed_binding_is_advisory_even_when_no_verifier_is_available() {
             .unwrap()
             .success());
     }
+}
+
+#[test]
+fn removed_binding_is_advisory_even_when_no_verifier_is_available() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let file = root.join("labels.js");
+    fs::write(
+        &file,
+        "const keyLabel = 'label';\nexport const labels = [keyLabel];\n",
+    )
+    .unwrap();
+    commit_fixture(root, "labels.js");
     fs::write(&file, "export const labels = [keyLabel];\n").unwrap();
     let v = check(root, &["labels.js"], 0);
     assert_eq!(v["status"], "no_tests");
@@ -669,4 +673,29 @@ fn removed_binding_is_advisory_even_when_no_verifier_is_available() {
         notes[0].as_str().unwrap().contains("removed binding"),
         "{notes:?}"
     );
+}
+
+#[test]
+fn behavior_example_in_preview_is_not_a_test_receipt() {
+    let tmp = fixture();
+    let root = tmp.path();
+    let path = root.join("select.js");
+    fs::write(&path, "export const inside = n => n > 4;\n").unwrap();
+    commit_fixture(root, "select.js");
+    fs::write(&path, "export const inside = n => n >= 4;\n").unwrap();
+    let result = check(root, &["select.js", "--fast"], 0);
+    assert_eq!(result["status"], "preflight_only");
+    assert!(result["transition_reviews"][0]
+        .as_str()
+        .is_some_and(|s| s.contains("input 4") && s.contains("false → true")));
+    fs::write(
+        root.join("select.test.js"),
+        "assert.strictEqual(inside(4), true);\n",
+    )
+    .unwrap();
+    let checked = check(root, &["select.js", "--fast"], 0);
+    assert_eq!(checked["status"], "preflight_only");
+    assert!(checked["transition_reviews"]
+        .as_array()
+        .is_none_or(Vec::is_empty));
 }
