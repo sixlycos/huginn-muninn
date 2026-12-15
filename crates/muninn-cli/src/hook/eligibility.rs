@@ -112,16 +112,15 @@ fn candidate(root: &Path, path: &Path) -> Option<String> {
     (!rel.as_os_str().is_empty()).then(|| rel.to_string_lossy().replace('\\', "/"))
 }
 
-fn clean_text(path: &Path) -> bool {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) => return e.kind() == ErrorKind::NotFound,
-    };
+fn clean_text(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
-    file.take(MAX_BYTES + 1).read_to_string(&mut text).is_ok()
-        && text.len() <= MAX_BYTES as usize
-        && !text.contains('\0')
-        && !contains_secret(&text)
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_BYTES as usize || text.contains('\0') || contains_secret(&text) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(text)
 }
 
 // Ask Git once, including tracked files that now match an ignore rule.
@@ -167,7 +166,7 @@ fn ignored(root: &Path, input: Vec<u8>) -> Option<HashSet<String>> {
     }
 }
 
-pub(super) fn eligible(repo: &GitRepoPaths, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+fn checked_paths(repo: &GitRepoPaths, paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut input = Vec::new();
     let paths: Vec<_> = paths
         .into_iter()
@@ -186,7 +185,25 @@ pub(super) fn eligible(repo: &GitRepoPaths, paths: Vec<PathBuf>) -> Vec<PathBuf>
     };
     paths
         .into_iter()
-        .filter(|(path, rel)| !ignored.contains(rel) && clean_text(path))
+        .filter(|(_, rel)| !ignored.contains(rel))
         .map(|(path, _)| path)
         .collect()
+}
+
+pub(crate) fn eligible_texts(
+    repo: &GitRepoPaths,
+    paths: Vec<PathBuf>,
+) -> impl Iterator<Item = (PathBuf, Option<String>)> {
+    checked_paths(repo, paths).into_iter().filter_map(|path| {
+        match clean_text(&path) {
+            Ok(text) => Some((path, Some(text))),
+            // Ledger snapshots can include paths about to be created.
+            Err(e) if e.kind() == ErrorKind::NotFound => Some((path, None)),
+            Err(_) => None,
+        }
+    })
+}
+
+pub(super) fn eligible(repo: &GitRepoPaths, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    eligible_texts(repo, paths).map(|(path, _)| path).collect()
 }

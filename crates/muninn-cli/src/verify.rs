@@ -34,6 +34,7 @@ use crate::trace_audit::{
 };
 
 mod evidence;
+mod locales;
 use evidence::{Evidence, Status};
 
 const DEFAULT_TIMEOUT_MS: u64 = 120_000;
@@ -1386,6 +1387,9 @@ pub fn execute_verify(
     inherited.extend(dynamic_footprints.seeds_for_dynamic_inputs(&raw_inspected));
     let cone = graph.extend_affected_files(&raw_inspected, inherited);
     let inspected = raw_inspected;
+    if let Some(repo) = repo {
+        evidence.locale_reviews = locales::review(repo, &inspected, dirty_files);
+    }
 
     let (shared_contracts, manifest_err) =
         muninn_rules::contract::load_shared_contracts_checked(ws_root);
@@ -1877,6 +1881,12 @@ pub fn format_verify_report_human(rep: &VerifyReport) -> String {
         ));
     } else {
         lines.push(format!("{title} · {}ms · {} test target(s), {} typecheck(s), {} other check(s) · {} ran, {} cached",rep.elapsed_ms,e.test_targets,e.typecheck_targets,e.other_checks,rep.executed_runs,rep.cached_hits));
+    }
+    for review in e.locale_reviews.iter().take(3) {
+        lines.push(review.summary());
+    }
+    if e.locale_reviews.len() > 3 {
+        lines.push("  ? More locale suggestions in --json".into());
     }
     for item in &e.incomplete_tests {
         lines.push(format!("  ! incomplete: {} — {}", item.path, item.reason));

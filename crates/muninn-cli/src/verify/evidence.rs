@@ -36,6 +36,8 @@ pub struct Evidence {
     /// An execution plan, never a result. Counts and proofs stay untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreflightPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locale_reviews: Vec<locales::LocaleReview>,
     pub requested_tests: BTreeSet<String>,
     pub incomplete_tests: Vec<MissingTest>,
     pub unmapped_files: Vec<String>,

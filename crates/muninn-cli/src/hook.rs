@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub(crate) mod codex;
-mod eligibility;
+pub(crate) mod eligibility;
 
 use std::collections::HashMap;
 use std::fs;
