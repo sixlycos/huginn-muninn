@@ -2380,3 +2380,49 @@ fn cross_file_comparison_is_specific_to_the_producer_consumer_and_test_snapshots
         assert!(p.receipt().is_null());
     }
 }
+
+#[test]
+fn a_composed_assertion_credits_only_the_same_path_and_revisions() {
+    for change in ["revision", "route"] {
+        let p = Project::new();
+        let file = "src/sender.js";
+        let old = "export function emit(){return {state:'draft'}}";
+        let new = old.replace("draft", "ready");
+        save(&p, file, &new);
+        save(
+            &p,
+            "src/receiver.js",
+            "export function accept(x){return x.tag === 'draft'}",
+        );
+        let map = "export const first=x=>({tag:x.state});export const second=x=>({tag:x.state});";
+        save(&p, "src/adapt.js", map);
+        let test = "import {emit} from './sender.js';\nimport {accept} from './receiver.js';\nimport {first as convert} from './adapt.js';\nconst ok=accept(convert(emit()));\n";
+        let weak = format!("{test}assert.ok(ok !== null);");
+        save(
+            &p,
+            "src/check.test.js",
+            &format!("{test}assert.equal(ok,false);"),
+        );
+        save(&p, "src/basic.test.js", &weak);
+        p.workflow(saved(&p, file, old, &new));
+        let run = |cmd| p.workflow(intent(&p, cmd));
+        assert_eq!(run("node --test src/check.test.js"), json!({}));
+        assert_eq!(run("node --test src/basic.test.js"), json!({}));
+        if change == "revision" {
+            save(&p, "src/adapt.js", &format!("{map}\n"));
+        } else {
+            save(
+                &p,
+                "src/basic.test.js",
+                &weak.replace("first as", "second as"),
+            );
+        }
+        let hint = run("node --test src/basic.test.js");
+        assert!(
+            hint.to_string()
+                .contains("src/sender.js:1 · to src/receiver.js:1"),
+            "{change} {hint}"
+        );
+        assert!(p.receipt().is_null());
+    }
+}

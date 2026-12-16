@@ -22,7 +22,16 @@ struct Unobserved {
     connection: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct Operand {
+    source: String,
+    output: String,
+    retained: usize,
+    converted: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FieldRead {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    operands: Vec<Operand>,
     producer: String,
     consumer: String,
     reads: usize,
@@ -81,7 +90,13 @@ impl Report {
             "{} · {} extra run(s), {}ms",
             self.reason, self.replays, self.elapsed_ms
         ));
-        if let Some(f) = self.field_reads.first() {
+        if let Some(f) = self.field_reads.iter().max_by_key(|f| f.operands.len()) {
+            for op in &f.operands {
+                line.push_str(&format!(
+                    "\n  field operand · {} → {} · {} retained · {} different outputs",
+                    op.source, op.output, op.retained, op.converted
+                ));
+            }
             line.push_str(&format!("\n  field read · {} → {} · {} reads · {} retained the returned value · {} matched the comparison",f.producer,f.consumer,f.reads,f.same_value,f.matched_literal));
         }
         if let Some(gap) = &self.unobserved {
@@ -137,7 +152,14 @@ impl Edge {
     }
 }
 #[derive(Deserialize)]
+struct OperandCount {
+    site: usize,
+    retained: usize,
+    converted: usize,
+}
+#[derive(Deserialize)]
 struct ReadCount {
+    path: Vec<OperandCount>,
     from: usize,
     to: usize,
     count: usize,
@@ -305,8 +327,29 @@ fn diagnose(
         let b = snapshot.fields[item.to];
         let producer = &snapshot.sites[a.function].0;
         let consumer = &snapshot.sites[b.function].0;
-        if producer != consumer {
+        let at_field = |site: usize| {
+            let f = snapshot.fields[site];
+            format!("{}:{}", snapshot.sites[f.function].0, f.line)
+        };
+        if producer != consumer
+            || item
+                .path
+                .iter()
+                .any(|r| snapshot.sites[snapshot.fields[r.site].function].0 != *producer)
+        {
+            let operands = item
+                .path
+                .iter()
+                .enumerate()
+                .map(|(i, v)| Operand {
+                    source: at_field(v.site),
+                    output: at_field(item.path.get(i + 1).map_or(item.from, |next| next.site)),
+                    retained: v.retained,
+                    converted: v.converted,
+                })
+                .collect();
             r.field_reads.push(FieldRead {
+                operands,
                 producer: format!("{producer}:{}", a.line),
                 consumer: format!("{consumer}:{}", b.line),
                 reads: item.count,

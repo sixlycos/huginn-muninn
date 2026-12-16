@@ -250,7 +250,7 @@ fn examine(
             .filter(|r| {
                 r.file != file
                     && file.ends_with(".py") == r.file.ends_with(".py")
-                    && r.questions.iter().any(Question::produces_literal)
+                    && r.questions.iter().any(Question::produces_field)
             })
             .take(4 - rows.len())
         {

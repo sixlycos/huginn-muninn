@@ -9,6 +9,7 @@ pub struct FieldSite {
     pub line: usize,
     pub key: usize,
     pub output: bool,
+    pub inputs: [Option<usize>; 4],
 }
 
 impl Wiring {
@@ -21,6 +22,7 @@ impl Wiring {
             line: n.start_position().row + 1,
             key,
             output,
+            inputs: [None; 4],
         });
         (site, key)
     }
@@ -79,12 +81,70 @@ fn outputs<'a, 's>(body: Node<'a>, s: &'s str) -> Option<Vec<(&'s str, Node<'a>)
                 | "binary_expression"
                 | "member_expression"
                 | "ternary_expression"
-        ) && !s[val.byte_range()].contains("===")
-        {
+        ) {
             result.push((name, val));
         }
     }
     Some(result)
+}
+
+// Wrap value operands only. Function references, assignments, computed
+// properties and nested scopes cannot safely be instrumented this way.
+fn operands<'a>(
+    n: Node<'a>,
+    s: &str,
+    params: &str,
+    out: &mut Vec<Node<'a>>,
+    depth: usize,
+) -> Option<()> {
+    if depth > 8 || out.len() >= 4 {
+        return None;
+    }
+    match n.kind() {
+        "member_expression" => {
+            let obj = n.child_by_field_name("object")?;
+            if n.child_by_field_name("optional_chain").is_some()
+                || n.child_by_field_name("property")?.kind() != "property_identifier"
+            {
+                return None;
+            }
+            if obj.kind() == "identifier" && params.split(',').any(|p| p == &s[obj.byte_range()]) {
+                out.push(n);
+            } else {
+                operands(obj, s, params, out, depth + 1)?;
+            }
+        }
+        "call_expression" => {
+            let f = n.child_by_field_name("function")?;
+            // The receiver of a method call must retain its JS binding.
+            match f.kind() {
+                "member_expression" => {
+                    operands(f.child_by_field_name("object")?, s, params, out, depth + 1)?
+                }
+                "identifier" => (),
+                _ => return None,
+            }
+            operands(
+                n.child_by_field_name("arguments")?,
+                s,
+                params,
+                out,
+                depth + 1,
+            )?;
+        }
+        "binary_expression" | "ternary_expression" | "arguments" | "parenthesized_expression" => {
+            if n.named_child_count() > 8 {
+                return None;
+            }
+            let mut c = n.walk();
+            for v in n.named_children(&mut c) {
+                operands(v, s, params, out, depth + 1)?;
+            }
+        }
+        "string" | "number" | "null" | "true" | "false" | "comment" | "identifier" => (),
+        _ => return None,
+    }
+    Some(())
 }
 
 pub(super) fn insert(
@@ -96,6 +156,9 @@ pub(super) fn insert(
     edits: &mut Vec<(usize, String)>,
 ) -> (String, bool) {
     let mut prefix = String::new();
+    // Opening delimiters go from outer to inner, closing ones in reverse.
+    let mut close = vec![];
+    let mut capture = false;
     if let Some(items) =
         outputs(body, s).filter(|v| !v.is_empty() && wiring.fields.len() + v.len() <= 512)
     {
@@ -106,51 +169,68 @@ pub(super) fn insert(
                 val.start_byte(),
                 format!("globalThis.{PROBE}.put(__muninnFields,{site},{key},("),
             ));
-            edits.push((val.end_byte(), "))".into()));
+            close.push((val.end_byte(), "))".into()));
+            let mut sources = vec![];
+            if !params.is_empty() && operands(val, s, params, &mut sources, 0).is_some() {
+                for (i, member) in sources.into_iter().enumerate() {
+                    let base = &s[member.child_by_field_name("object").unwrap().byte_range()];
+                    let name = &s[member.child_by_field_name("property").unwrap().byte_range()];
+                    let next = wiring.keys.len();
+                    let key = *wiring.keys.entry(name.to_owned()).or_insert(next);
+                    wiring.fields[site].inputs[i] = Some(key);
+                    let index = params.split(',').position(|p| p == base).unwrap();
+                    capture = true;
+                    edits.push((member.start_byte(),format!("globalThis.{PROBE}.operand(__muninnFields,{site},{key},__muninnArgs[{index}],{base},(")));
+                    close.push((member.end_byte(), "))".into()));
+                }
+            }
         }
     }
     let has_outputs = !prefix.is_empty();
-    if params.is_empty() || !s[body.byte_range()].contains("===") {
-        return (prefix, has_outputs);
-    }
-    let mut c = body.walk();
-    let start = wiring.fields.len();
-    'walk: for _ in 0..4096 {
-        let n = c.node();
-        let nested = n != body
-            && matches!(
-                n.kind(),
-                "arrow_function"
-                    | "function_expression"
-                    | "function_declaration"
-                    | "method_definition"
-                    | "class"
-                    | "class_declaration"
-            );
-        if n.kind() == "binary_expression" && n.child(1).is_some_and(|op| op.kind() == "===") {
-            if let Some((base, key, read, expected)) = comparison(n, s, params) {
-                if wiring.fields.len() >= 512 || wiring.fields.len() - start >= 16 {
-                    break;
+    if !params.is_empty() && s[body.byte_range()].contains("===") {
+        let mut c = body.walk();
+        let start = wiring.fields.len();
+        'walk: for _ in 0..4096 {
+            let n = c.node();
+            let nested = n != body
+                && matches!(
+                    n.kind(),
+                    "arrow_function"
+                        | "function_expression"
+                        | "function_declaration"
+                        | "method_definition"
+                        | "class"
+                        | "class_declaration"
+                );
+            if n.kind() == "binary_expression" && n.child(1).is_some_and(|op| op.kind() == "===") {
+                if let Some((base, key, read, expected)) = comparison(n, s, params) {
+                    if wiring.fields.len() >= 512 || wiring.fields.len() - start >= 16 {
+                        break;
+                    }
+                    let (site, key) = wiring.field(id, key, read, false);
+                    let index = params.split(',').position(|p| p == base).unwrap();
+                    edits.push((
+                        read.start_byte(),
+                        format!(
+                            "globalThis.{PROBE}.read({site},{key},__muninnArgs[{index}],{base},("
+                        ),
+                    ));
+                    close.push((read.end_byte(), format!("),{expected})")));
                 }
-                let (site, key) = wiring.field(id, key, read, false);
-                let index = params.split(',').position(|p| p == base).unwrap();
-                edits.push((
-                    read.start_byte(),
-                    format!("globalThis.{PROBE}.read({site},{key},__muninnArgs[{index}],{base},("),
-                ));
-                edits.push((read.end_byte(), format!("),{expected})")));
+            }
+            if !nested && c.goto_first_child() {
+                continue;
+            }
+            while !c.goto_next_sibling() {
+                if !c.goto_parent() {
+                    break 'walk;
+                }
             }
         }
-        if !nested && c.goto_first_child() {
-            continue;
-        }
-        while !c.goto_next_sibling() {
-            if !c.goto_parent() {
-                break 'walk;
-            }
-        }
+        capture |= wiring.fields.len() > start;
     }
-    if wiring.fields.len() > start {
+    edits.extend(close.into_iter().rev());
+    if capture {
         prefix.push_str(&format!("const __muninnArgs=[{params}];"));
     }
     (prefix, has_outputs)

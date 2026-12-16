@@ -64,10 +64,30 @@ function enter(id, args) {
 // the transcript. A separate object with identical fields has no origin.
 const returned = new WeakMap(), reads = new Map();
 let fieldCount = 0, truncated = false;
+// The holder belongs to this invocation. Only operands actually evaluated
+// for this output participate. Multiple reads cannot identify one origin.
+const inputs = new WeakMap();
+function operand(fields, site, key, original, receiver, value) {
+  if (truncated || target !== 'observe') return value;
+  const source = receiver === original && returned.get(receiver)?.find(f => f.key === key);
+  if (inputs.has(fields) || !source) inputs.set(fields,null);
+  else inputs.set(fields,{site,source,value});
+  return value;
+}
 function put(fields, site, key, value) {
   if (target === 'observe' && !truncated) {
     if (++fieldCount > 50000) truncated = true;
-    else fields.push({site,key,value});
+    else {
+      const input = inputs.get(fields);
+      inputs.delete(fields);
+      let path = [];
+      if (input && input.site === site) {
+        const source = input.source;
+        path = [...source.path.slice(-3),{site:source.site, retained:Object.is(source.value,input.value),
+          converted:!Object.is(input.value,value)}];
+      }
+      fields.push({site,key,value,path});
+    }
   }
   return value;
 }
@@ -77,13 +97,18 @@ function read(site, key, original, receiver, value, expected) {
   if (!fields) return value;
   const output = fields.find(f => f.key === key);
   if (!output) return value;
-  const pair = output.site + '/' + site;
+  const pair = [...output.path.map(p=>p.site),output.site,site].join('/');
   if (!reads.has(pair)) {
     if (reads.size >= 128) {truncated = true; return value;}
-    reads.set(pair, {from:output.site,to:site,count:0,same:0,matched:0});
+    reads.set(pair, {from:output.site,to:site,count:0,same:0,matched:0,
+      path:output.path.map(p=>({site:p.site,retained:0,converted:0}))});
   }
   const fact = reads.get(pair);
   if (++fact.count > 50000) truncated = true;
+  for (let i=0; i<output.path.length; i++) {
+    if (output.path[i].retained) fact.path[i].retained++;
+    if (output.path[i].converted) fact.path[i].converted++;
+  }
   if (Object.is(output.value, value)) fact.same++;
   if (value === expected) fact.matched++;
   return value;
@@ -153,7 +178,7 @@ function check(value, line, kind) {
   return value;
 }
 
-Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave, check, put, read})});
+Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave, check, put, read, operand})});
 process.once('exit', () => {
   if (!calls) return;
   const observed = [];

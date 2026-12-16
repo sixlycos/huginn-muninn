@@ -659,6 +659,15 @@ impl Evidence {
             .iter()
             .find(|link| link.needs_review(&self.static_links))
         {
+            if let Some(step) = link
+                .through
+                .iter()
+                .find(|s| s.file == link.changed)
+                .or_else(|| link.through.first())
+            {
+                return Some(format!("? verification gap · {}:{} → {}:{} → {}:{} · final value differs from the branch comparison. Check the composed result.",
+                    link.producer,link.produced_at,step.file,step.line,link.consumer,link.compared_at));
+            }
             return Some(format!("? verification gap · {}:{} → {}:{} · returned literal differs from the branch comparison. Check them together.",
                 link.producer,link.produced_at,link.consumer,link.compared_at));
         }

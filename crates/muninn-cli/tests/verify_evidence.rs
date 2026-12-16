@@ -1192,3 +1192,153 @@ fn cross_file_static_evidence_is_revalidated_at_both_ends() {
     assert_eq!(r["executed_runs"], 1);
     assert!(r.get("static_links").is_none(), "{r}");
 }
+
+#[test]
+fn transformed_operands_follow_the_selected_path_without_joining_equal_copies() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    fs::write(
+        p.join("writer.js"),
+        "export const make = s => ({left:s,\nright:s});",
+    )
+    .unwrap();
+    fs::write(p.join("adapt.js"),"export function pick(x,first){return {name:first ? x.left : x.right}}\nexport function upper(x){return {tag:x.name.trim().toUpperCase()}}\nexport function merge(x){return {tag:x.left+x.right}}").unwrap();
+    fs::write(
+        p.join("reader.js"),
+        "export const ok = x => x.tag === 'BLUE';",
+    )
+    .unwrap();
+    let code = r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {make} from './writer.js';
+import {pick,upper,merge} from './adapt.js';
+import {ok} from './reader.js';
+test('choice',()=>{
+  const x=make(' blue ');
+  let reads=0;
+  Object.defineProperty(x,'left',{get(){reads++;return 'red';}});
+  assert.equal(ok(upper(pick(x,true))),false);
+  assert.equal(reads,1);
+  assert.equal(ok(upper(pick(x,false))),true);
+  assert.equal(ok(upper(pick({...make(' blue ')},false))),true);
+  assert.equal(ok(merge(make('x'))),false);
+});"#;
+    fs::write(p.join("pipe.test.js"), code).unwrap();
+    let r = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &r["mutation"];
+    assert_eq!(m["replays"], 1, "{m}");
+    let reads = m["field_reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 4, "{reads:?}");
+    let selected = |line: &str| {
+        reads
+            .iter()
+            .find(|r| r["operands"][0]["source"] == line)
+            .unwrap()
+    };
+    for (line, hits) in [("writer.js:1", 0), ("writer.js:2", 1)] {
+        let v = selected(line);
+        assert_eq!(v["operands"][0]["retained"], hits);
+        assert_eq!(v["operands"][0]["converted"], 0);
+        assert_eq!(v["operands"][1]["source"], "adapt.js:1");
+        assert_eq!(v["operands"][1]["converted"], 1);
+        assert_eq!(v["producer"], "adapt.js:2");
+        assert_eq!(v["consumer"], "reader.js:1");
+        assert_eq!(v["matched_literal"], hits);
+        assert_eq!(v["reads"], 1);
+    }
+    assert!(reads
+        .iter()
+        .any(|v| v["producer"] == "adapt.js:3" && v.get("operands").is_none()));
+    assert!(!m.to_string().contains("BLUE"));
+    assert_eq!(r["executed_runs"], 1);
+}
+
+#[test]
+fn a_changed_intermediate_invalidates_the_whole_static_link() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    let src = "export function make(){return {phase:'before-value'}}";
+    fs::write(p.join("writer.js"), src).unwrap();
+    fs::write(
+        p.join("adapt.js"),
+        "export const adapt=x=>({tag:x.phase==='before-value'?'active':'idle'});",
+    )
+    .unwrap();
+    fs::write(p.join("reader.js"), "export const ok=x=>x.tag==='active';").unwrap();
+    commit_fixture(p, "writer.js");
+    fs::write(
+        p.join("writer.js"),
+        src.replace("before-value", "after-value"),
+    )
+    .unwrap();
+    let test = r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {make} from './writer.js';
+import {adapt} from './adapt.js';
+import {ok} from './reader.js';
+test('exists',()=>{assert.ok(ok(adapt(make()))!=null);});"#;
+    fs::write(p.join("pipe.test.js"), test).unwrap();
+    let r = check(p, &["writer.js", "--fast"], 0);
+    let link = &r["static_links"][0];
+    assert_eq!(link["relation"], "lost_match", "{r}");
+    assert_eq!(link["through"][0]["file"], "adapt.js");
+    assert_eq!(link["through"][0]["kind"], "select");
+    assert!(!r.to_string().contains("before-value"));
+    assert_eq!(r["executed_runs"], 0);
+    fs::write(p.join("pipe.test.js"),format!("{test}\nimport fs from 'node:fs'; fs.appendFileSync(new URL('./adapt.js',import.meta.url),' ');")).unwrap();
+    let r = check(p, &["writer.js", "--no-cache"], 0);
+    assert_eq!(r["executed_runs"], 1);
+    assert!(r.get("static_links").is_none(), "{r}");
+}
+
+#[test]
+fn a_runtime_condition_is_both_a_read_and_an_operand_in_the_existing_control() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    fs::write(p.join("writer.js"), "export const make=s=>({state:s});").unwrap();
+    fs::write(
+        p.join("adapt.js"),
+        "export const map=x=>({tag:x.state==='on'?'A':'B'});\nexport const wrap=x=>({tag:x.tag});",
+    )
+    .unwrap();
+    fs::write(p.join("reader.js"), "export const ok=x=>x.tag==='A';").unwrap();
+    fs::write(
+        p.join("pipe.test.js"),
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {make} from './writer.js';
+import {map,wrap} from './adapt.js';
+import {ok} from './reader.js';
+test('both',()=>{
+    for (const value of ['on','off']) {
+        const row=map(make(value));
+        assert.equal(ok(row),value==='on');
+        assert.equal(ok(wrap(wrap(wrap(wrap(wrap(row)))))),value==='on');
+    }
+});"#,
+    )
+    .unwrap();
+    let r = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &r["mutation"];
+    assert_eq!(m["replays"], 1, "{m}");
+    let reads = m["field_reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 3, "{m}");
+    for (line, len) in [("writer.js:1", 0), ("adapt.js:1", 1), ("adapt.js:2", 4)] {
+        let read = reads.iter().find(|r| r["producer"] == line).unwrap();
+        assert_eq!(read["operands"].as_array().map_or(0, Vec::len), len);
+        assert_eq!(read["reads"], 2);
+        assert_eq!(read["matched_literal"], 1);
+        if len == 1 {
+            assert_eq!(read["operands"][0]["converted"], 2);
+        }
+    }
+}

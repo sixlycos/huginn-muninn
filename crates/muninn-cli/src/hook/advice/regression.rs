@@ -746,7 +746,10 @@ pub(crate) fn verification(
             continue;
         };
         for link in transfers.compare(file, &before, &delta, &input) {
-            for path in [&link.producer, &link.consumer, &link.via] {
+            for path in [&link.producer, &link.consumer, &link.via]
+                .into_iter()
+                .chain(link.through.iter().map(|step| &step.file))
+            {
                 evidence
                     .observation_inputs
                     .insert(path.clone(), digest(&input[path]));
@@ -784,9 +787,12 @@ pub(crate) fn revalidate(repo: &GitRepoPaths, evidence: &mut crate::verify::evid
             .is_some_and(|text| inputs.get(path) == Some(&digest(text)))
     };
     evidence.questions.retain(|q| unchanged(&q.source));
-    evidence
-        .static_links
-        .retain(|l| unchanged(&l.producer) && unchanged(&l.consumer) && unchanged(&l.via));
+    evidence.static_links.retain(|l| {
+        unchanged(&l.producer)
+            && unchanged(&l.consumer)
+            && unchanged(&l.via)
+            && l.through.iter().all(|s| unchanged(&s.file))
+    });
     evidence
         .observations
         .retain(|s| unchanged(&s.source) && unchanged(&s.test));

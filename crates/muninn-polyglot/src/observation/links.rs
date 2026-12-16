@@ -1,7 +1,23 @@
-//! One explicit call boundary. Only a literal that used to agree with the
+//! Bounded explicit call paths. Only a literal that used to agree with the
 //! other end can generate advice. Names and compared values stay in memory.
 use super::*;
 use std::collections::BTreeMap;
+mod transform;
+pub(super) use transform::{mapping, Mapping};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Step {
+    pub file: String,
+    pub line: usize,
+    pub kind: Kind,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Forward,
+    Project,
+    Select,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Link {
@@ -15,6 +31,11 @@ pub struct Link {
     pub usage: Usage,
     pub changed: String,
     pub slot: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub through: Vec<Step>,
+    // Source positions alone can collide in a single-line module.
+    #[serde(skip)]
+    pub route_id: u64,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +59,8 @@ impl Link {
         self.relation == Relation::LostMatch
             && !all.iter().any(|v| {
                 v.usage == Usage::Comparison
+                    && self.route_id == v.route_id
+                    && self.through == v.through
                     && self.changed == v.changed
                     && self.slot == v.slot
                     && self.producer == v.producer
@@ -53,9 +76,11 @@ struct Symbol {
     file: String,
     name: u64,
 }
+const MAX_CALLS: usize = 6;
 pub struct Route {
-    from: Symbol,
-    to: Symbol,
+    calls: Vec<Symbol>,
+    forwards: Vec<(usize, Step)>,
+    settled: [bool; MAX_CALLS],
     via: String,
     line: usize,
     usage: Usage,
@@ -109,31 +134,15 @@ pub(super) fn direct_input(n: Node<'_>, f: Node<'_>, arg: Option<usize>) -> bool
     arg.is_none() || body.named_child(0) == Some(parent)
 }
 
-pub(super) fn emitted(pair: Node<'_>, f: Node<'_>, field: u64, s: &str) -> Option<u64> {
+pub(super) fn output<'a>(pair: Node<'a>, f: Node<'a>, field: u64, s: &str) -> Option<Node<'a>> {
     if !exported(f) {
         return None;
     }
     let obj = pair.parent()?;
-    let body = f.child_by_field_name("body")?;
-    let mut returned = body;
-    if matches!(body.kind(), "block" | "statement_block") {
-        if body.named_child_count() != 1 {
-            return None;
-        }
-        let ret = body.named_child(0)?;
-        if ret.kind() != "return_statement" {
-            return None;
-        }
-        returned = ret.named_child(0)?;
-    }
-    if returned.kind() == "parenthesized_expression" {
-        returned = returned.named_child(0)?;
-    }
-    if obj != returned || obj.named_child_count() > 32 {
+    if obj != transform::returned(f)? || obj.named_child_count() > 32 {
         return None;
     }
-    let value = assertions::pair(obj, s, field)?;
-    (value.kind() == "string").then(|| literal(value, s))?
+    assertions::pair(obj, s, field)
 }
 
 fn import_path(file: &str, spec: &str) -> Option<String> {
@@ -264,13 +273,15 @@ fn local(n: Node<'_>, s: &str, file: &str, imports: &BTreeMap<u64, Symbol>) -> O
     {
         return None;
     }
-    let (id, _) = call(value, s)?;
+    let mut calls = transform::chain(value, s, imports)?;
+    calls.push(Symbol {
+        file: file.into(),
+        name: q.owner,
+    });
     Some(Route {
-        from: imports.get(&id)?.clone(),
-        to: Symbol {
-            file: file.into(),
-            name: q.owner,
-        },
+        calls,
+        forwards: vec![],
+        settled: [false; MAX_CALLS],
         via: file.into(),
         line: value.start_position().row + 1,
         usage: Usage::Production,
@@ -309,28 +320,12 @@ fn test_call(n: Node<'_>, s: &str, file: &str, imports: &BTreeMap<u64, Symbol>) 
     if args.named_child_count() != 1 {
         return None;
     }
-    let input = args.named_child(0)?;
-    let value = assertions::resolve(input, s)?;
-    if input != value {
-        let mut stmt = outer;
-        while !matches!(
-            stmt.parent()?.kind(),
-            "statement_block" | "block" | "module" | "program"
-        ) {
-            stmt = stmt.parent()?;
-        }
-        let prev = stmt.prev_named_sibling()?;
-        if prev.start_byte() > value.start_byte()
-            || prev.end_byte() < value.end_byte()
-            || prev.named_child_count() != 1
-        {
-            return None;
-        }
-    }
-    let (from, _) = call(value, s)?;
+    let mut calls = transform::chain(args.named_child(0)?, s, imports)?;
+    calls.push(imports.get(&to)?.clone());
     Some(Route {
-        from: imports.get(&from)?.clone(),
-        to: imports.get(&to)?.clone(),
+        calls,
+        forwards: vec![],
+        settled: [false; MAX_CALLS],
         via: file.into(),
         line: outer.start_position().row + 1,
         usage,
@@ -360,7 +355,9 @@ pub fn routes(file: &str, s: &str, test: bool) -> Vec<Route> {
         } else {
             None
         };
-        if let Some(r) = route.filter(|r| r.from.file != r.to.file) {
+        if let Some(r) =
+            route.filter(|r| r.calls.first().map(|c| &c.file) != r.calls.last().map(|c| &c.file))
+        {
             paths.push(r);
         }
     })
@@ -372,15 +369,40 @@ pub fn routes(file: &str, s: &str, test: bool) -> Vec<Route> {
 }
 
 impl Route {
-    pub fn peer(&self, file: &str) -> Option<&str> {
-        if self.from.file == file {
-            Some(&self.to.file)
-        } else if self.to.file == file {
-            Some(&self.from.file)
-        } else {
-            None
-        }
+    pub fn files(&self) -> impl Iterator<Item = &str> {
+        self.calls.iter().map(|c| c.file.as_str())
     }
+
+    // Discover another batch only when a parsed body explicitly delegates.
+    // Each intermediate site remains part of the revision fingerprint.
+    pub fn expand(&mut self, texts: &BTreeMap<String, String>) -> bool {
+        let mut changed = false;
+        let n = self.calls.len();
+        for (i, sym) in self.calls.iter_mut().enumerate() {
+            if self.settled[i] {
+                continue;
+            }
+            let Some(src) = texts.get(&sym.file) else {
+                continue;
+            };
+            if let Some((next, step)) = transform::forward(sym, src, i == 0) {
+                if self.forwards.len() + n >= MAX_CALLS
+                    || self.forwards.iter().any(|(_, s)| s.file == next.file)
+                {
+                    self.forwards.clear();
+                    self.calls.clear();
+                    return false;
+                }
+                self.forwards.push((i, step));
+                *sym = next;
+                changed = true;
+            } else {
+                self.settled[i] = true;
+            }
+        }
+        changed
+    }
+
     pub fn compare(
         &self,
         file: &str,
@@ -388,64 +410,128 @@ impl Route {
         delta: &[Question],
         texts: &BTreeMap<String, String>,
     ) -> Option<Link> {
-        let producer = inventory(Path::new(&self.from.file), texts.get(&self.from.file)?)?;
-        let source = texts.get(&self.to.file)?;
-        let consumer = inventory(Path::new(&self.to.file), source)?;
-        let input = |q: &&Question| q.subject == Subject::InputCase && q.owner == self.to.name;
-        let mut checks = consumer.iter().filter(input);
+        let from = self.calls.first()?;
+        let to = self.calls.last()?;
+        if self.calls.iter().filter(|s| s.file == file).count() != 1 || from.file == to.file {
+            return None;
+        }
+        let data = self
+            .calls
+            .iter()
+            .map(|s| inventory(Path::new(&s.file), texts.get(&s.file)?))
+            .collect::<Option<Vec<_>>>()?;
+        let mut checks = data
+            .last()?
+            .iter()
+            .filter(|q| q.owner == to.name && q.subject == Subject::InputCase);
         let c = checks.next()?;
         if checks.next().is_some() || !c.can_link(self.usage == Usage::Production) {
             return None;
         }
-        let output = |q: &&Question| {
-            q.subject == Subject::ResultField && q.owner == self.from.name && q.field == c.field
-        };
-        let mut outputs = producer.iter().filter(output);
-        let p = outputs.next()?;
-        if outputs.next().is_some() {
-            return None;
+
+        // Trace keys backwards first, then evaluate the old and new string
+        // alternatives forwards. A renamed output must have a unique input.
+        let mut field = c.field;
+        let mut outputs = vec![];
+        for (sym, questions) in self
+            .calls
+            .iter()
+            .zip(&data)
+            .take(self.calls.len() - 1)
+            .rev()
+        {
+            let mut found = questions.iter().filter(|q| {
+                q.owner == sym.name && q.subject == Subject::ResultField && q.field == field
+            });
+            let q = found.next()?;
+            if found.next().is_some() {
+                return None;
+            }
+            outputs.push(q);
+            if outputs.len() < self.calls.len() - 1 {
+                field = q.mapping?.input;
+            }
         }
-        let v = p.emitted?;
-        let old = if file == self.from.file && delta.contains(p) {
-            let mut matches = before.iter().filter(output);
-            let old = matches.next()?.emitted?;
-            if matches.next().is_some() {
-                return None;
-            }
-            old == c.value
-        } else if file == self.to.file && delta.contains(c) {
-            let mut matches = before.iter().filter(input);
-            let old = matches.next()?;
-            if matches.next().is_some()
-                || old.field != c.field
-                || !old.can_link(self.usage == Usage::Production)
-            {
-                return None;
-            }
-            old.value == v
-        } else {
-            return None;
+        outputs.reverse();
+        let old = |q: &Question| {
+            let mut values = before
+                .iter()
+                .filter(|b| b.subject == q.subject && b.owner == q.owner && b.field == q.field);
+            let v = values.next()?;
+            values.next().is_none().then_some(v)
         };
-        let relation = if v == c.value {
+        let mut prior = None;
+        let mut current = None;
+        let mut slot = None;
+        let mut steps = self.forwards.clone();
+        for (i, q) in outputs.iter().copied().enumerate() {
+            let sym = &self.calls[i];
+            let prev = if sym.file == file {
+                slot = Some(delta.iter().position(|v| v == q)?);
+                old(q)?
+            } else {
+                q
+            };
+            if i == 0 {
+                current = q.emitted;
+                prior = prev.emitted;
+            } else {
+                let map = q.mapping?;
+                let previous = prev.mapping?;
+                if map.input != previous.input {
+                    return None;
+                }
+                current = Some(map.apply(current?));
+                prior = Some(previous.apply(prior?));
+                let kind = if map.select.is_some() {
+                    Kind::Select
+                } else {
+                    Kind::Project
+                };
+                steps.push((
+                    i,
+                    Step {
+                        file: sym.file.clone(),
+                        line: q.line,
+                        kind,
+                    },
+                ));
+            }
+        }
+        let expected = if to.file == file {
+            slot = Some(delta.iter().position(|v| v == c)?);
+            let previous = old(c)?;
+            if !previous.can_link(self.usage == Usage::Production) {
+                return None;
+            }
+            previous.value
+        } else {
+            c.value
+        };
+        let relation = if current? == c.value {
             Relation::SameLiteral
-        } else if old {
+        } else if prior? == expected {
             Relation::LostMatch
         } else {
             Relation::DifferentLiteral
         };
+        steps.sort_by_key(|(i, _)| *i);
         Some(Link {
-            producer: self.from.file.clone(),
-            produced_at: p.line,
-            consumer: self.to.file.clone(),
+            producer: from.file.clone(),
+            produced_at: outputs.first()?.line,
+            consumer: to.file.clone(),
             compared_at: c.line,
             via: self.via.clone(),
             call_at: self.line,
             relation,
             usage: self.usage,
-            changed: file.to_owned(),
-            slot: delta
+            changed: file.into(),
+            slot: slot?,
+            route_id: self
+                .calls
                 .iter()
-                .position(|q| q == if file == self.from.file { p } else { c })?,
+                .fold(0, |id, s| hash(&format!("{id}/{}", s.name))),
+            through: steps.into_iter().map(|(_, s)| s).collect(),
         })
     }
 }

@@ -1,4 +1,4 @@
-//! Extend a check with at most one batch of explicitly referenced peers.
+//! Extend a check with a bounded set of explicitly referenced peers.
 //! The ordinary path needs neither an index rebuild nor a directory scan.
 use super::*;
 use muninn_polyglot::observation::links::{routes, Link, Route, Usage};
@@ -32,26 +32,42 @@ impl Links {
             if self.routes.len() == 4 {
                 break;
             }
-            if route.peer(file).is_some_and(candidate) {
+            if route.files().all(candidate) {
                 self.routes.push((file.into(), route));
             }
         }
     }
     pub(in crate::hook::advice::regression) fn load(
-        &self,
+        &mut self,
         repo: &GitRepoPaths,
         texts: &mut BTreeMap<String, String>,
         budget: usize,
     ) {
-        let files = self
-            .routes
-            .iter()
-            .filter_map(|(file, r)| r.peer(file))
-            .filter(|p| !texts.contains_key(*p))
-            .collect::<BTreeSet<_>>();
-        let files: Vec<_> = files.into_iter().take(budget).collect();
-        if !files.is_empty() {
-            texts.extend(read(repo, files));
+        // Prioritize direct references before exploring possible delegates.
+        self.routes
+            .sort_by_key(|(file, r)| !r.files().any(|path| path == file));
+        let mut remaining = budget.min(4);
+        let mut tried = BTreeSet::new();
+        for _ in 0..=4 {
+            self.routes.retain(|(_, r)| r.files().all(candidate));
+            let files = self
+                .routes
+                .iter()
+                .flat_map(|(_, r)| r.files())
+                .filter(|p| !texts.contains_key(*p) && tried.insert((*p).to_owned()))
+                .take(remaining)
+                .collect::<Vec<_>>();
+            if !files.is_empty() {
+                remaining -= files.len();
+                texts.extend(read(repo, files));
+            }
+            let mut more = false;
+            for (_, route) in &mut self.routes {
+                more |= route.expand(texts);
+            }
+            if !more {
+                break;
+            }
         }
     }
     pub(in crate::hook::advice::regression) fn compare(
@@ -77,12 +93,22 @@ pub(super) fn review(
 ) -> Option<String> {
     let file = &row.file;
     let identity = |link: &Link| {
-        let (other, line) = if &link.producer == file {
-            (&link.consumer, link.compared_at)
-        } else {
-            (&link.producer, link.produced_at)
-        };
-        digest(&format!("{other}\0{line}\0{}", digest(&texts[other])))
+        let mut id = link.route_id.to_string();
+        for (path, line) in [
+            (&link.producer, link.produced_at),
+            (&link.consumer, link.compared_at),
+        ] {
+            id.push_str(&format!("\0{path}\0{line}\0{}", digest(&texts[path])));
+        }
+        for step in &link.through {
+            id.push_str(&format!(
+                "\0{}\0{}\0{}",
+                step.file,
+                step.line,
+                digest(&texts[&step.file])
+            ));
+        }
+        digest(&id)
     };
     for link in facts.iter().filter(|l| l.usage == Usage::Comparison) {
         let bound = Focus {
@@ -108,8 +134,18 @@ pub(super) fn review(
     let b = format!("{}:{}", link.consumer, link.compared_at);
     let sites = if &link.producer == file {
         format!("{a} · to {b}")
-    } else {
+    } else if &link.consumer == file {
         format!("{b} · from {a}")
+    } else {
+        format!("{file}:{} · to {b}", row.questions[link.slot].line)
     };
+    if let Some(step) = link.through.first() {
+        let detail = if &link.producer != file && &link.consumer != file {
+            format!("from {a}")
+        } else {
+            format!("via {}:{}", step.file, step.line)
+        };
+        return Some(format!("{sites} · {detail} · The final value differs from the branch comparison. Check the composed result."));
+    }
     Some(format!("{sites} · Returned literal differs from the branch comparison. Check the result with the producer's output."))
 }

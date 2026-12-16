@@ -170,3 +170,18 @@ fn cross_file_gaps_need_both_endpoints_at_the_expected_step() {
     p["cases"][0]["events"][2]["expect"]["gap"]["peer"]["file"] = json!("panel.js");
     assert_eq!(run(&p.to_string(), &[]).status.code(), Some(2));
 }
+
+#[test]
+fn transformations_need_the_right_sites_and_timing_without_extra_hints() {
+    let r = report(include_str!("../../../examples/replay-transfers.json"), &[]);
+    let score = &r["groups"]["simulated"]["candidate"];
+    assert_eq!(score["hits"], 10);
+    assert_eq!(score["expected_quiet"], 86);
+    assert_eq!(score["unexpected_hints"], 0);
+    for c in r["cases"].as_array().unwrap() {
+        for e in c["steps"].as_array().unwrap() {
+            assert_eq!(e["candidate"]["matched"], true, "{c}");
+            assert_eq!(e["candidate"]["action"], "unchanged");
+        }
+    }
+}

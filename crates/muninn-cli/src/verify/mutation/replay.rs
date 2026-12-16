@@ -303,7 +303,25 @@ impl Snapshot {
                     || !(1..=50000).contains(&r.count)
                     || r.same > r.count
                     || r.matched > r.count
-                    || !pairs.insert((r.from, r.to))
+                    || r.path.len() > 4
+                    || r.path.iter().enumerate().any(|(i, op)| {
+                        let next = r.path.get(i + 1).map_or(r.from, |v| v.site);
+                        let (Some(source), Some(output)) =
+                            (self.fields.get(op.site), self.fields.get(next))
+                        else {
+                            return true;
+                        };
+                        !source.output
+                            || source.function >= self.sites.len()
+                            || !output.inputs.contains(&Some(source.key))
+                            || op.retained > r.count
+                            || op.converted > r.count
+                    })
+                    || !pairs.insert((
+                        r.from,
+                        r.to,
+                        r.path.iter().map(|p| p.site).collect::<Vec<_>>(),
+                    ))
             })
             || trace.unobserved.len() > 64
             || trace
