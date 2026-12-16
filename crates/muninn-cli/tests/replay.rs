@@ -150,3 +150,23 @@ fn timing_controls_score_the_first_actionable_check_and_all_quiet_steps() {
         }
     }
 }
+
+#[test]
+fn cross_file_gaps_need_both_endpoints_at_the_expected_step() {
+    let pack = include_str!("../../../examples/replay-links.json");
+    let r = report(pack, &[]);
+    let score = &r["groups"]["simulated"]["candidate"];
+    assert_eq!(score["hits"], 5);
+    assert_eq!(score["expected_quiet"], 59);
+    assert_eq!(score["unexpected_hints"], 0);
+    for c in r["cases"].as_array().unwrap() {
+        for e in c["steps"].as_array().unwrap() {
+            assert_eq!(e["candidate"]["matched"], true, "{c}");
+            assert_eq!(e["candidate"]["action"], "unchanged");
+        }
+    }
+    let mut p: Value = serde_json::from_str(pack).unwrap();
+    p["cases"].as_array_mut().unwrap().truncate(1);
+    p["cases"][0]["events"][2]["expect"]["gap"]["peer"]["file"] = json!("panel.js");
+    assert_eq!(run(&p.to_string(), &[]).status.code(), Some(2));
+}

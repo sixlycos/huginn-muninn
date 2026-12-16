@@ -22,7 +22,18 @@ struct Unobserved {
     connection: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct FieldRead {
+    producer: String,
+    consumer: String,
+    reads: usize,
+    same_value: usize,
+    matched_literal: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    field_reads: Vec<FieldRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unobserved: Option<Unobserved>,
     status: Outcome,
@@ -70,6 +81,9 @@ impl Report {
             "{} · {} extra run(s), {}ms",
             self.reason, self.replays, self.elapsed_ms
         ));
+        if let Some(f) = self.field_reads.first() {
+            line.push_str(&format!("\n  field read · {} → {} · {} reads · {} retained the returned value · {} matched the comparison",f.producer,f.consumer,f.reads,f.same_value,f.matched_literal));
+        }
         if let Some(gap) = &self.unobserved {
             line.push_str(&format!(
                 "\n  ? {} · both functions ran, but no matching handoff was observed. Test them together.",
@@ -123,7 +137,17 @@ impl Edge {
     }
 }
 #[derive(Deserialize)]
+struct ReadCount {
+    from: usize,
+    to: usize,
+    count: usize,
+    same: usize,
+    matched: usize,
+}
+
+#[derive(Deserialize)]
 struct Trace {
+    fields: Vec<ReadCount>,
     overflow: bool,
     observed: Vec<Edge>,
     unobserved: Vec<[usize; 3]>,
@@ -222,6 +246,7 @@ impl<'a> Plan<'a> {
     pub fn run(self, root: &Path, inspected: &[String], status: Status, timeout: u64) -> Report {
         let start = Instant::now();
         let mut report = Report {
+            field_reads: vec![],
             unobserved: None,
             status: Outcome::Skipped,
             reason: String::new(),
@@ -274,6 +299,21 @@ fn diagnose(
     let (status, control, trace) = snapshot.run(v, "observe", &[], timeout, r)?;
     if status != 0 || control != original {
         return Err("control did not reproduce the original passing tests");
+    }
+    for item in &trace.fields {
+        let a = snapshot.fields[item.from];
+        let b = snapshot.fields[item.to];
+        let producer = &snapshot.sites[a.function].0;
+        let consumer = &snapshot.sites[b.function].0;
+        if producer != consumer {
+            r.field_reads.push(FieldRead {
+                producer: format!("{producer}:{}", a.line),
+                consumer: format!("{consumer}:{}", b.line),
+                reads: item.count,
+                same_value: item.same,
+                matched_literal: item.matched,
+            });
+        }
     }
     let focus = |site: usize| inspected.contains(&snapshot.sites[site].0);
     let at = |i: usize| {

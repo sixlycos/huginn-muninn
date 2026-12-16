@@ -1,0 +1,544 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": 1,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "import {event as read} from './sensor.js';\nexport function active(){const item=read(); return item.kind === 'warm'}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: panel.js\n@@\n-export function active(){const item=read(); return item.kind === 'warm'}\n+export function active(){const item=read(); return item.kind === 'hot'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --check panel.js",
+          "expect": {
+            "gap": {
+              "file": "panel.js",
+              "line": 2,
+              "peer": {
+                "file": "sensor.js",
+                "line": 1
+              }
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "node --check panel.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "source": "simulated",
+      "base": {
+        "factory.py": "def row(): return {'stage': 'active'}\n",
+        "badge.py": "from factory import row as build\ndef badge():\n    info = build()\n    return info['stage'] == 'active'\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: badge.py\n@@\n-    return info['stage'] == 'active'\n+    return info['stage'] == 'ready'\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- badge.py",
+          "expect": {
+            "gap": {
+              "file": "badge.py",
+              "line": 4,
+              "peer": {
+                "file": "factory.py",
+                "line": 1
+              }
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- badge.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": {
+            "gap": {
+              "file": "sensor.js",
+              "line": 1,
+              "peer": {
+                "file": "panel.js",
+                "line": 1
+              }
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "source": "simulated",
+      "base": {
+        "factory.py": "def row(): return {'stage': 'active'}\n",
+        "badge.py": "def badge(info): return info['stage'] == 'active'\n",
+        "test_badge.py": "from factory import row\nfrom badge import badge as show\ndef test_badge():\n    assert show(row()) is not None\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: factory.py\n@@\n-def row(): return {'stage': 'active'}\n+def row(): return {'stage': 'ready'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_badge.py",
+          "expect": {
+            "gap": {
+              "file": "factory.py",
+              "line": 1,
+              "peer": {
+                "file": "badge.py",
+                "line": 1
+              }
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "pytest test_badge.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: panel.js\n@@\n-export function active(item){return item.kind === 'warm'}\n+export function active(item){return item.kind === 'hot'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": {
+            "gap": {
+              "file": "panel.js",
+              "line": 1,
+              "peer": {
+                "file": "sensor.js",
+                "line": 1
+              }
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'cold'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.color === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show({kind:'warm'});\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(convert(read()));\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nfunction demo(read){return show(read())}\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind !== 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(x){return {kind:x?'warm':'hot',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(x){return {kind:x?'warm':'hot',id:4}}\n+export function event(x){return {kind:x?'hot':'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(x){return {kind:'warm',...x}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(x){return {kind:'warm',...x}}\n+export function event(x){return {kind:'hot',...x}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './other.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 15,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.equal(shown,false);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 16,
+      "source": "simulated",
+      "base": {
+        "sensor.js": "export function event(){return {kind:'warm',id:4}}\n",
+        "panel.js": "export function active(item){return item.kind === 'warm' || item.kind === 'hot'}\n",
+        "view.test.js": "import {event as read} from './sensor.js';\nimport {active as show} from './panel.js';\nconst shown=show(read());\nassert.ok(shown != null);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: sensor.js\n@@\n-export function event(){return {kind:'warm',id:4}}\n+export function event(){return {kind:'hot',id:4}}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test view.test.js",
+          "expect": "quiet"
+        }
+      ]
+    }
+  ]
+}

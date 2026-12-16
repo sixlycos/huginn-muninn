@@ -6,6 +6,8 @@ use std::path::Path;
 use tree_sitter::{Node, Parser};
 
 mod checks;
+mod fields;
+pub use fields::FieldSite;
 mod wiring;
 pub use checks::{observe_assertions, weakened_assertion};
 pub use wiring::Wiring;
@@ -99,10 +101,23 @@ pub fn instrument_module(
         if id >= LIMIT {
             break;
         }
-        let enter = format!(";const {INPUT}=globalThis.{PROBE}.enter({id},[{params}]);");
-        let leave = format!("globalThis.{PROBE}.leave({id},{INPUT},(");
+        let mut enter = format!(";const {INPUT}=globalThis.{PROBE}.enter({id},[{params}]);");
+        let leave = format!(" globalThis.{PROBE}.leave({id},{INPUT},(");
+        let mut ranges = Vec::new();
+        if body.kind() == "statement_block"
+            && (returns(body, &mut ranges, 0).is_none() || ranges.is_empty())
+        {
+            continue;
+        }
+        let mut inner = Vec::new();
+        let (extra, has_outputs) = fields::insert(wiring, body, src, id, &params, &mut inner);
+        let close = if has_outputs {
+            "),__muninnFields)"
+        } else {
+            "))"
+        };
+        enter.push_str(&extra);
         if body.kind() == "statement_block" {
-            let mut ranges = Vec::new();
             let mut c = body.walk();
             // Preserve directive prologues such as 'use strict'.
             let mut start = body.start_byte() + 1;
@@ -118,17 +133,18 @@ pub fn instrument_module(
                     break;
                 }
             }
-            if returns(body, &mut ranges, 0).is_none() || ranges.is_empty() {
-                continue;
-            }
             edits.push((start, enter));
-            for r in ranges {
+            for r in &ranges {
                 edits.push((r.start, leave.clone()));
-                edits.push((r.end, "))".to_owned()));
+            }
+            edits.extend(inner);
+            for r in ranges {
+                edits.push((r.end, close.to_owned()));
             }
         } else {
             edits.push((body.start_byte(), format!("{{{enter}return {leave}")));
-            edits.push((body.end_byte(), "))}".to_owned()));
+            edits.extend(inner);
+            edits.push((body.end_byte(), format!("{close}}}")));
         }
         positions.push(f.start_byte());
         lines.push(f.start_position().row + 1);
@@ -138,6 +154,7 @@ pub fn instrument_module(
     }
     let mut out = String::new();
     let mut last = 0;
+    edits.sort_by_key(|(at, _)| *at);
     for (at, insert) in edits {
         out.push_str(src.get(last..at)?);
         out.push_str(&insert);

@@ -89,6 +89,7 @@ pub(super) struct Snapshot {
     deps: Vec<(PathBuf, PathBuf)>,
     pub sites: Vec<(String, usize)>,
     pub connections: Vec<[usize; 3]>,
+    pub fields: Vec<flow::FieldSite>,
     session: tempfile::TempDir,
 }
 
@@ -188,6 +189,7 @@ impl Snapshot {
             files,
             sites,
             connections: wiring.connections(),
+            fields: wiring.fields,
             deps,
             session,
         })
@@ -286,7 +288,23 @@ impl Snapshot {
             return None;
         }
         let trace: Trace = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        let mut pairs = BTreeSet::new();
         if trace.overflow
+            || trace.fields.len() > 128
+            || trace.fields.iter().any(|r| {
+                let (Some(a), Some(b)) = (self.fields.get(r.from), self.fields.get(r.to)) else {
+                    return true;
+                };
+                !a.output
+                    || b.output
+                    || a.key != b.key
+                    || a.function >= self.sites.len()
+                    || b.function >= self.sites.len()
+                    || !(1..=50000).contains(&r.count)
+                    || r.same > r.count
+                    || r.matched > r.count
+                    || !pairs.insert((r.from, r.to))
+            })
             || trace.unobserved.len() > 64
             || trace
                 .unobserved

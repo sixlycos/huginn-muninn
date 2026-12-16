@@ -35,6 +35,8 @@ struct Sample {
     signal: Signal,
     #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<(usize, usize)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer: Option<(usize, usize)>,
     action: Action,
     elapsed_us: u64,
     hint_bytes: usize,
@@ -89,14 +91,33 @@ impl Sample {
             .flatten()
             .and_then(|s| s.rsplit_once(':'))
             .and_then(|(file, line)| location(file, line.parse().ok()?));
+        let peer = target.and_then(|_| {
+            let part = note.split(" · ").nth(3)?;
+            let (file, line) = part
+                .strip_prefix("from ")
+                .or_else(|| part.strip_prefix("to "))?
+                .rsplit_once(':')?;
+            location(file, line.parse().ok()?)
+        });
         let matched = expect.map(|e| match e {
             Expect::Quiet => signal == Signal::Quiet,
             Expect::Hint => signal != Signal::Quiet,
-            Expect::Gap { file, line } => target.is_some() && target == location(file, *line),
+            Expect::Gap {
+                file,
+                line,
+                peer: expected,
+            } => {
+                target.is_some()
+                    && target == location(file, *line)
+                    && expected
+                        .as_ref()
+                        .is_none_or(|p| peer.is_some() && peer == location(&p.file, p.line))
+            }
         });
         Ok(Self {
             signal,
             target,
+            peer,
             action,
             elapsed_us,
             hint_bytes: note.len(),

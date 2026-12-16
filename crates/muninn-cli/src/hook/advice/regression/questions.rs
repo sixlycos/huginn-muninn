@@ -6,6 +6,7 @@ use crate::verify::evidence::observe;
 use muninn_polyglot::observation::{difference, inventory, Question, Subject};
 use std::collections::VecDeque;
 
+pub(super) mod links;
 mod plan;
 use plan::{Check, Scope};
 
@@ -30,6 +31,9 @@ pub(super) struct Pending {
 struct Focus {
     slot: usize,
     test: Option<(String, u64)>,
+    // A composed assertion covers only this exact peer revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer: Option<u64>,
 }
 type Queue = VecDeque<Pending>;
 pub(super) type Tracking = BTreeMap<String, Pending>;
@@ -230,14 +234,36 @@ fn examine(
     let entries = entries
         .or_else(|| status.as_ref().map(|s| s.entries.as_slice()))
         .unwrap_or_default();
-    let rows = pending
+    // A named downstream syntax check may be the only reference to an
+    // upstream edit. Consult only the named source. Never search for callers.
+    let mut rows = pending
+        .clone()
         .filter_map(|r| Some((r, Scope::for_file(&r.file, checks, entries)?)))
         .take(4)
         .collect::<Vec<_>>();
+    let downstream = match checks {
+        [Check::Static(Some(file))] if candidate(file) => Some(*file),
+        _ => None,
+    };
+    if let Some(file) = downstream {
+        for r in pending
+            .filter(|r| {
+                r.file != file
+                    && file.ends_with(".py") == r.file.ends_with(".py")
+                    && r.questions.iter().any(Question::produces_literal)
+            })
+            .take(4 - rows.len())
+        {
+            rows.push((r, Scope::default()));
+        }
+    }
     if rows.is_empty() {
         return None;
     }
     let mut names: BTreeSet<_> = rows.iter().map(|(r, _)| r.file.clone()).collect();
+    if let Some(file) = downstream {
+        names.insert(file.into());
+    }
     for check in checks {
         if let Check::Test(test) = check {
             names.insert((*test).to_owned());
@@ -253,7 +279,7 @@ fn examine(
         }
     }
     for (r, scope) in &rows {
-        if !scope.direct {
+        if !scope.direct && (scope.static_check || scope.delivery || scope.suite) {
             for name in test_paths(&r.file, None) {
                 if names.len() >= 10 {
                     break;
@@ -266,7 +292,30 @@ fn examine(
             }
         }
     }
-    let texts = read(repo, names.iter().map(String::as_str).collect());
+    let mut texts = read(repo, names.iter().map(String::as_str).collect());
+    let mut links = links::Links::default();
+    for (r, scope) in &rows {
+        let Some(source) = texts.get(&r.file).filter(|s| digest(s) == r.revision) else {
+            continue;
+        };
+        if scope.direct {
+            for check in checks {
+                if let Check::Test(test) = check {
+                    if let Some(text) = texts.get(*test) {
+                        links.add(&r.file, test, text, &r.questions);
+                    }
+                }
+            }
+        } else if scope.static_check || scope.delivery {
+            links.add(&r.file, &r.file, source, &r.questions);
+        } else if let Some(file) = downstream {
+            if let Some(text) = texts.get(file) {
+                links.add(&r.file, file, text, &r.questions);
+            }
+        }
+    }
+    links.load(repo, &mut texts, 10usize.saturating_sub(names.len()));
+    let mut transfer = None;
     let mut updates = vec![];
     let mut direct_gap = None;
     let mut nearby_gap = None;
@@ -278,7 +327,8 @@ fn examine(
         }
         let addressed = |slot| {
             r.addressed.iter().any(|a| {
-                a.slot == slot
+                a.peer.is_none()
+                    && a.slot == slot
                     && a.test.as_ref().is_none_or(|(test, rev)| {
                         texts.get(test).is_some_and(|t| digest(t) == *rev)
                     })
@@ -301,7 +351,7 @@ fn examine(
                     _ => (),
                 }
             }
-        } else {
+        } else if scope.static_check || scope.delivery || scope.suite {
             for (test, raw) in texts.iter().filter(|(f, _)| is_test_rel_path(f)) {
                 observe(&mut sites, &r.file, &r.questions, test, raw);
             }
@@ -334,9 +384,13 @@ fn examine(
                 update.focus.push(Focus {
                     slot: site.slot,
                     test,
+                    peer: None,
                 });
             }
         }
+        let facts = links.compare(&r.file, &r.baseline, &r.questions, &texts);
+        let gap = links::review(&facts, r, &texts, &mut update.focus);
+        transfer = transfer.or(gap);
         if (scope.static_check || scope.delivery) && !scope.direct && !scope.suite {
             for (slot, q) in r.questions.iter().enumerate() {
                 if addressed(slot) || sites.iter().any(|s| s.slot == slot) {
@@ -374,7 +428,7 @@ fn examine(
             updates.push(update);
         }
     }
-    let detail = direct_gap.or(nearby_gap).or(input).or(result);
+    let detail = transfer.or(direct_gap).or(nearby_gap).or(input).or(result);
     if detail.is_none() && updates.is_empty() {
         return None;
     }

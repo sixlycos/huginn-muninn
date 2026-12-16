@@ -47,11 +47,21 @@ The advisory can recognize literal paths in `git diff --check -- file`, includin
 
 The parser handles a subset of JavaScript, TypeScript and Python. It looks for named functions, direct field comparisons against literals, returned object or dictionary entries, named imports and simple equality assertions. Dynamic calls, aliases through other modules, complex fixtures and framework setup can hide relevant evidence. The edit path tracks up to four eligible sources per patch and eight questions per source. Parsing skips files over 96 KiB and has local time and node limits. Hook checks read at most ten eligible files, including current sources and nearby tests. The CLI can use the existing verifier's test links. No coverage instrumentation or extra project execution is involved.
 
+### Following a field across files
+
+Suppose a producer returns a record with a string status. A consumer checks that status before taking a branch. If one side changes, a test checking only that the result exists may still pass. The project hook can point to both ends when changing one side breaks a previously matching comparison. A direct comparison of the composed result can quiet that reminder while the source, peer and test revisions agree. This represents check intent only.
+
+In `verify --json`, `static_links` describes source relationships. Match `changed` and `slot` to a question's `source` and `slot`. Each entry includes the return and comparison locations, the connecting file and call line, and whether the connection comes from production code, a presence check or a direct comparison. `same_literal` and `different_literal` compare the current source expressions. `lost_match` means the previous expression on the edited side matched the current opposite side and the new one differs. This can be deliberate. No branch execution is implied. Changes to either end or the connecting file during verification discard the association.
+
+This analysis follows explicit named imports, including aliases, through a local binding or a composed call in a test. It handles a limited set of synchronous JavaScript, TypeScript and Python functions, plain returned objects or dictionaries with string literals, and simple equality checks. It skips ambiguous branches, spreads, dynamic transformations, shadowed bindings and unresolved paths. The hook inspects up to four candidate connections within its existing file budget. It uses the normal eligibility filters and does not search the repository for callers.
+
+The optional Node control described below reports `mutation.field_reads` independently. An entry connects the line producing a field with a strict equality comparison in another file. `reads` counts actual reads through the same returned object passed as an argument. `same_value` counts reads equal to the emitted value under `Object.is`. `matched_literal` counts reads equal to the comparison literal under JavaScript strict equality. Counts can differ after a write. Repeated reads count separately. Copies and independently constructed objects have no shared identity. This diagnostic supports selected plain object literals and direct parameter property comparisons. It neither follows arbitrary data transformations nor proves that an assertion checked the result. Missing observations are inconclusive.
+
 ### Challenging a passing test
 
 Use `muninn verify path/to/file.test.ts --mutate --json` only when the project and test are trusted and safe to repeat. Choose one file selected by a direct `node --test` project command. The configured `--import tsx` loader and test concurrency are supported. Opaque scripts, custom setup, chained groups and multiple eligible files can leave the diagnostic skipped. Ordinary verification and hooks never enable it automatically. It cannot be combined with `--fast` or saved logs.
 
-The selected test runs fresh in normal verification. After a passing check, a control replay observes supported synchronous JavaScript and TypeScript module functions. A connection requires at least two different prior outputs found as later inputs, matched by exact string value (4–2048 UTF-16 units) or object identity. Equal strings alone cannot establish causality. Each replay has a 15-second ceiling or the shorter verifier timeout.
+The selected test runs fresh in normal verification. After a passing check, a control replay observes supported synchronous JavaScript and TypeScript module functions. Selecting a mutation requires at least two different prior outputs found as later inputs, matched by exact string value (4–2048 UTF-16 units) or object identity. Equal strings alone cannot establish causality. Each replay has a 15-second ceiling or the shorter verifier timeout.
 
 The control can also observe operands of direct Node `assert` calls in the test file. For example, `assert.ok(rows.every(isValid))` passes for an empty array. A second replay prioritizes a connection with such a check over a busier connection. It replaces nonempty array or string results with an empty value. When only some inputs have an identified weak check, a temporary selection of up to 128 input tags can narrow the change to those inputs. A recognized direct comparison on the same sample cancels its weak classification. Without specific evidence the diagnostic can still try a whole connection, favoring files under inspection and more distinct inputs. A missing comparison only breaks a tie.
 
@@ -65,7 +75,7 @@ Separately, the edit hook can flag a direct `apply_patch` replacement of a known
 | --- | --- |
 | `survived` | The changed result went undetected. Check whether that result matters to the contract. |
 | `caught` | The changed behavior triggered an assertion failure. This is evidence for one specific change. |
-| `no_flow` | No supported pair had enough observed inputs. |
+| `no_flow` | No supported mutation had enough observed inputs. Field reads may still be available. |
 | `skipped` | The project check did not pass or there was no single supported target. |
 | `inconclusive` | A replay or transcript was incomplete, inconsistent or failed without clear assertion evidence. |
 

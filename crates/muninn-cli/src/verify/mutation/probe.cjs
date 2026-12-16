@@ -1,6 +1,6 @@
 'use strict';
 // Preloaded only in a disposable copy. Return values live in this process.
-// Strings match by value, objects by identity. Do not inspect object fields.
+// Match objects by identity. Never enumerate fields or invoke an extra getter.
 const {readFileSync, writeFileSync} = require('node:fs');
 const {isProxy} = require('node:util').types;
 const {threadId} = require('node:worker_threads');
@@ -60,9 +60,39 @@ function enter(id, args) {
   return match;
 }
 
-function leave(id, input, value) {
+// Only the control run contributes transfer evidence. Values never enter
+// the transcript. A separate object with identical fields has no origin.
+const returned = new WeakMap(), reads = new Map();
+let fieldCount = 0, truncated = false;
+function put(fields, site, key, value) {
+  if (target === 'observe' && !truncated) {
+    if (++fieldCount > 50000) truncated = true;
+    else fields.push({site,key,value});
+  }
+  return value;
+}
+function read(site, key, original, receiver, value, expected) {
+  if (truncated || target !== 'observe' || receiver !== original) return value;
+  const fields = returned.get(receiver);
+  if (!fields) return value;
+  const output = fields.find(f => f.key === key);
+  if (!output) return value;
+  const pair = output.site + '/' + site;
+  if (!reads.has(pair)) {
+    if (reads.size >= 128) {truncated = true; return value;}
+    reads.set(pair, {from:output.site,to:site,count:0,same:0,matched:0});
+  }
+  const fact = reads.get(pair);
+  if (++fact.count > 50000) truncated = true;
+  if (Object.is(output.value, value)) fact.same++;
+  if (value === expected) fact.matched++;
+  return value;
+}
+
+function leave(id, input, value, fields) {
   if (overflow) return value;
   const index = table(value);
+  if (fields?.length && index === objects) returned.set(value,fields);
   if (producers.has(id)) record(producers,id,value);
   let output;
   if (index) {
@@ -123,7 +153,7 @@ function check(value, line, kind) {
   return value;
 }
 
-Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave, check})});
+Object.defineProperty(globalThis, '__muninnFlow', {value: Object.freeze({enter, leave, check, put, read})});
 process.once('exit', () => {
   if (!calls) return;
   const observed = [];
@@ -149,6 +179,6 @@ process.once('exit', () => {
     return false;
   });
   try {
-    writeFileSync(trace, JSON.stringify({overflow,observed,unobserved}), {flag:'wx',mode:0o600});
+    writeFileSync(trace, JSON.stringify({overflow,observed,unobserved,fields:truncated ? [] : Array.from(reads.values())}), {flag:'wx',mode:0o600});
   } catch { /* Missing observations are inconclusive. */ }
 });

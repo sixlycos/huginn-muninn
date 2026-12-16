@@ -10,6 +10,8 @@ cargo run --quiet --locked --bin muninn -- replay examples/replay.json
 
 The [timing pack](../examples/replay-timing.json) adds multi-step controls. It tests complementary assertions, changes between checks, path scope, repeated checks and quiet reads. Use the same command with `examples/replay-timing.json`. Score each event so that an advisory on the wrong step cannot earn a hit.
 
+The [cross-file pack](../examples/replay-links.json) scores both ends of a source relationship. For example, `{"gap":{"file":"view.js","line":4,"peer":{"file":"events.js","line":2}}}` requires the changed site and its counterpart on the same event. A generic reminder with only one site counts as a wrong target. JSON reports the optional `peer` using the same ordinal and line convention as `target`. Replaying an edit and a shell observation cannot provide runtime field reads.
+
 To compare releases, supply absolute paths to trusted Muninn binaries. With one binary, it serves as the baseline and the running CLI serves as the candidate. With two, the running CLI is just the evaluator.
 
 ```sh

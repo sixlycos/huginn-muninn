@@ -2329,3 +2329,54 @@ fn direct_checks_merge_across_multiple_files_but_do_not_credit_an_unselected_nei
     assert!(hint.to_string().contains("another field"), "{hint}");
     assert!(p.receipt().is_null());
 }
+
+#[test]
+fn cross_file_comparison_is_specific_to_the_producer_consumer_and_test_snapshots() {
+    for change in ["consumer", "test", "reverse"] {
+        let p = Project::new();
+        let file = "src/sender.ts";
+        let old = "export function emit(){return {state:'draft'}}";
+        let new = old.replace("draft", "ready");
+        save(&p, file, &new);
+        let receiver = "export function accept(x){return x.state === 'draft'}";
+        save(&p, "src/receiver.ts", receiver);
+        let test = "import {emit} from './sender.ts';\nimport {accept} from './receiver.ts';\nconst row=emit();\nconst ok=accept(row);\nassert.equal(ok,false);";
+        save(&p, "src/check.test.ts", test);
+        save(
+            &p,
+            "src/basic.test.ts",
+            &test.replace("assert.equal(ok,false);", "assert.ok(ok !== null);"),
+        );
+        p.workflow(saved(&p, file, old, &new));
+        let run = |cmd| p.workflow(intent(&p, cmd));
+        if change == "reverse" {
+            let code="import {emit} from './sender.ts';\nexport function show(){const row=emit();return row.state==='draft'}";
+            save(&p, "src/page.ts", code);
+            assert_eq!(run("node --check src/receiver.ts"), json!({}));
+            let hint = run("node --check src/page.ts");
+            assert!(
+                hint.to_string()
+                    .contains("src/sender.ts:1 · to src/page.ts:2"),
+                "{hint}"
+            );
+            continue;
+        }
+        assert_eq!(
+            run("node --test src/check.test.ts src/basic.test.ts"),
+            json!({})
+        );
+        assert_eq!(run("node --test src/basic.test.ts"), json!({}));
+        if change == "consumer" {
+            save(&p, "src/receiver.ts", &format!("// changed\n{receiver}"));
+        } else {
+            save(&p, "src/check.test.ts", "// removed");
+        }
+        let hint = run("node --test src/basic.test.ts");
+        assert!(
+            hint.to_string()
+                .contains("src/sender.ts:1 · to src/receiver.ts:"),
+            "{change} {hint}"
+        );
+        assert!(p.receipt().is_null());
+    }
+}

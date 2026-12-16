@@ -1100,3 +1100,95 @@ fn assertions_and_execution_are_independent_axes_of_evidence() {
     assert!(report.get("observations").is_none() && report.get("questions").is_none());
     assert_eq!(report["test_evidence"]["rank.test.js"], "passed");
 }
+
+#[test]
+fn cross_file_reads_follow_actual_objects_without_repeating_access_or_leaking_values() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    fs::write(
+        p.join("writer.js"),
+        "export const create = x => ({\n  state: x,\n  extra: x\n});\n",
+    )
+    .unwrap();
+    fs::write(
+        p.join("reader.js"),
+        "export function use(x){\n  return x.state === 'ready-sample';\n}\n",
+    )
+    .unwrap();
+    let test = r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {create} from './writer.js';
+import {use} from './reader.js';
+test('read the actual input',()=>{
+  assert.equal(use(create('ready-sample')),true);
+  assert.equal(use(create('other-sample')),false);
+  const changed=create('other-sample');
+  let hits=0;
+  Object.defineProperty(changed,'state',{get(){ hits++; return 'ready-sample'; }});
+  assert.equal(use(changed),true);
+  assert.equal(hits,1);
+  assert.equal(use({...create('ready-sample')}),true);
+  assert.equal(use({state:'ready-sample'}),true);
+});"#;
+    fs::write(p.join("pipe.test.js"), test).unwrap();
+    let normal = check(p, &["pipe.test.js"], 0);
+    assert!(normal.get("mutation").is_none());
+    let r = check(p, &["pipe.test.js", "--mutate"], 0);
+    let m = &r["mutation"];
+    assert_eq!(
+        m["field_reads"],
+        serde_json::json!([{"producer":"writer.js:2","consumer":"reader.js:2","reads":3,"same_value":2,"matched_literal":2}]),
+        "{m}"
+    );
+    assert_eq!(m["replays"], 1);
+    assert_eq!(r["executed_runs"], 1);
+    assert!(!r.to_string().contains("ready-sample"));
+    let unrelated = test
+        .replace("use(create(", "use(copy(create(")
+        .replace("sample')),", "sample'))),")
+        .replace("use(changed)", "use(copy(changed))")
+        .replace("test('read", "const copy=x=>({...x});\ntest('read");
+    fs::write(p.join("pipe.test.js"), unrelated).unwrap();
+    let other = check(p, &["pipe.test.js", "--mutate"], 0);
+    assert_eq!(other["mutation"]["replays"], 1);
+    assert!(other["mutation"].get("field_reads").is_none());
+}
+
+#[test]
+fn cross_file_static_evidence_is_revalidated_at_both_ends() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    let src="import {make} from './writer.js';\nexport function view(){const row=make(); return row.kind==='before-value'}\n";
+    fs::write(
+        p.join("writer.js"),
+        "export function make(){return {kind:'before-value'}}",
+    )
+    .unwrap();
+    fs::write(p.join("reader.js"), src).unwrap();
+    commit_fixture(p, "reader.js");
+    fs::write(
+        p.join("reader.js"),
+        src.replace("before-value", "after-value"),
+    )
+    .unwrap();
+    let test="import test from 'node:test';\nimport {view} from './reader.js';\ntest('exercise',()=>{view();});";
+    fs::write(p.join("pipe.test.js"), test).unwrap();
+    let r = check(p, &["reader.js", "--fast"], 0);
+    assert_eq!(r["static_links"][0]["relation"], "lost_match", "{r}");
+    assert_eq!(r["static_links"][0]["producer"], "writer.js");
+    assert_eq!(r["static_links"][0]["compared_at"], 2);
+    assert!(!r.to_string().contains("before-value"));
+    assert_eq!(r["executed_runs"], 0);
+    let r = check(p, &["reader.js"], 0);
+    assert_eq!(r["static_links"][0]["relation"], "lost_match");
+    fs::write(p.join("pipe.test.js"),format!("{test}\nimport fs from 'node:fs'; fs.appendFileSync(new URL('./writer.js',import.meta.url),' ');")).unwrap();
+    let r = check(p, &["reader.js", "--no-cache"], 0);
+    assert_eq!(r["executed_runs"], 1);
+    assert!(r.get("static_links").is_none(), "{r}");
+}

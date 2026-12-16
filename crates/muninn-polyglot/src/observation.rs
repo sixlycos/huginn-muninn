@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 mod assertions;
+pub mod links;
 pub use assertions::observations;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +37,25 @@ pub struct Question {
     value: u64,
     negated: bool,
     arg: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    emitted: Option<u64>,
+    #[serde(default)]
+    direct_input: bool,
 }
 impl Question {
+    pub fn produces_literal(&self) -> bool {
+        self.emitted.is_some()
+    }
+
+    pub fn can_link(&self, local: bool) -> bool {
+        match self.subject {
+            Subject::InputCase => {
+                self.direct_input && !self.negated && self.arg == if local { None } else { Some(0) }
+            }
+            Subject::ResultField => !local && self.emitted.is_some(),
+        }
+    }
+
     /// Distinguish a single changed mapping from new keys or alternate returns.
     pub fn revises_result(&self, baseline: &[Self]) -> bool {
         self.subject == Subject::ResultField
@@ -294,6 +312,12 @@ fn question(n: Node<'_>, s: &str) -> Option<Question> {
         None
     };
     Some(Question {
+        direct_input: subject == Subject::InputCase && links::direct_input(n, function, arg),
+        emitted: if subject == Subject::ResultField {
+            links::emitted(n, function, field, s)
+        } else {
+            None
+        },
         owner: key(name, s)?,
         negated: n
             .child(1)

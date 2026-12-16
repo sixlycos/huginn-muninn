@@ -652,7 +652,7 @@ pub(crate) fn verification(
             }
         }
     }
-    let input = read(repo, paths);
+    let mut input = read(repo, paths);
     let changed: Vec<_> = roots
         .iter()
         .copied()
@@ -661,6 +661,8 @@ pub(crate) fn verification(
     let previous = locales::previous(&repo.repo_top, &changed).unwrap_or_default();
     let mut reviews = Vec::new();
     let mut test_budget = LIMIT;
+    let mut transfers = questions::links::Links::default();
+    let mut deltas = Vec::new();
     for file in roots {
         let Some(new) = input.get(file) else { continue };
         let old = previous
@@ -671,6 +673,7 @@ pub(crate) fn verification(
         let questions = muninn_polyglot::observation::changed(Path::new(file), old, new);
         if !questions.is_empty() {
             evidence.observation_inputs.insert(file.into(), digest(new));
+            transfers.add(file, file, new, &questions);
         }
         evidence
             .questions
@@ -687,6 +690,7 @@ pub(crate) fn verification(
                 if let Some(raw) = input.get(t).filter(|_| is_test_rel_path(t)) {
                     if !questions.is_empty() {
                         evidence.observation_inputs.insert(t.clone(), digest(raw));
+                        transfers.add(file, t, raw, &questions);
                         crate::verify::evidence::observe(
                             &mut evidence.observations,
                             file,
@@ -698,6 +702,9 @@ pub(crate) fn verification(
                     r.entry.tests.insert(t.clone(), digest(raw));
                 }
             }
+        }
+        if !questions.is_empty() {
+            deltas.push((file, old, questions));
         }
         if r.example.is_some() {
             let mut names: Vec<_> = links
@@ -730,6 +737,25 @@ pub(crate) fn verification(
         }
         reviews.push(r);
     }
+    transfers.load(repo, &mut input, 4);
+    for (file, old, delta) in deltas {
+        if !transfers.tracks(file) {
+            continue;
+        }
+        let Some(before) = muninn_polyglot::observation::inventory(Path::new(file), old) else {
+            continue;
+        };
+        for link in transfers.compare(file, &before, &delta, &input) {
+            for path in [&link.producer, &link.consumer, &link.via] {
+                evidence
+                    .observation_inputs
+                    .insert(path.clone(), digest(&input[path]));
+            }
+            if !evidence.static_links.contains(&link) {
+                evidence.static_links.push(link);
+            }
+        }
+    }
     facts::peers(repo, &index, &mut reviews);
     if !preview {
         index.observe(reviews.iter().map(facts::Review::observation));
@@ -758,6 +784,9 @@ pub(crate) fn revalidate(repo: &GitRepoPaths, evidence: &mut crate::verify::evid
             .is_some_and(|text| inputs.get(path) == Some(&digest(text)))
     };
     evidence.questions.retain(|q| unchanged(&q.source));
+    evidence
+        .static_links
+        .retain(|l| unchanged(&l.producer) && unchanged(&l.consumer) && unchanged(&l.via));
     evidence
         .observations
         .retain(|s| unchanged(&s.source) && unchanged(&s.test));

@@ -58,6 +58,8 @@ pub struct Evidence {
     pub transition_reviews: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<AssertionSite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_links: Vec<muninn_polyglot::observation::links::Link>,
     #[serde(skip)]
     pub(crate) observation_inputs: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -652,6 +654,14 @@ impl AssertionSite {
 }
 impl Evidence {
     pub(super) fn observation_gap(&self) -> Option<String> {
+        if let Some(link) = self
+            .static_links
+            .iter()
+            .find(|link| link.needs_review(&self.static_links))
+        {
+            return Some(format!("? verification gap · {}:{} → {}:{} · returned literal differs from the branch comparison. Check them together.",
+                link.producer,link.produced_at,link.consumer,link.compared_at));
+        }
         self.observations
             .iter()
             .filter(|s| s.target == Receipt::Passed && s.strongest(&self.observations))

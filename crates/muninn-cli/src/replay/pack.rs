@@ -61,7 +61,18 @@ fn snapshot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Files, D::Error> {
 pub(super) enum Expect {
     Quiet,
     Hint,
-    Gap { file: String, line: usize },
+    Gap {
+        file: String,
+        line: usize,
+        peer: Option<Peer>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Peer {
+    pub file: String,
+    pub line: usize,
 }
 
 #[derive(Deserialize)]
@@ -296,9 +307,15 @@ pub(super) fn load(path: &Path) -> Result<(Pack, String)> {
                 ),
                 Event::Stop {} => (),
             }
-            if let Some(Expect::Gap { file, line }) = event.expected() {
+            if let Some(Expect::Gap { file, line, peer }) = event.expected() {
+                let valid = |name: &str, n: usize| {
+                    n > 0 && files.get(name).is_some_and(|s| s.lines().count() >= n)
+                };
                 ensure!(
-                    *line > 0 && files.get(file).is_some_and(|s| s.lines().count() >= *line),
+                    valid(file, *line)
+                        && peer
+                            .as_ref()
+                            .is_none_or(|p| p.file != *file && valid(&p.file, p.line)),
                     "Invalid expectation in case {}",
                     case.id
                 );

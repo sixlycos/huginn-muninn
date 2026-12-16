@@ -26,7 +26,13 @@ fn module(source: &Path, test: &Path, spec: &str) -> bool {
 
 // Bind a direct named import. A similarly named call from a different
 // module, prose, snapshots and setup outside the assertion don't count.
-fn binding(source: &Path, test: &Path, root: Node<'_>, s: &str, name: u64) -> Option<u64> {
+pub(super) fn binding(
+    source: &Path,
+    test: &Path,
+    root: Node<'_>,
+    s: &str,
+    name: u64,
+) -> Option<u64> {
     let mut c = root.walk();
     for stmt in root.named_children(&mut c).take(128) {
         let items = match stmt.kind() {
@@ -85,7 +91,7 @@ fn binding(source: &Path, test: &Path, root: Node<'_>, s: &str, name: u64) -> Op
     None
 }
 
-fn operands<'a>(n: Node<'a>, s: &str) -> Option<(Node<'a>, Node<'a>)> {
+pub(super) fn operands<'a>(n: Node<'a>, s: &str) -> Option<(Node<'a>, Node<'a>)> {
     if n.kind() == "assert_statement" {
         let expr = n.named_child(0)?;
         return (expr.child(1)?.kind() == "==").then(|| comparison(expr))?;
@@ -120,7 +126,7 @@ fn operands<'a>(n: Node<'a>, s: &str) -> Option<(Node<'a>, Node<'a>)> {
     }
 }
 
-fn resolve<'a>(n: Node<'a>, s: &str) -> Option<Node<'a>> {
+pub(super) fn resolve<'a>(n: Node<'a>, s: &str) -> Option<Node<'a>> {
     if n.kind() != "identifier" {
         return Some(n);
     }
@@ -156,7 +162,7 @@ fn resolve<'a>(n: Node<'a>, s: &str) -> Option<Node<'a>> {
     None
 }
 
-fn pair<'a>(obj: Node<'a>, s: &str, field: u64) -> Option<Node<'a>> {
+pub(super) fn pair<'a>(obj: Node<'a>, s: &str, field: u64) -> Option<Node<'a>> {
     if !matches!(obj.kind(), "object" | "dictionary") {
         return None;
     }
@@ -242,41 +248,7 @@ pub fn observations(
         .iter()
         .map(|q| binding(source, test, root, s, q.owner))
         .collect::<Vec<_>>();
-    // A local parameter, declaration or reassignment can shadow the
-    // import. Decline attribution for that binding throughout this test.
-    if names.iter().all(Option::is_none)
-        || visit(root, |n| {
-            if n.kind() != "identifier" {
-                return;
-            }
-            let Some(parent) = n.parent() else {
-                return;
-            };
-            let shadow = match parent.kind() {
-                "parameters" | "formal_parameters" | "required_parameter"
-                | "optional_parameter" | "typed_parameter" | "default_parameter"
-                | "object_pattern" | "array_pattern" | "catch_clause" => true,
-                "variable_declarator"
-                | "function_declaration"
-                | "function_definition"
-                | "class_declaration" => parent.child_by_field_name("name") == Some(n),
-                "arrow_function" => parent.child_by_field_name("parameter") == Some(n),
-                "assignment" | "assignment_expression" | "augmented_assignment" => {
-                    parent.child_by_field_name("left") == Some(n)
-                }
-                _ => false,
-            };
-            if shadow {
-                let name = hash(text(n, s));
-                for id in &mut names {
-                    if *id == Some(name) {
-                        *id = None;
-                    }
-                }
-            }
-        })
-        .is_none()
-    {
+    if names.iter().all(Option::is_none) || reject_shadows(root, s, &mut names).is_none() {
         return empty();
     }
     let mut out = empty();
@@ -299,4 +271,38 @@ pub fn observations(
     } else {
         out
     }
+}
+
+// A shadowed name anywhere makes the file ambiguous.
+pub(super) fn reject_shadows(root: Node<'_>, s: &str, names: &mut [Option<u64>]) -> Option<()> {
+    visit(root, |n| {
+        if n.kind() != "identifier" {
+            return;
+        }
+        let Some(parent) = n.parent() else {
+            return;
+        };
+        let shadow = match parent.kind() {
+            "parameters" | "formal_parameters" | "required_parameter" | "optional_parameter"
+            | "typed_parameter" | "default_parameter" | "object_pattern" | "array_pattern"
+            | "catch_clause" => true,
+            "variable_declarator"
+            | "function_declaration"
+            | "function_definition"
+            | "class_declaration" => parent.child_by_field_name("name") == Some(n),
+            "arrow_function" => parent.child_by_field_name("parameter") == Some(n),
+            "assignment" | "assignment_expression" | "augmented_assignment" => {
+                parent.child_by_field_name("left") == Some(n)
+            }
+            _ => false,
+        };
+        if shadow {
+            let name = hash(text(n, s));
+            for id in names.iter_mut() {
+                if *id == Some(name) {
+                    *id = None;
+                }
+            }
+        }
+    })
 }

@@ -7,6 +7,8 @@ use std::path::PathBuf;
 type Binding = (PathBuf, String);
 #[derive(Default)]
 pub struct Wiring {
+    pub(super) keys: BTreeMap<String, usize>,
+    pub fields: Vec<FieldSite>,
     exports: BTreeMap<Binding, usize>,
     direct: Vec<(Binding, Binding, usize)>,
 }
