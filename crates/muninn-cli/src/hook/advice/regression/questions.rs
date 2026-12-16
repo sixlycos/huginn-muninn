@@ -6,6 +6,9 @@ use crate::verify::evidence::observe;
 use muninn_polyglot::observation::{difference, inventory, Question, Subject};
 use std::collections::VecDeque;
 
+mod plan;
+use plan::{Check, Scope};
+
 const FILE: &str = "questions-v1.json";
 const AGE: i64 = 2 * 60 * 60;
 #[derive(Serialize, Deserialize)]
@@ -19,6 +22,8 @@ pub(super) struct Pending {
     // Suppress redundant advice when the agent already targeted this slot.
     // A planned comparison can quiet advice, never count as a pass.
     addressed: Vec<Focus>,
+    #[serde(default, skip_serializing_if = "Boundaries::empty")]
+    boundaries: Boundaries,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Clone)]
@@ -103,6 +108,7 @@ pub(super) fn track(
                 questions,
                 baseline,
                 addressed: vec![],
+                boundaries: Boundaries::default(),
             });
         }
     }
@@ -138,71 +144,30 @@ pub(crate) fn finish(repo: &GitRepoPaths, home: &Path, turn: &str) {
     }
 }
 
-enum Check<'a> {
-    Static(Option<&'a str>),
-    Suite(bool),
-    Delivery(&'a [u8], Delivery),
-    Test(&'a str),
-    Inline(&'static str, &'a str),
+// Two independent kinds of intent, scoped to an exact source revision.
+// Repeating the same check never strengthens the signal.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct Boundaries {
+    targeted: bool,
+    delivery: bool,
 }
-fn classify(cmd: &str) -> Option<Check<'_>> {
-    if cmd.len() > 8192 {
-        return None;
+
+impl Boundaries {
+    fn empty(&self) -> bool {
+        !self.targeted && !self.delivery
     }
-    for (prefix, file) in [
-        ("node --input-type=module -e ", "check.mjs"),
-        ("node -e ", "check.mjs"),
-        ("python3 -c ", "check.py"),
-        ("python -c ", "check.py"),
-    ] {
-        if let Some(arg) = cmd.strip_prefix(prefix) {
-            let quote = arg.chars().next()?;
-            let body = arg.strip_prefix(quote)?.strip_suffix(quote)?;
-            if !matches!(quote, '\'' | '"')
-                || body.contains(quote)
-                || (quote == '"' && body.contains(['$', '`', '\\']))
-                || contains_secret(body)
-            {
-                return None;
-            }
-            return Some(Check::Inline(file, body));
-        }
+    fn merge(&mut self, other: Self) {
+        self.targeted |= other.targeted;
+        self.delivery |= other.delivery;
     }
-    if cmd.len() > 256
-        || !cmd
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b" -_./".contains(&b))
-    {
-        return None;
-    }
-    let words = cmd.split_ascii_whitespace().collect::<Vec<_>>();
-    match words.as_slice() {
-        ["node", "--check", file] | ["python" | "python3", "-m", "py_compile", file]
-            if safe(file) =>
-        {
-            Some(Check::Static(Some(file)))
-        }
-        ["tsc", "--noEmit"]
-        | ["npx" | "pnpm", "tsc", "--noEmit"]
-        | ["npm" | "pnpm" | "bun" | "yarn", "run", "typecheck"]
-        | ["pnpm" | "yarn", "typecheck"] => Some(Check::Static(None)),
-        ["node", "--test", test]
-        | ["pytest", test]
-        | ["pytest", "-q", test]
-        | ["python" | "python3", "-m", "pytest", test]
-            if safe(test) && is_test_rel_path(test) =>
-        {
-            Some(Check::Test(test))
-        }
-        ["pytest"]
-        | ["pytest", "-q"]
-        | ["python" | "python3", "-m", "pytest"]
-        | ["python" | "python3", "-m", "pytest", "-q"] => Some(Check::Suite(true)),
-        ["node", "--test"]
-        | ["npm" | "pnpm" | "yarn" | "bun", "test"]
-        | ["npm" | "pnpm" | "yarn" | "bun", "run", "test"] => Some(Check::Suite(false)),
-        _ => None,
-    }
+}
+
+#[derive(PartialEq)]
+struct Update {
+    file: String,
+    revision: u64,
+    boundaries: Boundaries,
+    focus: Vec<Focus>,
 }
 
 // For a wrapped command keep the candidate in memory until the real result.
@@ -211,7 +176,7 @@ fn classify(cmd: &str) -> Option<Check<'_>> {
 pub(crate) struct Candidate {
     fingerprint: Vec<(String, u64)>,
     detail: Option<String>,
-    focus: Vec<(String, u64, Focus)>,
+    updates: Vec<Update>,
 }
 
 pub(crate) fn inspect(
@@ -220,7 +185,7 @@ pub(crate) fn inspect(
     turn: &str,
     cmd: &str,
 ) -> Option<Candidate> {
-    examine(repo, home, turn, classify(cmd)?)
+    examine(repo, home, turn, &plan::parse(cmd)?, None)
 }
 
 pub(in crate::hook::advice) fn delivery_check(
@@ -230,78 +195,84 @@ pub(in crate::hook::advice) fn delivery_check(
     entries: &[u8],
     scope: Delivery,
 ) -> Option<String> {
-    examine(repo, home, turn, Check::Delivery(entries, scope))?.deliver(repo, home, turn, false)
+    examine(
+        repo,
+        home,
+        turn,
+        &[Check::Delivery(scope, vec![])],
+        Some(entries),
+    )?
+    .deliver(repo, home, turn, false)
 }
 
-fn examine(repo: &GitRepoPaths, home: &Path, turn: &str, check: Check<'_>) -> Option<Candidate> {
+fn examine(
+    repo: &GitRepoPaths,
+    home: &Path,
+    turn: &str,
+    checks: &[Check<'_>],
+    entries: Option<&[u8]>,
+) -> Option<Candidate> {
     let dir = directory(repo, home)?;
     let now = Utc::now().timestamp();
     let queue: Queue = patterns::load(&dir, FILE)?;
-    let rows = queue
-        .iter()
-        .rev()
-        .filter(|r| {
-            r.turn == turn
-                && (0..AGE).contains(&now.saturating_sub(r.at))
-                && candidate(&r.file)
-                && r.questions.len() <= 8
-        })
-        .filter(|r| {
-            let py = r.file.ends_with(".py");
-            match check {
-                Check::Delivery(entries, scope) => entries.split(|b| *b == 0).any(|e| {
-                    e.get(3..) == Some(r.file.as_bytes())
-                        && match scope {
-                            Delivery::Working => &e[..2] == b" M",
-                            Delivery::Head => matches!(&e[..2], b"M " | b" M" | b"MM"),
-                            Delivery::Staged => &e[..2] == b"M ",
-                        }
-                }),
-                Check::Static(Some(file)) => file == r.file,
-                Check::Static(None) => !py,
-                Check::Suite(python) => python == py,
-                Check::Test(test) | Check::Inline(test, _) => test.ends_with(".py") == py,
-            }
-        })
+    let pending = queue.iter().rev().filter(|r| {
+        r.turn == turn
+            && (0..AGE).contains(&now.saturating_sub(r.at))
+            && candidate(&r.file)
+            && (1..=8).contains(&r.questions.len())
+    });
+    // Defer Git until at least one tracked file is in the requested scope.
+    let status = if entries.is_none() && pending.clone().any(|r| {
+        checks.iter().any(|c| matches!(c, Check::Delivery(_, paths) if paths.is_empty() || paths.contains(&r.file.as_str())))
+    }) {
+        locales::diff_candidates(&repo.repo_top)
+    } else { None };
+    let entries = entries
+        .or_else(|| status.as_ref().map(|s| s.entries.as_slice()))
+        .unwrap_or_default();
+    let rows = pending
+        .filter_map(|r| Some((r, Scope::for_file(&r.file, checks, entries)?)))
         .take(4)
         .collect::<Vec<_>>();
     if rows.is_empty() {
         return None;
     }
-    let mut files = rows.iter().map(|r| r.file.clone()).collect::<Vec<_>>();
-    match check {
-        Check::Test(test) => files.push(test.into()),
-        Check::Suite(_) | Check::Static(_) | Check::Delivery(..) => {
-            for r in &rows {
-                for name in test_paths(&r.file, None) {
-                    if files.len() >= 8 {
-                        break;
-                    }
-                    if safe(&name)
-                        && eligibility::existing_candidate(
-                            &repo.repo_top,
-                            &repo.repo_top.join(&name),
-                        )
-                    {
-                        files.push(name);
-                    }
+    let mut names: BTreeSet<_> = rows.iter().map(|(r, _)| r.file.clone()).collect();
+    for check in checks {
+        if let Check::Test(test) = check {
+            names.insert((*test).to_owned());
+        }
+    }
+    for (r, _) in &rows {
+        for address in &r.addressed {
+            if let Some((test, _)) = &address.test {
+                if names.len() < 10 && safe(test) && is_test_rel_path(test) {
+                    names.insert(test.clone());
                 }
             }
         }
-        Check::Inline(..) => (),
     }
-    for address in rows.iter().flat_map(|r| &r.addressed) {
-        if let Some((test, _)) = &address.test {
-            if files.len() < 10 && !files.contains(test) && safe(test) && is_test_rel_path(test) {
-                files.push(test.clone());
+    for (r, scope) in &rows {
+        if !scope.direct {
+            for name in test_paths(&r.file, None) {
+                if names.len() >= 10 {
+                    break;
+                }
+                if safe(&name)
+                    && eligibility::existing_candidate(&repo.repo_top, &repo.repo_top.join(&name))
+                {
+                    names.insert(name);
+                }
             }
         }
     }
-    let texts = read(repo, files.iter().map(String::as_str).collect());
-    let mut sites = vec![];
+    let texts = read(repo, names.iter().map(String::as_str).collect());
+    let mut updates = vec![];
+    let mut direct_gap = None;
+    let mut nearby_gap = None;
     let mut input = None;
-    let mut focus = vec![];
-    for r in rows {
+    let mut result = None;
+    for (r, scope) in rows {
         if texts.get(&r.file).is_none_or(|t| digest(t) != r.revision) {
             continue;
         }
@@ -313,41 +284,66 @@ fn examine(repo: &GitRepoPaths, home: &Path, turn: &str, check: Check<'_>) -> Op
                     })
             })
         };
-        if let Check::Inline(file, body) = check {
-            observe(&mut sites, &r.file, &r.questions, file, body);
+        // Join all targeted assertions in the command before selecting a gap.
+        // A directory neighbour never earns credit as an explicitly selected test.
+        let mut sites = vec![];
+        let mut inline = false;
+        if scope.direct {
+            for check in checks {
+                match check {
+                    Check::Inline(file, body) => {
+                        inline = true;
+                        observe(&mut sites, &r.file, &r.questions, file, body);
+                    }
+                    Check::Test(test) if test.ends_with(".py") == r.file.ends_with(".py") => {
+                        observe(&mut sites, &r.file, &r.questions, test, texts.get(*test)?);
+                    }
+                    _ => (),
+                }
+            }
         } else {
-            for (test, raw) in texts.iter().filter(|(f, _)| {
-                is_test_rel_path(f) && !matches!(check,Check::Test(name) if name!=*f)
-            }) {
+            for (test, raw) in texts.iter().filter(|(f, _)| is_test_rel_path(f)) {
                 observe(&mut sites, &r.file, &r.questions, test, raw);
             }
         }
-        sites.retain(|s| s.source != r.file || !addressed(s.slot));
-        if matches!(check, Check::Test(_) | Check::Inline(..) | Check::Suite(_)) {
-            for site in sites
-                .iter()
-                .filter(|s| s.source == r.file && s.gap().is_none())
-            {
+        sites.retain(|s| !addressed(s.slot));
+        let mut update = Update {
+            file: r.file.clone(),
+            revision: r.revision,
+            boundaries: Boundaries::default(),
+            focus: vec![],
+        };
+        for site in sites.iter().filter(|s| s.strongest(&sites)) {
+            if let Some(gap) = site.gap() {
+                let (best, nearby) = if scope.direct {
+                    (&mut direct_gap, "")
+                } else {
+                    (&mut nearby_gap, "nearby ")
+                };
+                let test = if inline { "inline" } else { &site.test };
+                best.get_or_insert_with(|| {
+                    format!(
+                        "{}:{} · {nearby}{test}:{} · {gap}",
+                        r.file, site.line, site.assertion_line
+                    )
+                });
+            } else if scope.direct {
                 let test = texts
                     .get(&site.test)
                     .map(|t| (site.test.clone(), digest(t)));
-                focus.push((
-                    r.file.clone(),
-                    r.revision,
-                    Focus {
-                        slot: site.slot,
-                        test,
-                    },
-                ));
+                update.focus.push(Focus {
+                    slot: site.slot,
+                    test,
+                });
             }
         }
-        if matches!(check, Check::Static(_) | Check::Delivery(..)) {
+        if (scope.static_check || scope.delivery) && !scope.direct && !scope.suite {
             for (slot, q) in r.questions.iter().enumerate() {
-                if !addressed(slot)
-                    && q.subject == Subject::InputCase
-                    && !sites.iter().any(|s| s.source == r.file && s.slot == slot)
-                {
-                    let kind = if matches!(check, Check::Static(_)) {
+                if addressed(slot) || sites.iter().any(|s| s.slot == slot) {
+                    continue;
+                }
+                if q.subject == Subject::InputCase {
+                    let kind = if scope.static_check {
                         "Static checks do not exercise this branch."
                     } else {
                         "No matching input check observed for this branch."
@@ -357,43 +353,36 @@ fn examine(repo: &GitRepoPaths, home: &Path, turn: &str, check: Check<'_>) -> Op
                         r.file, q.line
                     ));
                 }
+                if r.questions.len() == 1 && q.revises_result(&r.baseline) {
+                    let mut seen = r.boundaries;
+                    seen.merge(Boundaries {
+                        targeted: scope.targeted,
+                        delivery: scope.delivery,
+                    });
+                    if seen != r.boundaries {
+                        update.boundaries = seen;
+                        if seen.targeted && seen.delivery {
+                            result.get_or_insert_with(||format!(
+                                "{}:{} · Syntax checks do not compare the changed return field. Check its value for a representative input.",
+                                r.file, q.line));
+                        }
+                    }
+                }
             }
         }
+        if !update.focus.is_empty() || !update.boundaries.empty() {
+            updates.push(update);
+        }
     }
-    let nearby = if matches!(
-        check,
-        Check::Suite(_) | Check::Static(_) | Check::Delivery(..)
-    ) {
-        "nearby "
-    } else {
-        ""
-    };
-    let detail = sites
-        .iter()
-        .filter(|s| s.strongest(&sites))
-        .find_map(|s| {
-            let test = if matches!(check, Check::Inline(..)) {
-                "inline"
-            } else {
-                &s.test
-            };
-            Some(format!(
-                "{}:{} · {nearby}{test}:{} · {}",
-                s.source,
-                s.line,
-                s.assertion_line,
-                s.gap()?
-            ))
-        })
-        .or(input);
-    if detail.is_none() && focus.is_empty() {
+    let detail = direct_gap.or(nearby_gap).or(input).or(result);
+    if detail.is_none() && updates.is_empty() {
         return None;
     }
     let fingerprint = texts.iter().map(|(f, t)| (f.clone(), digest(t))).collect();
     Some(Candidate {
         fingerprint,
         detail,
-        focus,
+        updates,
     })
 }
 
@@ -405,16 +394,25 @@ impl Candidate {
         turn: &str,
         passed: bool,
     ) -> Option<String> {
-        if !self.focus.is_empty() {
+        if !self.updates.is_empty() {
             let dir = directory(repo, home)?;
             patterns::update(&dir, FILE, |queue: &mut Queue| {
-                for (file, revision, item) in self.focus {
+                for Update {
+                    file,
+                    revision,
+                    boundaries,
+                    focus,
+                } in self.updates
+                {
                     if let Some(row) = queue
                         .iter_mut()
                         .find(|r| r.turn == turn && r.file == file && r.revision == revision)
                     {
-                        if row.addressed.len() < 8 && !row.addressed.contains(&item) {
-                            row.addressed.push(item);
+                        row.boundaries.merge(boundaries);
+                        for item in focus {
+                            if row.addressed.len() < 8 && !row.addressed.contains(&item) {
+                                row.addressed.push(item);
+                            }
                         }
                     }
                 }

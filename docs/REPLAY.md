@@ -8,6 +8,8 @@ From this checkout, try the six labelled [examples](../examples/replay.json).
 cargo run --quiet --locked --bin muninn -- replay examples/replay.json
 ```
 
+The [timing pack](../examples/replay-timing.json) adds multi-step controls. It tests complementary assertions, changes between checks, path scope, repeated checks and quiet reads. Use the same command with `examples/replay-timing.json`. Score each event so that an advisory on the wrong step cannot earn a hit.
+
 To compare releases, supply absolute paths to trusted Muninn binaries. With one binary, it serves as the baseline and the running CLI serves as the candidate. With two, the running CLI is just the evaluator.
 
 ```sh

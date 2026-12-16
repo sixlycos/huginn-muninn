@@ -38,6 +38,19 @@ pub struct Question {
     arg: Option<usize>,
 }
 impl Question {
+    /// Distinguish a single changed mapping from new keys or alternate returns.
+    pub fn revises_result(&self, baseline: &[Self]) -> bool {
+        self.subject == Subject::ResultField
+            && baseline
+                .iter()
+                .filter(|q| {
+                    q.subject == self.subject && q.owner == self.owner && q.field == self.field
+                })
+                .count()
+                == 1
+            && !baseline.iter().any(|q| q.same(self))
+    }
+
     fn same(&self, other: &Self) -> bool {
         self.owner == other.owner
             && self.field == other.field
@@ -94,6 +107,24 @@ fn visit(root: Node<'_>, mut f: impl FnMut(Node<'_>)) -> Option<()> {
 }
 fn text<'s>(n: Node<'_>, s: &'s str) -> &'s str {
     &s[n.byte_range()]
+}
+
+// Formatting a calculation should not introduce a verification question.
+// Preserve token boundaries and the contents of string literals.
+fn expression(n: Node<'_>, s: &str) -> u64 {
+    if n.child_count() == 0 || n.byte_range().len() > 1024 {
+        return hash(text(n, s));
+    }
+    let mut digest = blake3::Hasher::new();
+    visit(n, |part| {
+        if part.child_count() == 0 && !part.is_extra() {
+            let bytes = text(part, s).as_bytes();
+            digest
+                .update(&(bytes.len() as u32).to_le_bytes())
+                .update(bytes);
+        }
+    });
+    u64::from_le_bytes(digest.finalize().as_bytes()[..8].try_into().unwrap())
 }
 fn key(n: Node<'_>, s: &str) -> Option<u64> {
     let v = text(n, s);
@@ -168,7 +199,7 @@ fn question(n: Node<'_>, s: &str) -> Option<Question> {
         (
             Subject::ResultField,
             key(n.child_by_field_name("key")?, s)?,
-            hash(text(val, s)),
+            expression(val, s),
             None,
         )
     } else {
@@ -323,6 +354,20 @@ pub fn difference(before: &[Question], after: Vec<Question>) -> Vec<Question> {
 mod tests {
     use super::*;
     use Observation::*;
+
+    #[test]
+    fn result_changes_ignore_layout_but_keep_literals_and_distinguish_new_fields() {
+        let js = Path::new("metrics.js");
+        let old = "function f(n){return {size:n*2,label:'a b'}}";
+        let formatted = "function f(n){return {size: n /* units */ * 2, label: 'a b'}}";
+        assert!(changed(js, old, formatted).is_empty());
+        let before = inventory(js, old).unwrap();
+        let after = "function f(n){return {size:n*2,label:'ab',extra:n}}";
+        let delta = changed(js, old, after);
+        assert_eq!(delta.len(), 2);
+        assert!(delta[0].revises_result(&before));
+        assert!(!delta[1].revises_result(&before));
+    }
 
     #[test]
     fn distinguish_field_and_branch_from_an_unrelated_comparison() {

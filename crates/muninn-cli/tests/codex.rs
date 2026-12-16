@@ -2262,3 +2262,70 @@ fn successful_static_check_does_not_establish_a_producer_value() {
         "[]"
     );
 }
+
+#[test]
+fn syntax_and_delivery_require_the_same_version_stage_and_turn_without_granting_a_pass() {
+    for full in [false, true] {
+        let p = Project::new();
+        let emit = |v| if full { p.hook(v) } else { p.workflow(v) };
+        let file = "src/unit.js";
+        let old = "export function measure(n){return {key:n,scale:n*2}}";
+        let new = old.replace("*2", "*3");
+        save(&p, file, old);
+        baseline(&p);
+        save(&p, file, &new);
+        assert_eq!(emit(saved(&p, file, old, &new)), json!({}));
+        let syntax = "node --check src/unit.js";
+        let staged = "git diff --check --cached -- src/unit.js";
+        let mut other = intent(&p, syntax);
+        other["turn_id"] = json!("other");
+        assert_eq!(emit(other), json!({}));
+        git(&p.root, &["add", file]);
+        assert_eq!(emit(intent(&p, staged)), json!({}));
+        save(&p, file, &new.replace("*3", "*4"));
+        assert_eq!(emit(intent(&p, syntax)), json!({}));
+        save(&p, file, &new);
+        let out = emit(intent(&p, syntax));
+        let body = &out["hookSpecificOutput"];
+        let note = body["additionalContext"].as_str().unwrap_or_default();
+        assert!(
+            note.contains("src/unit.js:1")
+                && note.contains("planned check")
+                && note.contains("return field"),
+            "{out}"
+        );
+        assert!(!note.contains("scale") && !note.contains("passed"));
+        assert!(body.get("permissionDecision").is_none() && body.get("updatedInput").is_none());
+        assert_eq!(emit(intent(&p, staged)), json!({}));
+        assert!(p.receipt().is_null());
+    }
+}
+
+#[test]
+fn direct_checks_merge_across_multiple_files_but_do_not_credit_an_unselected_neighbour() {
+    let p = Project::new();
+    let f = "src/metric.js";
+    let old = "export function metric(x){return {a:x,b:0,c:0}}";
+    let new = "export function metric(x){return {a:x,b:x+1,c:x+2}}";
+    save(&p, f, new);
+    p.workflow(saved(&p, f, old, new));
+    for (name, field, value) in [("one", "b", 2), ("two", "c", 3), ("other", "a", 1)] {
+        save(
+            &p,
+            &format!("src/{name}.test.js"),
+            &format!(
+                "import {{metric}} from './metric.js';\nassert.equal(metric(1).{field},{value});"
+            ),
+        );
+    }
+    let run = |cmd| p.workflow(intent(&p, cmd));
+    assert_eq!(
+        run("node --test src/one.test.js src/two.test.js"),
+        json!({})
+    );
+    assert_eq!(run("node --test src/other.test.js"), json!({}));
+    save(&p, "src/one.test.js", "// no comparison");
+    let hint = run("node --test src/other.test.js");
+    assert!(hint.to_string().contains("another field"), "{hint}");
+    assert!(p.receipt().is_null());
+}

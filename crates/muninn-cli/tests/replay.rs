@@ -134,3 +134,19 @@ fn reject_unsafe_incomplete_or_ambiguous_packs() {
         Some(2)
     );
 }
+
+#[test]
+fn timing_controls_score_the_first_actionable_check_and_all_quiet_steps() {
+    let r = report(include_str!("../../../examples/replay-timing.json"), &[]);
+    let group = &r["groups"]["simulated"]["candidate"];
+    assert_eq!(group["events"], 49);
+    assert_eq!(group["expected_quiet"], 43);
+    assert_eq!(group["hits"], 6);
+    for case in r["cases"].as_array().unwrap() {
+        for step in case["steps"].as_array().unwrap() {
+            let sample = &step["candidate"];
+            assert_eq!(sample["matched"], true, "case {} step {step}", case["id"]);
+            assert_eq!(sample["action"], "unchanged");
+        }
+    }
+}

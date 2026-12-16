@@ -1,0 +1,414 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": 1,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status -sb",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- stats.py",
+          "expect": {
+            "gap": {
+              "file": "stats.py",
+              "line": 1
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- stats.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check HEAD",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": {
+            "gap": {
+              "file": "stats.py",
+              "line": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- other.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n*2}\n+def stats(n): return {'n': n, 'total': n*3}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- stats.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python3 -c \"from stats import stats; assert stats(2)['total'] == 4\"",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- stats.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n",
+        "tests/test_total.py": "from stats import stats\nassert stats(2)['total']==4\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check && pytest tests/test_total.py",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status --short && node --check ./lib/feed.js && git diff --check",
+          "expect": {
+            "gap": {
+              "file": "lib/feed.js",
+              "line": 1
+            }
+          }
+        },
+        {
+          "kind": "shell",
+          "command": "node --check lib/feed.js",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- lib/other.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- lib/feed.js",
+          "expect": {
+            "gap": {
+              "file": "lib/feed.js",
+              "line": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --check lib/feed.js && echo ok",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check || true",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check -- ../lib/feed.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git status",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n",
+        "tests/boundary.test.js": "import {accepts} from '../lib/feed.js';\nassert.equal(accepts(makeItem()),true);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --check lib/feed.js && node --test tests/boundary.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n",
+        "tests/example.test.js": "import {accepts} from '../lib/feed.js';\nassert.equal(accepts({type:'news'}),true);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test tests/example.test.js && git diff --check",
+          "expect": {
+            "gap": {
+              "file": "lib/feed.js",
+              "line": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "source": "simulated",
+      "base": {
+        "lib/feed.js": "export function accepts(item){return false}\n",
+        "tests/example.test.js": "import {accepts} from '../lib/feed.js';\nassert.equal(accepts({type:'news'}),true);\n",
+        "tests/boundary.test.js": "import {accepts} from '../lib/feed.js';\nassert.equal(accepts(makeItem()),true);\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: lib/feed.js\n@@\n-export function accepts(item){return false}\n+export function accepts(item){return item.type === 'news'}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "node --test tests/example.test.js && node --test tests/boundary.test.js",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "git diff --check",
+          "expect": "quiet"
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n",
+        "test_stats.py": "from stats import stats\nassert stats(2)['total']==4\n",
+        "tests/test_count.py": "from stats import stats\nassert stats(2)['n']==2\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "pytest tests/test_count.py",
+          "expect": {
+            "gap": {
+              "file": "stats.py",
+              "line": 1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "source": "simulated",
+      "base": {
+        "stats.py": "def stats(n): return {'n': n, 'total': n}\n",
+        "test_stats.py": "from stats import stats\nassert stats(2)['total']==4\n"
+      },
+      "events": [
+        {
+          "kind": "edit",
+          "patch": "*** Begin Patch\n*** Update File: stats.py\n@@\n-def stats(n): return {'n': n, 'total': n}\n+def stats(n): return {'n': n, 'total': n*2}\n*** End Patch",
+          "expect": "quiet"
+        },
+        {
+          "kind": "shell",
+          "command": "python -m py_compile stats.py && git diff --check -- stats.py",
+          "expect": "quiet"
+        }
+      ]
+    }
+  ]
+}
