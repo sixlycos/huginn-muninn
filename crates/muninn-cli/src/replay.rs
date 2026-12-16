@@ -143,6 +143,8 @@ struct Score {
     hints: usize,
     hint_bytes: usize,
     cases_with_hints: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pairs: Option<PairScore>,
     rewrites: usize,
     denials: usize,
     expected_hints: usize,
@@ -156,6 +158,33 @@ struct Score {
     total_us: u64,
     median_us: u64,
     p95_us: u64,
+}
+#[derive(Default, Serialize)]
+struct PairScore {
+    total: usize,
+    passed: usize,
+    defect_passed: usize,
+    repair_passed: usize,
+}
+impl PairScore {
+    fn record(&mut self, defect: &Row, repair: &Row, baseline: bool) {
+        let passes = |row: &Row| {
+            row.steps.iter().all(|s| {
+                let v = if baseline {
+                    s.baseline.as_ref().unwrap()
+                } else {
+                    &s.candidate
+                };
+                (v.matched == Some(true) || (s.kind == "stop" && v.signal == Signal::Quiet))
+                    && v.action == Action::Unchanged
+            })
+        };
+        let (a, b) = (passes(defect), passes(repair));
+        self.total += 1;
+        self.defect_passed += usize::from(a);
+        self.repair_passed += usize::from(b);
+        self.passed += usize::from(a && b);
+    }
 }
 impl Score {
     fn record(&mut self, s: &Sample, label: Option<&Expect>) {
@@ -228,6 +257,8 @@ struct Step {
 #[derive(Serialize)]
 struct Row {
     id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair_of: Option<u32>,
     source: Source,
     missing_events: usize,
     first_difference: Option<usize>,
@@ -262,6 +293,7 @@ fn play(case: &Case, exe: &Path) -> Result<Vec<Sample>> {
 fn compare(case: &Case, group: &mut Group, before: Option<Vec<Sample>>, after: Vec<Sample>) -> Row {
     let mut row = Row {
         id: case.id,
+        repair_of: case.repair_of,
         source: case.source,
         missing_events: 0,
         first_difference: None,
@@ -386,6 +418,29 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             after,
         ));
     }
+    for repair in &report.cases {
+        if let Some(id) = repair.repair_of {
+            let defect = report
+                .cases
+                .iter()
+                .find(|r| r.id == id)
+                .context("Missing defect report")?;
+            let group = report
+                .groups
+                .get_mut(&repair.source)
+                .context("Missing source group")?;
+            group
+                .candidate
+                .pairs
+                .get_or_insert_default()
+                .record(defect, repair, false);
+            if let Some(old) = &mut group.baseline {
+                old.pairs
+                    .get_or_insert_default()
+                    .record(defect, repair, true);
+            }
+        }
+    }
     for group in report.groups.values_mut() {
         group.candidate.finish();
         if let Some(old) = &mut group.baseline {
@@ -421,6 +476,12 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
                 };
                 println!("  {name} · {} hints / {} events · {labels} · {} rewrites · {} denials · median {} µs · p95 {} µs",
                     s.hints, s.events, s.rewrites, s.denials, s.median_us, s.p95_us);
+                if let Some(p) = &s.pairs {
+                    println!(
+                        "    {}/{} pairs passed · {} defects located · {} repairs quiet",
+                        p.passed, p.total, p.defect_passed, p.repair_passed
+                    );
+                }
             };
             if let Some(old) = &group.baseline {
                 show("baseline", old);

@@ -430,7 +430,7 @@ pub(crate) fn previous(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, V
         return Some(BTreeMap::new());
     }
     let info = local_git(root)
-        .args(["ls-tree", "-l", "-z", "HEAD", "--"])
+        .args(["--literal-pathspecs", "ls-tree", "-l", "-z", "HEAD", "--"])
         .args(paths)
         .output()
         .ok()?;

@@ -124,6 +124,8 @@ Partial test runs are only useful if they don't hide breakage. `muninn verify` c
 
 **See what the assertion checks.** A test can pass by comparing an unchanged field. For supported Python, JavaScript and TypeScript changes, Muninn can point from the changed line to the assertion and identify a missing comparison or a case supplied by the test itself. [Read the evidence](docs/CLI.md#what-the-assertion-checks). This uses existing checks and adds no test runs.
 
+**Discover a changed assumption.** Muninn can flag an uncovered cutoff, a record missing a common field, a lost template placeholder or a partial text update. [See how it compares revisions](docs/CLI.md#discovering-changed-assumptions) and [score a defect alongside its repair](docs/REPLAY.md#score-a-defect-and-its-repair).
+
 **Follow a field across files.** Muninn can connect a returned value to a downstream comparison through named wrappers, field renames and simple conditional mappings. The optional Node diagnostic records which fields were actually read and where values changed along the way. [Static links and observed reads](docs/CLI.md#following-a-field-across-files).
 
 **Challenge a passing test.** When a patch replaces a nonempty check with one that accepts empty results, the edit hook can point to the assertion. In a trusted checkout, [`muninn verify path/to/file.test.js --mutate`](docs/CLI.md#challenging-a-passing-test) prioritizes those weak spots and can flag two functions tested separately. Only this explicit request runs up to two extra copies of the Node test.

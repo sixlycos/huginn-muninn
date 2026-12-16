@@ -221,9 +221,11 @@ pub(super) fn diff_hint(
         return None;
     }
     let status = locales::diff_candidates(&repo.repo_top)?;
-    if let Some(note) = regression::checked(repo, home, scope_kind, &status) {
-        return deliver(repo, home, ev, scope, note);
-    }
+    let discovery = match regression::checked(repo, home, scope_kind, &status) {
+        Some(regression::CheckResult::Review(note)) => return deliver(repo, home, ev, scope, note),
+        Some(regression::CheckResult::Discovery(finding)) => Some(finding),
+        None => None,
+    };
     if !matches!(scope_kind, Delivery::Staged) {
         let reviews =
             locales::checked_diff(repo, matches!(scope_kind, Delivery::Head), &status.entries);
@@ -235,6 +237,7 @@ pub(super) fn diff_hint(
         return None;
     }
     regression::questions::delivery_check(repo, home, scope, &status.entries, scope_kind)
+        .or_else(|| regression::questions::deliver_gap(repo, home, scope, discovery?.note()))
 }
 
 fn first_hint(

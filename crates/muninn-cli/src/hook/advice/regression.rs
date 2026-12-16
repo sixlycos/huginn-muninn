@@ -17,15 +17,23 @@ const LIMIT: usize = 8;
 const MAX_BYTES: usize = 300 * 1024;
 
 fn safe(rel: &str) -> bool {
+    safe_path(rel, false)
+}
+fn safe_path(rel: &str, snapshot: bool) -> bool {
     rel.len() <= 150
-        && rel
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
+        && rel.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || b"._-/".contains(&b) || (snapshot && b"[]()".contains(&b))
+        })
         && rel.split('/').all(|p| !p.is_empty() && !p.starts_with('.'))
         && !contains_secret(rel)
 }
 fn candidate(rel: &str) -> bool {
-    safe(rel)
+    allowed(rel, false)
+}
+// Brackets in a Git-reported filename are literal. Keep the stricter
+// grammar for paths extracted from commands, imports and hook patches.
+fn allowed(rel: &str, snapshot: bool) -> bool {
+    safe_path(rel, snapshot)
         && !is_test_rel_path(rel)
         && !rel.ends_with(".min.js")
         && !rel.ends_with("-lock.json")
@@ -543,12 +551,17 @@ pub(super) fn edited(
     note
 }
 
+pub(super) enum CheckResult {
+    Review(String),
+    Discovery(muninn_polyglot::observation::discovery::Finding),
+}
+
 pub(super) fn checked(
     repo: &GitRepoPaths,
     home: &Path,
     scope: Delivery,
     status: &locales::DiffInputs,
-) -> Option<String> {
+) -> Option<CheckResult> {
     let mut files: Vec<_> = status
         .entries
         .split(|b| *b == 0)
@@ -559,7 +572,7 @@ pub(super) fn checked(
             Delivery::Staged => &e[..2] == b"M ",
         })
         .filter_map(|e| std::str::from_utf8(&e[3..]).ok())
-        .filter(|f| candidate(f))
+        .filter(|f| allowed(f, true))
         .collect();
     if files.is_empty() {
         return None;
@@ -572,7 +585,9 @@ pub(super) fn checked(
         files.retain(|s| seen.insert(s.rsplit('/').next().unwrap_or(s).to_owned()));
         files.truncate(LIMIT);
     }
-    files.retain(|f| related.relevant(repo, &rules, f, true));
+    files.retain(|f| {
+        f.ends_with(".json") || f.ends_with(".py") || related.relevant(repo, &rules, f, true)
+    });
     let texts = read(repo, files);
     let mut previous = BTreeMap::new();
     let mut missing = Vec::new();
@@ -600,6 +615,13 @@ pub(super) fn checked(
         })
         .collect::<Vec<_>>();
     review(&related, repo, &rules, &changes)
+        .map(CheckResult::Review)
+        .or_else(|| {
+            let mut budget = muninn_polyglot::observation::discovery::Budget::default();
+            changes.iter().find_map(|(file, old, new)| {
+                budget.discover(file, old, new).map(CheckResult::Discovery)
+            })
+        })
 }
 
 // Reuse the verifier's existing per-file graph. A link helps find a test on
@@ -615,7 +637,7 @@ pub(crate) fn verification(
     let dirty: BTreeSet<_> = dirty.iter().map(String::as_str).collect();
     let roots = inspected
         .iter()
-        .filter(|f| candidate(f))
+        .filter(|f| allowed(f, true))
         .filter(|f| {
             links.contains_key(*f)
                 || script(f)
@@ -662,6 +684,7 @@ pub(crate) fn verification(
     let mut reviews = Vec::new();
     let mut test_budget = LIMIT;
     let mut transfers = questions::links::Links::default();
+    let mut budget = muninn_polyglot::observation::discovery::Budget::default();
     let mut deltas = Vec::new();
     for file in roots {
         let Some(new) = input.get(file) else { continue };
@@ -670,6 +693,12 @@ pub(crate) fn verification(
             .and_then(|b| std::str::from_utf8(b).ok())
             .unwrap_or("");
         let mut r = facts::Review::inspect(file, old, new);
+        let count = evidence.change_points.len();
+        let fact = budget.inspect(file, old, new, Some(&mut evidence.change_points));
+        if fact.is_some() || count != evidence.change_points.len() {
+            evidence.observation_inputs.insert(file.into(), digest(new));
+        }
+        evidence.discoveries.extend(fact);
         let questions = muninn_polyglot::observation::changed(Path::new(file), old, new);
         if !questions.is_empty() {
             evidence.observation_inputs.insert(file.into(), digest(new));
@@ -786,6 +815,8 @@ pub(crate) fn revalidate(repo: &GitRepoPaths, evidence: &mut crate::verify::evid
             .get(path)
             .is_some_and(|text| inputs.get(path) == Some(&digest(text)))
     };
+    evidence.change_points.retain(|v| unchanged(&v.source));
+    evidence.discoveries.retain(|v| unchanged(&v.source));
     evidence.questions.retain(|q| unchanged(&q.source));
     evidence.static_links.retain(|l| {
         unchanged(&l.producer)

@@ -20,6 +20,18 @@ To compare releases, supply absolute paths to trusted Muninn binaries. With one 
 muninn replay cases.json /absolute/path/to/old /absolute/path/to/new --json
 ```
 
+## Score a defect and its repair
+
+Run the [paired controls](../examples/replay-discovery.json) with a local build.
+
+```sh
+cargo run --quiet --locked --bin muninn -- replay examples/replay-discovery.json
+```
+
+Set `repair_of` on a repair case to the numeric ID of its defect case. Both cases start from identical files in separate repositories, with the same provenance, event kinds and shell commands. Edits may differ. Missing events, duplicate repairs and chains of repairs are rejected. In the defect case, label each edit and shell event with `quiet` or a located `gap` and include at least one gap. At each gap the file or its labelled peer must differ between the snapshots. Label every edit and shell observation in the repair case `quiet`. Stops must also be quiet.
+
+The optional `pairs` score in each arm counts `total`, `defect_passed`, `repair_passed` and `passed`. Only the last requires both cases to satisfy every label and leave command actions unchanged. A silent defect, wrong location, early hint, repeated reminder or noisy repair fails the pair. The evaluator checks experimental conditions. Establish independently that the repair fixes the intended behavior.
+
 ## Build a pack
 
 Use a regular UTF-8 JSON file. Each case starts from an independent Git snapshot with no learned state. Use a unique numeric ID per case and keep any mapping to real tasks private.

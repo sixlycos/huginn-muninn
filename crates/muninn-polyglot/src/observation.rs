@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
 mod assertions;
+pub mod discovery;
 pub mod links;
 pub use assertions::observations;
 

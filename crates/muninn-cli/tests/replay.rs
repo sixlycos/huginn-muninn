@@ -185,3 +185,86 @@ fn transformations_need_the_right_sites_and_timing_without_extra_hints() {
         }
     }
 }
+
+#[test]
+fn discovery_requires_a_located_defect_and_a_quiet_repair() {
+    let pack = include_str!("../../../examples/replay-discovery.json");
+    let r = report(pack, &[]);
+    let score = &r["groups"]["simulated"]["candidate"];
+    assert_eq!(
+        score["pairs"],
+        json!({"total":12,"passed":12,"defect_passed":12,"repair_passed":12}),
+        "{score}"
+    );
+    assert_eq!(score["expected_quiet"], 116);
+    assert_eq!(score["unexpected_hints"], 0);
+    for c in r["cases"].as_array().unwrap() {
+        for s in c["steps"].as_array().unwrap() {
+            assert_eq!(s["candidate"]["matched"], true, "{c}");
+            assert_eq!(s["candidate"]["action"], "unchanged");
+        }
+    }
+    let mut p: Value = serde_json::from_str(pack).unwrap();
+    p["cases"].as_array_mut().unwrap().truncate(2);
+    // A wrong location fails the pair even though the repair stayed quiet.
+    p["cases"][0]["events"][2]["expect"]["gap"]["line"] = json!(2);
+    let r = report(&p.to_string(), &[EXE]);
+    for arm in ["candidate", "baseline"] {
+        let pairs = &r["groups"]["simulated"][arm]["pairs"];
+        assert_eq!(pairs["passed"], 0);
+        assert_eq!(pairs["repair_passed"], 1);
+    }
+    // A different edit that still leaves the problem also fails.
+    let patch = p["cases"][0]["events"][0]["patch"]
+        .as_str()
+        .unwrap()
+        .replace("+  if(x > 12)", "+   if(x > 12)");
+    p["cases"][0]["events"][2]["expect"]["gap"]["line"] = json!(3);
+    p["cases"][1]["events"][0]["patch"] = json!(patch);
+    let r = report(&p.to_string(), &[]);
+    assert_eq!(
+        r["groups"]["simulated"]["candidate"]["pairs"],
+        json!({"total":1,"passed":0,"defect_passed":1,"repair_passed":0})
+    );
+}
+
+#[test]
+fn reject_unmatched_repair_conditions_before_launching_a_hook() {
+    let mut p: Value =
+        serde_json::from_str(include_str!("../../../examples/replay-discovery.json")).unwrap();
+    p["cases"].as_array_mut().unwrap().truncate(2);
+    for (ptr, value) in [
+        ("/cases/1/repair_of", json!(99)),
+        ("/cases/1/repair_of", json!(2)),
+        (
+            "/cases/1/events/0/patch",
+            p["cases"][0]["events"][0]["patch"].clone(),
+        ),
+        ("/cases/1/events/2/command", json!("git status")),
+        ("/cases/1/events/2/expect", json!("hint")),
+        ("/cases/1/base/size.js", json!("unrelated\n")),
+        ("/cases/1/source", json!("recorded")),
+        ("/cases/0/events/2/expect", json!("quiet")),
+    ] {
+        let mut data = p.clone();
+        *data.pointer_mut(ptr).unwrap() = value;
+        assert_eq!(run(&data.to_string(), &[]).status.code(), Some(2), "{ptr}");
+    }
+}
+
+#[test]
+fn two_different_source_comparisons_share_one_turn_notice() {
+    let p: Value =
+        serde_json::from_str(include_str!("../../../examples/replay-discovery.json")).unwrap();
+    let mut c = p["cases"][0].clone();
+    let peer = &p["cases"][2];
+    let name = "data/[key]/units.ts";
+    c["base"][name] = peer["base"][name].clone();
+    c["events"][3] = peer["events"][0].clone();
+    let events = c["events"].as_array_mut().unwrap();
+    events.push(json!({"kind":"shell","command":"git diff --check HEAD","expect":"quiet"}));
+    let r = report(&json!({"version":1,"cases":[c]}).to_string(), &[]);
+    let score = &r["groups"]["simulated"]["candidate"];
+    assert_eq!(score["hits"], 1, "{r}");
+    assert_eq!(score["unexpected_hints"], 0);
+}

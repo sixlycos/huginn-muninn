@@ -47,6 +47,16 @@ The advisory can recognize literal paths in `git diff --check -- file`, includin
 
 The parser handles a subset of JavaScript, TypeScript and Python. It looks for named functions, direct field comparisons against literals, returned object or dictionary entries, named imports and simple equality assertions. Dynamic calls, aliases through other modules, complex fixtures and framework setup can hide relevant evidence. The edit path tracks up to four eligible sources per patch and eight questions per source. Parsing skips files over 96 KiB and has local time and node limits. Hook checks read at most ten eligible files, including current sources and nearby tests. The CLI can use the existing verifier's test links. No coverage instrumentation or extra project execution is involved.
 
+### Discovering changed assumptions
+
+A pair of numeric guards can cover a cutoff exactly once. Changing one operator can leave that input uncovered or make both conditions true. Muninn can point to the two declarations and suggest checking equality. A new difference can be intentional.
+
+The same local comparison also looks for a record missing one previously common field, a template losing a shared named placeholder such as `{time}`, or one copy of a longer string retaining its old value while the others change together. These checks require a group of at least three comparable records or messages. They use named declarations and plain collections in supported JS, TS, Python and JSON, plus selected unique HTML elements and metadata for text comparison. Dynamic keys, ambiguous declarations and irregular shapes can hide changes. Numeric checks cover the first two simple returning guards on one identifier at the same integer cutoff.
+
+Whole-diff delivery checks and plain commits can show a source comparison after higher-priority checks, within the existing one-gap-per-turn limit. This analysis uses tracked snapshots and reads no callers. It skips files over 96 KiB and compares up to 384 KiB of combined input per check. Ordinary reads and edit notifications do not run it.
+
+In `verify --json`, optional `discoveries` give the source, affected line, related line and reason. Optional `change_points` list up to 32 locations of changed text, regular expressions, numeric guards or literal returns with a stable counterpart in the previous revision. These locations can help select a test even when there is no reason to interrupt the agent. Neither list grants a pass, changes the test plan or records literal values. Both are discarded for files that change during verification.
+
 ### Following a field across files
 
 Suppose a producer returns a record with a string status. A consumer checks that status before taking a branch. If one side changes, a test checking only that the result exists may still pass. The project hook can point to both ends when changing one side breaks a previously matching comparison. A direct comparison of the composed result can quiet that reminder while the same path, including its intermediate files and test, stays unchanged. This represents check intent only.

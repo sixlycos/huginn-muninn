@@ -478,11 +478,20 @@ impl Candidate {
             "planned check"
         };
         let note = format!("? verification gap · {phase} · {}", self.detail?);
-        let token = blake3::hash(format!("question\0{turn}").as_bytes()).to_hex();
-        (note.len() <= 360
-            && !note.chars().any(char::is_control)
-            && !contains_secret(&note)
-            && auto::turn::remember_notice(repo, home, &[token.as_str()]))
-        .then_some(note)
+        deliver_gap(repo, home, turn, note)
     }
+}
+
+pub(in crate::hook::advice) fn deliver_gap(
+    repo: &GitRepoPaths,
+    home: &Path,
+    turn: &str,
+    note: String,
+) -> Option<String> {
+    let token = blake3::hash(format!("question\0{turn}").as_bytes()).to_hex();
+    (note.len() <= 360
+        && !note.chars().any(char::is_control)
+        && !contains_secret(&note)
+        && auto::turn::remember_notice(repo, home, &[token.as_str()]))
+    .then_some(note)
 }

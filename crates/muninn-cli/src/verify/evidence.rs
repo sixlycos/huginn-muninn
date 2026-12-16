@@ -59,6 +59,10 @@ pub struct Evidence {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observations: Vec<AssertionSite>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub change_points: Vec<muninn_polyglot::observation::discovery::ChangePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discoveries: Vec<muninn_polyglot::observation::discovery::Finding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub static_links: Vec<muninn_polyglot::observation::links::Link>,
     #[serde(skip)]
     pub(crate) observation_inputs: BTreeMap<String, u64>,
@@ -654,6 +658,9 @@ impl AssertionSite {
 }
 impl Evidence {
     pub(super) fn observation_gap(&self) -> Option<String> {
+        if let Some(discovery) = self.discoveries.first() {
+            return Some(discovery.note());
+        }
         if let Some(link) = self
             .static_links
             .iter()

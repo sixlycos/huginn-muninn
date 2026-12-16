@@ -1342,3 +1342,47 @@ test('both',()=>{
         }
     }
 }
+
+#[test]
+fn discovery_is_local_advisory_and_invalidated_by_subsequent_edits() {
+    if !node() {
+        return;
+    }
+    let d = flow_project("assert.ok(true);");
+    let p = d.path();
+    let old="export function decide(n){\n if(n < 50) return 1;\n if(n >= 50) return 2;\n}\nexport const rx=/unreportedValue/i;\n";
+    let new = old
+        .replace(">= 50", "> 50")
+        .replace("unreportedValue", "privateRule");
+    fs::write(p.join("writer.js"), old).unwrap();
+    commit_fixture(p, "writer.js");
+    fs::write(p.join("writer.js"), &new).unwrap();
+    let test="import test from 'node:test';import {decide} from './writer.js';test('ordinary input',()=>{decide(2);});";
+    fs::write(p.join("pipe.test.js"), test).unwrap();
+    for args in [
+        &["writer.js", "--fast"][..],
+        &["writer.js", "--no-cache"][..],
+    ] {
+        let r = check(p, args, 0);
+        let f = &r["discoveries"][0];
+        assert_eq!(f["line"], 3, "{r}");
+        assert_eq!(f["related_line"], 2);
+        assert_eq!(f["kind"], "uncovered_boundary");
+        assert_eq!(r["change_points"][0]["kind"], "pattern");
+        assert_eq!(r["executed_runs"], usize::from(args[1] != "--fast"));
+        assert!(
+            !r.to_string().contains("unreportedValue") && !r.to_string().contains("privateRule")
+        );
+    }
+    fs::write(p.join("pipe.test.js"),format!("{test}\nimport fs from 'node:fs'; fs.appendFileSync(new URL('./writer.js',import.meta.url),' ');")).unwrap();
+    let r = check(p, &["writer.js", "--no-cache"], 0);
+    assert_eq!(r["executed_runs"], 1);
+    assert!(
+        r.get("discoveries").is_none() && r.get("change_points").is_none(),
+        "{r}"
+    );
+    fs::write(p.join("writer.js"), new.replace("n < 50", "n <= 50")).unwrap();
+    let r = check(p, &["writer.js", "--fast"], 0);
+    assert!(r.get("discoveries").is_none());
+    assert_eq!(r["change_points"][0]["kind"], "pattern");
+}

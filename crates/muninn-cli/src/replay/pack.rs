@@ -30,6 +30,7 @@ pub(super) enum Source {
 #[serde(deny_unknown_fields)]
 pub(super) struct Case {
     pub id: u32,
+    pub repair_of: Option<u32>,
     pub source: Source,
     #[serde(deserialize_with = "snapshot")]
     pub base: Files,
@@ -322,5 +323,72 @@ pub(super) fn load(path: &Path) -> Result<(Pack, String)> {
             }
         }
     }
+    let mut paired = BTreeSet::new();
+    for repair in &pack.cases {
+        if let Some(id) = repair.repair_of {
+            ensure!(paired.insert(id), "Multiple repairs for case {id}");
+            let defect = pack
+                .cases
+                .iter()
+                .find(|c| c.id == id)
+                .context("Unknown defect case")?;
+            validate_pair(defect, repair)
+                .with_context(|| format!("Invalid repair case {}", repair.id))?;
+        }
+    }
     Ok((pack, blake3::hash(&bytes).to_hex().to_string()))
+}
+
+// A repair must be tested at the same observation points. Recreate the two
+// snapshots here so an unrelated edit cannot be counted as a correction.
+fn validate_pair(defect: &Case, repair: &Case) -> Result<()> {
+    ensure!(
+        defect.repair_of.is_none()
+            && defect.source == repair.source
+            && defect.base == repair.base
+            && defect.events.len() == repair.events.len(),
+        "Pair requires matching provenance, base and event count"
+    );
+    let (mut left, mut right) = (defect.base.clone(), repair.base.clone());
+    let mut labelled = false;
+    for (a, b) in defect.events.iter().zip(&repair.events) {
+        match (a, b) {
+            (
+                Event::Edit {
+                    patch: x,
+                    no_newline: n,
+                    ..
+                },
+                Event::Edit {
+                    patch: y,
+                    no_newline: m,
+                    ..
+                },
+            ) => {
+                apply(&mut left, x, n)?;
+                apply(&mut right, y, m)?;
+            }
+            (Event::Shell { command: x, .. }, Event::Shell { command: y, .. }) if x == y => (),
+            (Event::Stop {}, Event::Stop {}) => continue,
+            _ => anyhow::bail!("Pair requires identical checks and no missing events"),
+        }
+        ensure!(
+            matches!(b.expected(), Some(Expect::Quiet)),
+            "Label every repair observation quiet"
+        );
+        match a.expected() {
+            Some(Expect::Gap { file, peer, .. }) => {
+                let changed = |name: &str| left.get(name) != right.get(name);
+                ensure!(
+                    changed(file) || peer.as_ref().is_some_and(|p| changed(&p.file)),
+                    "No difference at either labelled file"
+                );
+                labelled = true;
+            }
+            Some(Expect::Quiet) => (),
+            _ => anyhow::bail!("Label each defect observation with a location or quiet"),
+        }
+    }
+    ensure!(labelled, "Pair requires a located defect");
+    Ok(())
 }
