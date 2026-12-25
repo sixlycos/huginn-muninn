@@ -1102,6 +1102,11 @@ pub fn handle_hook_command_full(
                     }
                 }
             }
+            if let Some(block_json) =
+                crate::autopilot::evaluate_silent_stop_gate(&cwd, cm_home, ev.harness, &payload)
+            {
+                return HookResponse::ok(block_json);
+            }
             HookResponse::ok(format_stop_allow(ev.harness))
         }
 

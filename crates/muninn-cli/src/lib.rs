@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod autopilot;
 mod causal_cmd;
 pub mod cortex;
 mod diagnostic;
@@ -11,6 +12,7 @@ mod impact;
 mod init;
 mod kernel;
 mod memory;
+pub mod memory_hub;
 mod replay;
 mod runner;
 pub mod shell_hook;
@@ -83,6 +85,7 @@ COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
   muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
   muninn recall --html FILE.html           Export recoveries and command history to a new file
+  muninn cortex [list|search|pin|drop|prune|dashboard] Recall, audit & curate cross-project memories
   muninn archive [--global] KEY            Retire a manual fact and keep its history
   Run and IDE hooks learn repeated project commands locally. MUNINN_LEARN=project limits
   automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
@@ -377,8 +380,20 @@ fn run() -> Result<i32> {
                 print!("{}", shell_hook::render_shell_init_script(sh)?);
                 return Ok(0);
             }
+            if rest
+                .first()
+                .is_some_and(|a| matches!(a.as_str(), "memory" | "cortex"))
+            {
+                return memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &rest[1..]);
+            }
             let dirty = collect_git_dirty_files(&ws_root);
             hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, rest)
+        }
+        "cortex" | "memory-hub" => memory_hub::handle_cortex_cli(&ws_root, &muninn_home, rest),
+        "autopilot" => {
+            let msg = autopilot::install_git_precommit_scaffold(&ws_root)?;
+            println!("{msg}");
+            Ok(0)
         }
         "shell-init" => {
             let sh = rest.first().map(String::as_str).unwrap_or("zsh");
@@ -1067,8 +1082,16 @@ pub fn h_bin_main() -> ! {
         .unwrap_or_else(|| cwd.clone());
     let muninn_home = resolve_muninn_home();
     let dirty = collect_git_dirty_files(&ws_root);
+    let action_res = if args
+        .first()
+        .is_some_and(|a| matches!(a.as_str(), "memory" | "cortex"))
+    {
+        memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &args[1..])
+    } else {
+        hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, &args)
+    };
 
-    let code = match hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, &args) {
+    let code = match action_res {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("{err:#}");

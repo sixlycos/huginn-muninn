@@ -153,6 +153,11 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
         }
         "Stop" if payload["stop_hook_active"] != true && advice::main_agent(payload) => {
             questions::finish(&repo, home, turn);
+            if let Some(block_json) =
+                crate::autopilot::evaluate_silent_stop_gate(cwd, home, HarnessKind::Codex, payload)
+            {
+                return Some(block_json);
+            }
             turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
         }
         _ => None,

@@ -305,6 +305,9 @@ impl CortexStore {
                             atom.gate.conflict_facets.push(*fh);
                         }
                     }
+                    if atom.scope == AtomScope::Pinned {
+                        continue;
+                    }
                     if atom.vitality.beta > atom.vitality.alpha + 2
                         || (extra_traits == 0 && ctx.facet_hashes.is_empty())
                     {
@@ -314,6 +317,76 @@ impl CortexStore {
             }
         });
     }
+
+    pub fn pin_by_prefix(muninn_home: &Path, hex_prefix: &str) -> anyhow::Result<usize> {
+        let p = hex_prefix
+            .trim()
+            .trim_start_matches('#')
+            .to_ascii_lowercase();
+        let mut count = 0usize;
+        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+            for a in atoms.iter_mut() {
+                if atom_hex(&a.id).starts_with(&p) {
+                    a.scope = AtomScope::Pinned;
+                    count += 1;
+                }
+            }
+        })?;
+        Ok(count)
+    }
+
+    pub fn delete_by_prefix(
+        muninn_home: &Path,
+        local_dir: Option<&Path>,
+        hex_prefix: &str,
+    ) -> anyhow::Result<usize> {
+        let p = hex_prefix
+            .trim()
+            .trim_start_matches('#')
+            .to_ascii_lowercase();
+        let mut removed = 0usize;
+        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+            let before = atoms.len();
+            atoms.retain(|a| !atom_hex(&a.id).starts_with(&p));
+            removed += before - atoms.len();
+        })?;
+        if let Some(ldir) = local_dir {
+            let _ = edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), |atoms| {
+                let before = atoms.len();
+                atoms.retain(|a| !atom_hex(&a.id).starts_with(&p));
+                removed += before - atoms.len();
+            });
+        }
+        Ok(removed)
+    }
+
+    pub fn prune_quarantined_and_stale(
+        muninn_home: &Path,
+        now_s: i64,
+        stale_secs: i64,
+    ) -> anyhow::Result<usize> {
+        let mut pruned = 0usize;
+        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+            let before = atoms.len();
+            atoms.retain(|a| {
+                if a.scope == AtomScope::Pinned {
+                    return true;
+                }
+                if a.scope == AtomScope::Quarantined {
+                    return false;
+                }
+                let is_stale = a.vitality.last_verified_at > 0
+                    && (now_s - a.vitality.last_verified_at) > stale_secs;
+                !is_stale
+            });
+            pruned = before - atoms.len();
+        })?;
+        Ok(pruned)
+    }
+}
+
+fn atom_hex(id: &AtomId) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn gate_matches(gate: &ContextGate, ctx: &ContextVector) -> bool {
@@ -345,7 +418,11 @@ fn score_atom(atom: &MemoryAtom, ctx: &ContextVector, now_s: i64) -> f64 {
         (p + z2 / (2.0 * n) - z * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt()) / (1.0 + z2 / n);
 
     let age_days = ((now_s - atom.vitality.last_verified_at).max(0) as f64) / 86_400.0;
-    let decay = (-age_days / 180.0).exp();
+    let decay = if atom.scope == AtomScope::Pinned {
+        1.0
+    } else {
+        (-age_days / 180.0).exp()
+    };
 
     let facet_bonus = atom
         .gate
@@ -355,6 +432,7 @@ fn score_atom(atom: &MemoryAtom, ctx: &ContextVector, now_s: i64) -> f64 {
         .count() as f64
         * 0.15;
     let verified_bonus = match atom.scope {
+        AtomScope::Pinned => 0.60,
         AtomScope::LocalOnly => 0.35,
         AtomScope::GlobalVerified => 0.20,
         AtomScope::GlobalCandidate => 0.0,
