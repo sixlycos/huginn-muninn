@@ -176,7 +176,7 @@ fn deliver(
     .then_some(note)
 }
 
-pub(super) fn main_agent(p: &Value) -> bool {
+pub(crate) fn main_agent(p: &Value) -> bool {
     ["agent_id", "agent_type", "parent_thread_id", "subagent_id"]
         .iter()
         .all(|k| p[*k].is_null())

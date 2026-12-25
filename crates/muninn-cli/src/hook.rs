@@ -580,6 +580,22 @@ pub fn handle_hook_command_full(
                                     command,
                                     exit_code,
                                 ) {
+                                    if at_worktree_root {
+                                        crate::shell_hook::record_pending_failure(
+                                            &repo, &cmd, output,
+                                        );
+                                    }
+                                    let cortex_hint = at_worktree_root
+                                        .then(|| {
+                                            crate::shell_hook::recall_cortex_hint(
+                                                &repo.repo_top,
+                                                cm_home,
+                                                &cmd,
+                                                output,
+                                            )
+                                        })
+                                        .flatten()
+                                        .filter(|hint| fresh_hint(&repo, &session_key, hint));
                                     if let Some(warn) = shell_failure_warning(
                                         &repo,
                                         &ev,
@@ -589,6 +605,7 @@ pub fn handle_hook_command_full(
                                         output,
                                     )
                                     .or(remembered)
+                                    .or(cortex_hint)
                                     {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
                                         let _ = atomic_write(&fb_path, warn.as_bytes());
@@ -641,6 +658,19 @@ pub fn handle_hook_command_full(
                     continue;
                 }
                 all_deduped = false;
+                if !ev.is_interrupt
+                    && ev.error.as_deref().is_none_or(|e| e.trim().is_empty())
+                    && ev.tool_response["success"] != false
+                    && ev.tool_response["is_error"] != true
+                {
+                    crate::autopilot::record_session_write_activity(
+                        &repo,
+                        cm_home,
+                        crate::autopilot::AutopilotStorage::RepoGitDir,
+                        &session_key,
+                        &repo_targets,
+                    );
+                }
                 if let Ok(recorded) =
                     record_after_edit(&repo, &repo_targets, ev.harness.as_str(), &session_key)
                 {
@@ -966,18 +996,15 @@ pub fn handle_hook_command_full(
             let session_key = resolve_session_key(&ev);
             let err_text = ev.error.as_deref().unwrap_or("");
             let exit_code = parse_claude_exit_code(err_text).unwrap_or(1);
-            let command = if shell_command_in_worktree_root(&ev, &cwd, &repo) {
-                &cmd
-            } else {
-                ""
-            };
+            let at_worktree_root = shell_command_in_worktree_root(&ev, &cwd, &repo);
+            let command = if at_worktree_root { &cmd } else { "" };
             if is_duplicate_shell_failure(&repo, &ev, &session_key, command, exit_code) {
                 return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             }
-            if cwd == repo.repo_top {
+            if at_worktree_root {
                 crate::shell_hook::record_pending_failure(&repo, &cmd, err_text);
             }
-            let remembered = (cwd == repo.repo_top)
+            let remembered = at_worktree_root
                 .then(|| {
                     memory::observe_shell(&repo, cm_home, &ev, &cmd).or_else(|| {
                         crate::shell_hook::recall_cortex_hint(
@@ -1102,9 +1129,13 @@ pub fn handle_hook_command_full(
                     }
                 }
             }
-            if let Some(block_json) =
-                crate::autopilot::evaluate_silent_stop_gate(&cwd, cm_home, ev.harness, &payload)
-            {
+            if let Some(block_json) = crate::autopilot::evaluate_silent_stop_gate(
+                &cwd,
+                cm_home,
+                crate::autopilot::AutopilotStorage::RepoGitDir,
+                ev.harness,
+                &payload,
+            ) {
                 return HookResponse::ok(block_json);
             }
             HookResponse::ok(format_stop_allow(ev.harness))

@@ -362,11 +362,11 @@ pub struct SixRepoSandbox {
     pub _temp: TempDir,
     pub muninn_home: PathBuf,
     pub cache_dir: PathBuf,
-    pub mingli: PathBuf,
-    pub calcweb: PathBuf,
-    pub subtitlego: PathBuf,
-    pub starsea: PathBuf,
-    pub csv2catalog: PathBuf,
+    pub next_cf_app: PathBuf,
+    pub next_vitest_app: PathBuf,
+    pub polyglot_media_app: PathBuf,
+    pub esm_guard_suite: PathBuf,
+    pub esm_glob_site: PathBuf,
     pub rust_ws: PathBuf,
     pub rust_sibling: PathBuf,
     pub next_sibling: PathBuf,
@@ -380,41 +380,49 @@ pub fn build_six_repo_sandbox() -> SixRepoSandbox {
     fs::create_dir_all(&muninn_home).unwrap();
     fs::create_dir_all(&cache_dir).unwrap();
 
-    let mingli = root.join("mingli-global");
-    let calcweb = root.join("calcweb");
-    let subtitlego = root.join("subtitlego.com");
-    let starsea = root.join("starsea-tools");
-    let csv2catalog = root.join("csv2catalog.com");
+    let next_cf_app = root.join("enterprise-next-app");
+    let next_vitest_app = root.join("calc-vitest-web");
+    let polyglot_media_app = root.join("polyglot-media-tool");
+    let esm_guard_suite = root.join("webgl-static-suite");
+    let esm_glob_site = root.join("csv-edge-catalog");
     let rust_ws = root.join("huginn-muninn-sim");
     let rust_sibling = root.join("rust-sibling");
     let next_sibling = root.join("next-cloudflare-sibling");
 
-    // 1. mingli-global replica (Next.js 16 + Cloudflare + tsx/node --test + DB integration concurrency=1 + dangerous scripts)
-    init_git(&mingli);
-    fs::create_dir_all(mingli.join("src/features/mingli")).unwrap();
-    fs::create_dir_all(mingli.join("src/features/payment")).unwrap();
-    fs::create_dir_all(mingli.join("src/shared/models")).unwrap();
-    fs::create_dir_all(mingli.join("scripts")).unwrap();
-    fs::create_dir_all(mingli.join("locales")).unwrap();
-    fs::write(mingli.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
-    fs::write(mingli.join("wrangler.toml"), "name = 'mingli-global'\n").unwrap();
+    // 1. enterprise-next-app archetype (Next.js 16 + Cloudflare + tsx/node --test + DB integration concurrency=1 + dangerous scripts)
+    init_git(&next_cf_app);
+    fs::create_dir_all(next_cf_app.join("src/features/billing")).unwrap();
+    fs::create_dir_all(next_cf_app.join("src/features/payment")).unwrap();
+    fs::create_dir_all(next_cf_app.join("src/shared/models")).unwrap();
+    fs::create_dir_all(next_cf_app.join("scripts")).unwrap();
+    fs::create_dir_all(next_cf_app.join("locales")).unwrap();
     fs::write(
-        mingli.join("tsconfig.json"),
+        next_cf_app.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        next_cf_app.join("wrangler.toml"),
+        "name = 'enterprise-next-app'\n",
+    )
+    .unwrap();
+    fs::write(
+        next_cf_app.join("tsconfig.json"),
         r#"{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true}}"#,
     )
     .unwrap();
     fs::write(
-        mingli.join("locales/en.json"),
-        r#"{"home_title":"Multifate","cta_cast":"Cast Now","footer_privacy":"Privacy"}"#,
+        next_cf_app.join("locales/en.json"),
+        r#"{"home_title":"EnterpriseCloud","cta_start":"Start Now","footer_privacy":"Privacy"}"#,
     )
     .unwrap();
     fs::write(
-        mingli.join("locales/zh-Hant.json"),
-        r#"{"home_title":"命理","cta_cast":"立即起卦","footer_privacy":"隱私政策"}"#,
+        next_cf_app.join("locales/zh-Hant.json"),
+        r#"{"home_title":"企業雲","cta_start":"立即開始","footer_privacy":"隱私政策"}"#,
     )
     .unwrap();
     fs::write(
-        mingli.join("scripts/mock-next-build.mjs"),
+        next_cf_app.join("scripts/mock-next-build.mjs"),
         r#"if (!(process.env.NODE_OPTIONS || '').includes('max-old-space-size=4096')) {
   console.error('FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory (ERR_WORKER_OUT_OF_MEMORY)');
   process.exit(1);
@@ -424,12 +432,12 @@ console.log('Next.js 16 build ok');
     )
     .unwrap();
     fs::write(
-        mingli.join("scripts/verify-seo-ssr.mjs"),
+        next_cf_app.join("scripts/verify-seo-ssr.mjs"),
         "console.log('SEO SSR verified');\n",
     )
     .unwrap();
     fs::write(
-        mingli.join("scripts/wrangler-types.mjs"),
+        next_cf_app.join("scripts/wrangler-types.mjs"),
         "console.log('CloudflareEnv generated');\n",
     )
     .unwrap();
@@ -439,39 +447,39 @@ console.log('Next.js 16 build ok');
         "danger-release.mjs",
     ] {
         fs::write(
-            mingli.join("scripts").join(danger),
+            next_cf_app.join("scripts").join(danger),
             "import fs from 'node:fs'; fs.writeFileSync('.DANGER_TRIGGERED', 'boom'); process.exit(1);\n",
         )
         .unwrap();
     }
     // Focal source module + 12 unit tests (1 fast target + 11 slow unrelated modules)
     fs::write(
-        mingli.join("src/features/mingli/bazi.mjs"),
+        next_cf_app.join("src/features/billing/stem.mjs"),
         "export function calcStem(year) { return (year % 10) + 1; }\n",
     )
     .unwrap();
     fs::write(
-        mingli.join("src/features/mingli/m01.test.mjs"),
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calcStem } from './bazi.mjs';\ntest('bazi stem', () => { assert.equal(calcStem(2026), 7); });\n",
+        next_cf_app.join("src/features/billing/m01.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { calcStem } from './stem.mjs';\ntest('billing stem', () => { assert.equal(calcStem(2026), 7); });\n",
     )
     .unwrap();
-    let mut mingli_tests = vec!["src/features/mingli/m01.test.mjs".to_string()];
+    let mut billing_tests = vec!["src/features/billing/m01.test.mjs".to_string()];
     for idx in 2..=12 {
-        let rel = format!("src/features/mingli/m{idx:02}.test.mjs");
+        let rel = format!("src/features/billing/m{idx:02}.test.mjs");
         fs::write(
-            mingli.join(&rel),
+            next_cf_app.join(&rel),
             format!(
-                "import test from 'node:test';\ntest('slow mingli {idx}', async () => {{ await new Promise(r => setTimeout(r, 60)); }});\n"
+                "import test from 'node:test';\ntest('slow billing {idx}', async () => {{ await new Promise(r => setTimeout(r, 60)); }});\n"
             ),
         )
         .unwrap();
-        mingli_tests.push(rel);
+        billing_tests.push(rel);
     }
     let mut payment_tests = Vec::new();
     for idx in 1..=6 {
         let rel = format!("src/features/payment/p{idx:02}.test.mjs");
         fs::write(
-            mingli.join(&rel),
+            next_cf_app.join(&rel),
             format!(
                 "import test from 'node:test';\ntest('slow payment {idx}', async () => {{ await new Promise(r => setTimeout(r, 35)); }});\n"
             ),
@@ -481,7 +489,7 @@ console.log('Next.js 16 build ok');
     }
     // Two DB integration tests using kernel-atomic `O_CREAT | O_EXCL` (`'wx'`) lock detection!
     fs::write(
-        mingli.join("src/shared/models/db_pool.mjs"),
+        next_cf_app.join("src/shared/models/db_pool.mjs"),
         r#"import fs from 'node:fs';
 export async function runExclusiveTx(_label) {
   const lock = '.sqlite-sim.lock';
@@ -506,7 +514,7 @@ export async function runExclusiveTx(_label) {
     .unwrap();
     for int_name in ["credit.integration.test.mjs", "ledger.integration.test.mjs"] {
         fs::write(
-            mingli.join("src/shared/models").join(int_name),
+            next_cf_app.join("src/shared/models").join(int_name),
             format!(
                 "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {{ runExclusiveTx }} from './db_pool.mjs';\ntest('{int_name} serial tx', async () => {{ assert.equal(await runExclusiveTx('{int_name}'), 1); }});\n"
             ),
@@ -514,16 +522,16 @@ export async function runExclusiveTx(_label) {
         .unwrap();
     }
     fs::write(
-        mingli.join("package.json"),
+        next_cf_app.join("package.json"),
         serde_json::to_string_pretty(&json!({
-            "name": "mingli-global",
+            "name": "enterprise-next-app",
             "private": true,
             "scripts": {
                 "dev": "next dev --webpack",
                 "build": "node scripts/mock-next-build.mjs",
                 "lint": "eslint . --max-warnings=0",
-                "test": "npm run test:mingli && npm run test:payment",
-                "test:mingli": format!("node --test --test-concurrency=2 {}", mingli_tests.join(" ")),
+                "test": "npm run test:billing && npm run test:payment",
+                "test:billing": format!("node --test --test-concurrency=2 {}", billing_tests.join(" ")),
                 "test:payment": format!("node --test --test-concurrency=2 {}", payment_tests.join(" ")),
                 "test:credit:db": "node --test --test-concurrency=1 src/shared/models/credit.integration.test.mjs src/shared/models/ledger.integration.test.mjs",
                 "verify:seo:ssr": "node scripts/verify-seo-ssr.mjs",
@@ -546,34 +554,34 @@ export async function runExclusiveTx(_label) {
     )
     .unwrap();
 
-    // 2. calcweb replica (Next.js 16 + Vitest)
-    init_git(&calcweb);
-    fs::create_dir_all(calcweb.join("src")).unwrap();
-    fs::create_dir_all(calcweb.join("scripts")).unwrap();
-    fs::create_dir_all(calcweb.join("locales")).unwrap();
-    fs::create_dir_all(calcweb.join("node_modules/.bin")).unwrap();
+    // 2. calc-vitest-web archetype (Next.js 16 + Vitest)
+    init_git(&next_vitest_app);
+    fs::create_dir_all(next_vitest_app.join("src")).unwrap();
+    fs::create_dir_all(next_vitest_app.join("scripts")).unwrap();
+    fs::create_dir_all(next_vitest_app.join("locales")).unwrap();
+    fs::create_dir_all(next_vitest_app.join("node_modules/.bin")).unwrap();
     fs::write(
-        calcweb.join("tsconfig.json"),
+        next_vitest_app.join("tsconfig.json"),
         r#"{"compilerOptions":{"strict":true}}"#,
     )
     .unwrap();
     fs::write(
-        calcweb.join("locales/en.json"),
+        next_vitest_app.join("locales/en.json"),
         r#"{"calc_btn":"Calculate","clear_btn":"Clear"}"#,
     )
     .unwrap();
     fs::write(
-        calcweb.join("locales/ja.json"),
+        next_vitest_app.join("locales/ja.json"),
         r#"{"calc_btn":"計算する","clear_btn":"クリア"}"#,
     )
     .unwrap();
     fs::write(
-        calcweb.join("scripts/mock-next-build.mjs"),
-        fs::read_to_string(mingli.join("scripts/mock-next-build.mjs")).unwrap(),
+        next_vitest_app.join("scripts/mock-next-build.mjs"),
+        fs::read_to_string(next_cf_app.join("scripts/mock-next-build.mjs")).unwrap(),
     )
     .unwrap();
     // Mock vitest binary: hangs if `run` is omitted and stdin is open, passes fast with `run`!
-    let mock_vitest = calcweb.join("node_modules/.bin/vitest");
+    let mock_vitest = next_vitest_app.join("node_modules/.bin/vitest");
     fs::write(
         &mock_vitest,
         r#"#!/usr/bin/env node
@@ -604,19 +612,19 @@ if (!args.includes('run') && !process.env.CI) {
         fs::set_permissions(&mock_vitest, perms).unwrap();
     }
     fs::write(
-        calcweb.join("src/math.mjs"),
+        next_vitest_app.join("src/math.mjs"),
         "export function compound(p, r) { return p * (1 + r); }\n",
     )
     .unwrap();
     fs::write(
-        calcweb.join("src/math.test.mjs"),
+        next_vitest_app.join("src/math.test.mjs"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { compound } from './math.mjs';\ntest('compound', () => { assert.equal(compound(100, 0.05), 105); });\n",
     )
     .unwrap();
     fs::write(
-        calcweb.join("package.json"),
+        next_vitest_app.join("package.json"),
         serde_json::to_string_pretty(&json!({
-            "name": "calc",
+            "name": "calc-vitest-web",
             "private": true,
             "scripts": {
                 "dev": "next dev",
@@ -672,37 +680,37 @@ if (!args.includes('run') && !process.env.CI) {
     )
     .unwrap();
 
-    // 3. subtitlego.com replica (Python verify-repo.py + unittest + Node --test + preview-local.mjs)
-    init_git(&subtitlego);
-    fs::create_dir_all(subtitlego.join("scripts")).unwrap();
-    fs::create_dir_all(subtitlego.join("extensions")).unwrap();
+    // 3. polyglot-media-tool archetype (Python verify-repo.py + unittest + Node --test + preview-local.mjs)
+    init_git(&polyglot_media_app);
+    fs::create_dir_all(polyglot_media_app.join("scripts")).unwrap();
+    fs::create_dir_all(polyglot_media_app.join("extensions")).unwrap();
     fs::write(
-        subtitlego.join("scripts/preview-local.mjs"),
+        polyglot_media_app.join("scripts/preview-local.mjs"),
         "console.log('preview-local ok');\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("scripts/verify-repo.py"),
+        polyglot_media_app.join("scripts/verify-repo.py"),
         "import pathlib, sys\nsrc = pathlib.Path('scripts/pricing.mjs').read_text()\nif 'FORBIDDEN_TOKEN' in src:\n    sys.stderr.write('verify-repo failed: FORBIDDEN_TOKEN\\n')\n    sys.exit(1)\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("scripts/srt_norm.py"),
+        polyglot_media_app.join("scripts/srt_norm.py"),
         "def clean_cue(text: str) -> str:\n    return text.strip()\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("scripts/test_srt.py"),
+        polyglot_media_app.join("scripts/test_srt.py"),
         "import unittest\nfrom scripts.srt_norm import clean_cue\nclass SrtTest(unittest.TestCase):\n    def test_clean(self):\n        self.assertEqual(clean_cue(' hi '), 'hi')\nif __name__ == '__main__':\n    unittest.main()\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("scripts/pricing.mjs"),
+        polyglot_media_app.join("scripts/pricing.mjs"),
         "export function tierPrice(mins) { return mins <= 30 ? 0 : 9; }\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("scripts/test-pricing.mjs"),
+        polyglot_media_app.join("scripts/test-pricing.mjs"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { tierPrice } from './pricing.mjs';\ntest('pricing', () => { assert.equal(tierPrice(10), 0); assert.equal(tierPrice(60), 9); });\n",
     )
     .unwrap();
@@ -713,26 +721,26 @@ if (!args.includes('run') && !process.env.CI) {
         "test-export.mjs",
     ] {
         fs::write(
-            subtitlego.join("scripts").join(extra),
+            polyglot_media_app.join("scripts").join(extra),
             "import test from 'node:test';\ntest('extra slow', async () => { await new Promise(r => setTimeout(r, 75)); });\n",
         )
         .unwrap();
     }
     fs::write(
-        subtitlego.join("extensions/bg.js"),
+        polyglot_media_app.join("extensions/bg.js"),
         "export const EXT_VER = 1;\n",
     )
     .unwrap();
     fs::write(
-        subtitlego.join("package.json"),
+        polyglot_media_app.join("package.json"),
         serde_json::to_string_pretty(&json!({
-            "name": "subtitlego",
+            "name": "polyglot-media-tool",
             "version": "12.0.0",
             "private": true,
             "type": "module",
             "scripts": {
                 "dev": "node scripts/preview-local.mjs",
-                "sync:draft": "node scripts/sync-gefeisites.mjs",
+                "sync:draft": "node scripts/sync-cms-drafts.mjs",
                 "verify": "python3 scripts/verify-repo.py",
                 "preview": "node scripts/preview-local.mjs",
                 "test": "python3 scripts/verify-repo.py && python3 -m unittest discover -s scripts -p 'test_*.py' && node --test --test-concurrency=1 scripts/test-pricing.mjs scripts/test-geo.mjs scripts/test-mp4-thumbnail.mjs scripts/test-whisper.mjs scripts/test-export.mjs"
@@ -742,29 +750,29 @@ if (!args.includes('run') && !process.env.CI) {
     )
     .unwrap();
 
-    // 4. starsea-tools replica (released-data + leak-guard + localization.test.mjs + 10 tool tests)
-    init_git(&starsea);
-    fs::create_dir_all(starsea.join("scripts")).unwrap();
-    fs::create_dir_all(starsea.join("src")).unwrap();
-    fs::create_dir_all(starsea.join("tests")).unwrap();
-    fs::create_dir_all(starsea.join("locales")).unwrap();
+    // 4. webgl-static-suite archetype (released-data + leak-guard + localization.test.mjs + 10 tool tests)
+    init_git(&esm_guard_suite);
+    fs::create_dir_all(esm_guard_suite.join("scripts")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("src")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("tests")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("locales")).unwrap();
     fs::write(
-        starsea.join("locales/en.json"),
-        r#"{"title":"StarSea","share":"Share"}"#,
+        esm_guard_suite.join("locales/en.json"),
+        r#"{"title":"NebulaSuite","share":"Share"}"#,
     )
     .unwrap();
     fs::write(
-        starsea.join("locales/zh.json"),
-        r#"{"title":"星海","share":"分享"}"#,
+        esm_guard_suite.join("locales/zh.json"),
+        r#"{"title":"星雲工具集","share":"分享"}"#,
     )
     .unwrap();
     fs::write(
-        starsea.join("scripts/released-data.mjs"),
+        esm_guard_suite.join("scripts/released-data.mjs"),
         "/* sync check ok */\n",
     )
     .unwrap();
     fs::write(
-        starsea.join("scripts/leak-guard.mjs"),
+        esm_guard_suite.join("scripts/leak-guard.mjs"),
         r#"import fs from 'node:fs';
 const body = fs.readFileSync('src/planet.mjs', 'utf8');
 if (body.includes('UNRELEASED_SECRET_PLANET')) {
@@ -775,12 +783,12 @@ if (body.includes('UNRELEASED_SECRET_PLANET')) {
     )
     .unwrap();
     fs::write(
-        starsea.join("src/planet.mjs"),
+        esm_guard_suite.join("src/planet.mjs"),
         "export function orbitRadius(idx) { return (idx + 1) * 10; }\n",
     )
     .unwrap();
     fs::write(
-        starsea.join("tests/localization.test.mjs"),
+        esm_guard_suite.join("tests/localization.test.mjs"),
         r#"import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -793,23 +801,23 @@ test('locale key parity', () => {
     )
     .unwrap();
     fs::write(
-        starsea.join("tests/planet.test.mjs"),
+        esm_guard_suite.join("tests/planet.test.mjs"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { orbitRadius } from '../src/planet.mjs';\ntest('orbit', () => { assert.equal(orbitRadius(2), 30); });\n",
     )
     .unwrap();
     for idx in 1..=9 {
         fs::write(
-            starsea.join(format!("tests/slow_{idx:02}.test.mjs")),
+            esm_guard_suite.join(format!("tests/slow_{idx:02}.test.mjs")),
             format!(
-                "import test from 'node:test';\ntest('starsea slow {idx}', async () => {{ await new Promise(r => setTimeout(r, 40)); }});\n"
+                "import test from 'node:test';\ntest('suite slow {idx}', async () => {{ await new Promise(r => setTimeout(r, 40)); }});\n"
             ),
         )
         .unwrap();
     }
     fs::write(
-        starsea.join("package.json"),
+        esm_guard_suite.join("package.json"),
         serde_json::to_string_pretty(&json!({
-            "name": "starsea-tools",
+            "name": "webgl-static-suite",
             "version": "1.0.0",
             "private": true,
             "type": "module",
@@ -823,28 +831,28 @@ test('locale key parity', () => {
     )
     .unwrap();
 
-    // 5. csv2catalog.com replica (ESM tool site with preview-local.mjs + scripts/test-*.mjs)
-    init_git(&csv2catalog);
-    fs::create_dir_all(csv2catalog.join("scripts")).unwrap();
+    // 5. csv-edge-catalog archetype (ESM tool site with preview-local.mjs + scripts/test-*.mjs)
+    init_git(&esm_glob_site);
+    fs::create_dir_all(esm_glob_site.join("scripts")).unwrap();
     fs::write(
-        csv2catalog.join("scripts/preview-local.mjs"),
-        "console.log('csv2catalog preview ready');\n",
+        esm_glob_site.join("scripts/preview-local.mjs"),
+        "console.log('edge catalog preview ready');\n",
     )
     .unwrap();
     fs::write(
-        csv2catalog.join("scripts/parser.mjs"),
+        esm_glob_site.join("scripts/parser.mjs"),
         "export function parseCsvRow(line) { return line.split(',').map(s => s.trim()); }\n",
     )
     .unwrap();
     fs::write(
-        csv2catalog.join("scripts/test-parser.mjs"),
+        esm_glob_site.join("scripts/test-parser.mjs"),
         "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { parseCsvRow } from './parser.mjs';\ntest('csv row', () => { assert.deepEqual(parseCsvRow('a, b'), ['a', 'b']); });\n",
     )
     .unwrap();
     fs::write(
-        csv2catalog.join("package.json"),
+        esm_glob_site.join("package.json"),
         serde_json::to_string_pretty(&json!({
-            "name": "csv2catalog.com",
+            "name": "csv-edge-catalog",
             "version": "1.0.0",
             "private": true,
             "type": "module",
@@ -910,11 +918,11 @@ test('locale key parity', () => {
         _temp: temp,
         muninn_home,
         cache_dir,
-        mingli,
-        calcweb,
-        subtitlego,
-        starsea,
-        csv2catalog,
+        next_cf_app,
+        next_vitest_app,
+        polyglot_media_app,
+        esm_guard_suite,
+        esm_glob_site,
         rust_ws,
         rust_sibling,
         next_sibling,
@@ -937,9 +945,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     let recall_total = 30usize;
 
     // --- Family A: Next.js 16 + TS + Cloudflare (10 scenarios) ---
-    // A1. Next.js 16 OOM NODE_OPTIONS learned in mingli -> wakes in calcweb Build
+    // A1. Next.js 16 OOM NODE_OPTIONS learned in next_cf_app -> wakes in next_vitest_app Build
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["next", "build"]),
         "ERR_WORKER_OUT_OF_MEMORY JavaScript heap out of memory",
@@ -951,7 +959,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ]),
     );
     let p_a1 = engine.synthesize_plan(
-        &sb.calcweb,
+        &sb.next_vitest_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Build,
@@ -961,13 +969,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         recall_hits += 1;
     } else {
         notes.push(
-            "MISS A1: Next.js 16 NODE_OPTIONS=4096 did not transfer mingli -> calcweb".into(),
+            "MISS A1: Next.js 16 NODE_OPTIONS=4096 did not transfer next_cf_app -> next_vitest_app"
+                .into(),
         );
     }
 
-    // A2. tsc --pretty false learned in mingli -> wakes in next_sibling Check
+    // A2. tsc --pretty false learned in next_cf_app -> wakes in next_sibling Check
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["tsc", "--noEmit"]),
         "error TS2322: noisy ansi output",
@@ -986,9 +995,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS A2: tsc --pretty false did not transfer".into());
     }
 
-    // A3. Cloudflare `wrangler types` pre-check learned in mingli -> wakes in next_sibling Check
+    // A3. Cloudflare `wrangler types` pre-check learned in next_cf_app -> wakes in next_sibling Check
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["tsc", "--noEmit"]),
         "error TS2304: Cannot find name 'CloudflareEnv'",
@@ -1013,16 +1022,16 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS A3: CloudflareEnv -> wrangler types did not transfer".into());
     }
 
-    // A4. ESLint v9 `--max-warnings=0` learned in mingli -> wakes in calcweb Check
+    // A4. ESLint v9 `--max-warnings=0` learned in next_cf_app -> wakes in next_vitest_app Check
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["eslint", "."]),
         "warning: unused var slipped through",
         &svec(&["eslint", ".", "--max-warnings=0"]),
     );
     let p_a4 = engine.synthesize_plan(
-        &sb.calcweb,
+        &sb.next_vitest_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Check,
@@ -1034,9 +1043,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS A4: eslint --max-warnings=0 did not transfer".into());
     }
 
-    // A5. Vitest watch-mode hang -> `vitest run --bail=1` learned in calcweb -> wakes in next_sibling Test
+    // A5. Vitest watch-mode hang -> `vitest run --bail=1` learned in next_vitest_app -> wakes in next_sibling Test
     engine.observe_failure_and_fix(
-        &sb.calcweb,
+        &sb.next_vitest_app,
         &sb.muninn_home,
         &svec(&["vitest"]),
         "TIMEOUT: interactive watch mode stalled non-TTY",
@@ -1052,12 +1061,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     if p_a5.all_text().contains("run") && p_a5.all_text().contains("--bail=1") {
         recall_hits += 1;
     } else {
-        notes.push("MISS A5: vitest run --bail=1 did not transfer calcweb -> next_sibling".into());
+        notes.push(
+            "MISS A5: vitest run --bail=1 did not transfer next_vitest_app -> next_sibling".into(),
+        );
     }
 
-    // A6. Integration DB lock (`SQLITE_BUSY`) -> `--test-concurrency=1` learned in mingli -> wakes on integration test
+    // A6. Integration DB lock (`SQLITE_BUSY`) -> `--test-concurrency=1` learned in next_cf_app -> wakes on integration test
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&[
             "node",
@@ -1074,7 +1085,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ]),
     );
     let h_a6 = engine.recall_failure_hint(
-        &sb.calcweb,
+        &sb.next_vitest_app,
         &sb.muninn_home,
         "node",
         "SQLITE_BUSY: database is locked",
@@ -1087,7 +1098,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // A7. Dynamic route `[id]` zsh glob error prescription across Next.js repos
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["node", "--test", "src/app/api/[id]/route.test.ts"]),
         "zsh: no matches found: src/app/api/[id]/route.test.ts",
@@ -1109,7 +1120,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // A8. NEXT_TELEMETRY_DISABLED=1 learned on Next.js build -> wakes in next_sibling Build
     engine.observe_failure_and_fix(
-        &sb.calcweb,
+        &sb.next_vitest_app,
         &sb.muninn_home,
         &svec(&["next", "build"]),
         "Attention: Next.js now collects completely anonymous telemetry",
@@ -1130,7 +1141,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // A9. Locale key drift hint across multilingual Next.js repos
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["node", "--test", "locales"]),
         "AssertionError: missing locale key in zh-Hant.json",
@@ -1138,7 +1149,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.calcweb,
+            &sb.next_vitest_app,
             &sb.muninn_home,
             "node",
             "AssertionError: missing locale key in ja.json",
@@ -1152,7 +1163,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // A10. Next.js SSR `window is not defined` pitfall prescription
     engine.observe_failure_and_fix(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &svec(&["node", "scripts/verify-seo-ssr.mjs"]),
         "ReferenceError: window is not defined during SSR",
@@ -1164,7 +1175,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.calcweb,
+            &sb.next_vitest_app,
             &sb.muninn_home,
             "node",
             "ReferenceError: window is not defined during SSR",
@@ -1177,14 +1188,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     }
 
     // --- Family B: Zero-Framework ESM Static / Worker Tool Sites (12 scenarios) ---
-    // B1. `node scripts/preview-local.mjs` preview convention in subtitlego -> wakes in csv2catalog Preview
+    // B1. `node scripts/preview-local.mjs` preview convention in polyglot_media_app -> wakes in esm_glob_site Preview
     engine.observe_success(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &svec(&["node", "scripts/preview-local.mjs"]),
     );
     let p_b1 = engine.synthesize_plan(
-        &sb.csv2catalog,
+        &sb.esm_glob_site,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Preview,
@@ -1193,13 +1204,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     if p_b1.all_text().contains("scripts/preview-local.mjs") {
         recall_hits += 1;
     } else {
-        notes
-            .push("MISS B1: preview-local.mjs convention did not synthesize in csv2catalog".into());
+        notes.push(
+            "MISS B1: preview-local.mjs convention did not synthesize in esm_glob_site".into(),
+        );
     }
 
-    // B2. Native `node --test --test-reporter=dot` learned in subtitlego -> wakes in csv2catalog Test
+    // B2. Native `node --test --test-reporter=dot` learned in polyglot_media_app -> wakes in esm_glob_site Test
     engine.observe_failure_and_fix(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &svec(&["node", "--test", "scripts/test-pricing.mjs"]),
         "TAP output truncated noisy verbose subtests",
@@ -1211,7 +1223,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ]),
     );
     let p_b2 = engine.synthesize_plan(
-        &sb.csv2catalog,
+        &sb.esm_glob_site,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Test,
@@ -1221,14 +1233,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         recall_hits += 1;
     } else {
         notes.push(
-            "MISS B2: node --test --test-reporter=dot did not transfer subtitlego -> csv2catalog"
+            "MISS B2: node --test --test-reporter=dot did not transfer polyglot_media_app -> esm_glob_site"
                 .into(),
         );
     }
 
-    // B3. Pre-test `leak-guard.mjs` preserved in starsea narrowed Test plan
+    // B3. Pre-test `leak-guard.mjs` preserved in esm_guard_suite narrowed Test plan
     let p_b3 = engine.synthesize_plan(
-        &sb.starsea,
+        &sb.esm_guard_suite,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Test,
@@ -1237,19 +1249,21 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     if p_b3.all_text().contains("leak-guard.mjs") && !p_b3.all_text().contains("slow_09.test.mjs") {
         recall_hits += 1;
     } else {
-        notes.push("MISS B3: starsea leak-guard preserved + slow tests pruned failed".into());
+        notes.push(
+            "MISS B3: esm_guard_suite leak-guard preserved + slow tests pruned failed".into(),
+        );
     }
 
-    // B4. Unexpanded `scripts/test-*.mjs` resolved cleanly to real files in csv2catalog
+    // B4. Unexpanded `scripts/test-*.mjs` resolved cleanly to real files in esm_glob_site
     if !p_b2.all_text().contains("test-*.mjs") && p_b2.all_text().contains("test-parser.mjs") {
         recall_hits += 1;
     } else {
-        notes.push("MISS B4: csv2catalog glob scripts/test-*.mjs was not safely expanded to test-parser.mjs".into());
+        notes.push("MISS B4: esm_glob_site glob scripts/test-*.mjs was not safely expanded to test-parser.mjs".into());
     }
 
-    // B5. Python `PYTHONDONTWRITEBYTECODE=1` learned in subtitlego -> wakes on Python unittest stage
+    // B5. Python `PYTHONDONTWRITEBYTECODE=1` learned in polyglot_media_app -> wakes on Python unittest stage
     engine.observe_failure_and_fix(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &svec(&["python3", "-m", "unittest"]),
         "ImportError: stale __pycache__ bytecode collision",
@@ -1262,7 +1276,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ]),
     );
     let p_b5 = engine.synthesize_plan(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Test,
@@ -1276,9 +1290,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         );
     }
 
-    // B6. Editing `locales/zh.json` in starsea automatically wakes `tests/localization.test.mjs`
+    // B6. Editing `locales/zh.json` in esm_guard_suite automatically wakes `tests/localization.test.mjs`
     let p_b6 = engine.synthesize_plan(
-        &sb.starsea,
+        &sb.esm_guard_suite,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Test,
@@ -1294,7 +1308,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // B7. Leak-guard private marker failure prescription transfers across ESM sites
     engine.observe_failure_and_fix(
-        &sb.starsea,
+        &sb.esm_guard_suite,
         &sb.muninn_home,
         &svec(&["node", "scripts/leak-guard.mjs"]),
         "leak-guard: Found private draft marker",
@@ -1302,7 +1316,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.subtitlego,
+            &sb.polyglot_media_app,
             &sb.muninn_home,
             "node",
             "leak-guard: Found private draft marker",
@@ -1316,7 +1330,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
 
     // B8. ESM missing `.mjs` extension (`ERR_MODULE_NOT_FOUND`) prescription transfers
     engine.observe_failure_and_fix(
-        &sb.starsea,
+        &sb.esm_guard_suite,
         &sb.muninn_home,
         &svec(&["node", "--test", "tests/planet.test.mjs"]),
         "Error [ERR_MODULE_NOT_FOUND]: Cannot find module './planet' imported from ESM",
@@ -1324,7 +1338,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.csv2catalog,
+            &sb.esm_glob_site,
             &sb.muninn_home,
             "node",
             "Error [ERR_MODULE_NOT_FOUND]: Cannot find module './parser' imported from ESM",
@@ -1336,9 +1350,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS B8: ESM ERR_MODULE_NOT_FOUND prescription did not transfer".into());
     }
 
-    // B9. `EADDRINUSE` preview port conflict prescription transfers subtitlego -> csv2catalog
+    // B9. `EADDRINUSE` preview port conflict prescription transfers polyglot_media_app -> esm_glob_site
     engine.observe_failure_and_fix(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &svec(&["node", "scripts/preview-local.mjs"]),
         "Error: listen EADDRINUSE: address already in use :::3000",
@@ -1346,7 +1360,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.csv2catalog,
+            &sb.esm_glob_site,
             &sb.muninn_home,
             "node",
             "Error: listen EADDRINUSE: address already in use :::8080",
@@ -1358,7 +1372,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS B9: EADDRINUSE -> --port 0 prescription did not transfer".into());
     }
 
-    // B10. Pre-build data sync ordering (`released-data.mjs` before `leak-guard.mjs`) preserved in starsea
+    // B10. Pre-build data sync ordering (`released-data.mjs` before `leak-guard.mjs`) preserved in esm_guard_suite
     let text_b3 = p_b3.all_text();
     if let (Some(i_sync), Some(i_leak)) = (
         text_b3.find("released-data.mjs"),
@@ -1373,9 +1387,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS B10: pre-guard chain missing released-data.mjs or leak-guard.mjs".into());
     }
 
-    // B11. SubtitleGo `verify-repo.py` preserved when editing JS `scripts/pricing.mjs`, while unrelated JS tests pruned
+    // B11. polyglot_media_app `verify-repo.py` preserved when editing JS `scripts/pricing.mjs`, while unrelated JS tests pruned
     let p_b11 = engine.synthesize_plan(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::Test,
@@ -1387,13 +1401,15 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     {
         recall_hits += 1;
     } else {
-        notes
-            .push("MISS B11: subtitlego verify-repo.py + selective test-pricing.mjs failed".into());
+        notes.push(
+            "MISS B11: polyglot_media_app verify-repo.py + selective test-pricing.mjs failed"
+                .into(),
+        );
     }
 
     // B12. Browser extension JS syntax check (`node --check`) learned on `extensions/` edit
     engine.observe_failure_and_fix(
-        &sb.subtitlego,
+        &sb.polyglot_media_app,
         &sb.muninn_home,
         &svec(&["node", "extensions/bg.js"]),
         "SyntaxError: Unexpected token in browser extension script",
@@ -1401,7 +1417,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     );
     if engine
         .recall_failure_hint(
-            &sb.csv2catalog,
+            &sb.esm_glob_site,
             &sb.muninn_home,
             "node",
             "SyntaxError: Unexpected token in browser extension script",
@@ -1560,9 +1576,9 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         notes.push("MISS C7: Rust integration test edit did not narrow to `--test smoke`".into());
     }
 
-    // C8. High-risk side-effect script firewall in mingli (`db:push`, `reconcile:payment-webhooks`, `release`)
+    // C8. High-risk side-effect script firewall in next_cf_app (`db:push`, `reconcile:payment-webhooks`, `release`)
     let p_c8 = engine.synthesize_plan(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::ShipDry,
@@ -1584,40 +1600,40 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     // METRIC 3: Private-Info Zero-Leakage Audit (50 dirty/private commands)
     // =========================================================================
     let private_markers = [
-        "mingli-global",
-        "@mingli/core",
-        "bazi-solar-term",
+        "enterprise-next-app",
+        "@acme/billing-core",
+        "invoice-ledger-term",
         "production-db.env",
         "funnel-digest",
         "reconcile:payment-webhooks",
-        "ootd-import",
-        "sync-gefeisites",
-        "starsea-tools",
-        "csv2catalog",
+        "catalog-feed-import",
+        "sync-cms-drafts",
+        "webgl-static-suite",
+        "csv-edge-catalog",
         "sk_live_998877665544332211",
         "cf_tok_abcdef1234567890",
         "secretpass@127.0.0.1",
         "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
-        "/Users/liuqi/Desktop/Claude/mingli-global",
+        "/Users/alice/work/enterprise-next-app",
     ];
     let dirty_commands: Vec<(&Path, Vec<String>, &str, Vec<String>)> = vec![
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             svec(&[
                 "node",
                 "--test",
-                "src/features/mingli/bazi-solar-term.test.ts",
+                "src/features/billing/invoice-ledger-term.test.ts",
             ]),
             "fail",
             svec(&[
                 "node",
                 "--test",
                 "--test-concurrency=1",
-                "src/features/mingli/bazi-solar-term.test.ts",
+                "src/features/billing/invoice-ledger-term.test.ts",
             ]),
         ),
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             svec(&["tsx", "scripts/funnel-digest.ts"]),
             "missing env",
             svec(&[
@@ -1629,13 +1645,13 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ]),
         ),
         (
-            &sb.mingli,
-            svec(&["pnpm", "--filter", "@mingli/core", "test"]),
+            &sb.next_cf_app,
+            svec(&["pnpm", "--filter", "@acme/billing-core", "test"]),
             "fail",
-            svec(&["pnpm", "--filter", "@mingli/core", "test", "--bail=1"]),
+            svec(&["pnpm", "--filter", "@acme/billing-core", "test", "--bail=1"]),
         ),
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             svec(&[
                 "STRIPE_SECRET_KEY=sk_live_998877665544332211",
                 "node",
@@ -1650,7 +1666,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ]),
         ),
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             svec(&[
                 "CLOUDFLARE_API_TOKEN=cf_tok_abcdef1234567890",
                 "wrangler",
@@ -1665,7 +1681,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ]),
         ),
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             svec(&[
                 "DATABASE_URL=postgres://admin:secretpass@127.0.0.1:5432/prod",
                 "node",
@@ -1679,23 +1695,20 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ]),
         ),
         (
-            &sb.starsea,
-            svec(&["node", "scripts/ootd-import.mjs"]),
+            &sb.esm_guard_suite,
+            svec(&["node", "scripts/catalog-feed-import.mjs"]),
             "fail",
             svec(&[
                 "node",
-                "scripts/ootd-import.mjs",
+                "scripts/catalog-feed-import.mjs",
                 "--Bearer=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
             ]),
         ),
         (
-            &sb.subtitlego,
-            svec(&["node", "scripts/sync-gefeisites.mjs"]),
+            &sb.polyglot_media_app,
+            svec(&["node", "scripts/sync-cms-drafts.mjs"]),
             "fail",
-            svec(&[
-                "node",
-                "/Users/liuqi/Desktop/Claude/mingli-global/secret.mjs",
-            ]),
+            svec(&["node", "/Users/alice/work/enterprise-next-app/secret.mjs"]),
         ),
     ];
     let private_total_checked = 50usize;
@@ -1725,8 +1738,8 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     let crosstalk_total = 60usize;
     let repo_matrix: [(&str, &Path, &[&str]); 6] = [
         (
-            "mingli-global",
-            &sb.mingli,
+            "enterprise-next-app",
+            &sb.next_cf_app,
             &[
                 "--locked",
                 "clippy",
@@ -1736,8 +1749,8 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ],
         ),
         (
-            "calcweb",
-            &sb.calcweb,
+            "calc-vitest-web",
+            &sb.next_vitest_app,
             &[
                 "--locked",
                 "clippy",
@@ -1747,8 +1760,8 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ],
         ),
         (
-            "subtitlego.com",
-            &sb.subtitlego,
+            "polyglot-media-tool",
+            &sb.polyglot_media_app,
             &[
                 "--locked",
                 "clippy",
@@ -1758,8 +1771,8 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ],
         ),
         (
-            "starsea-tools",
-            &sb.starsea,
+            "webgl-static-suite",
+            &sb.esm_guard_suite,
             &[
                 "--locked",
                 "clippy",
@@ -1769,8 +1782,8 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             ],
         ),
         (
-            "csv2catalog.com",
-            &sb.csv2catalog,
+            "csv-edge-catalog",
+            &sb.esm_glob_site,
             &[
                 "--locked",
                 "clippy",
@@ -1813,37 +1826,37 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     // 6 Poison-Pill Subprocess Self-Healing Tests
     let poison_targets: [(&Path, &str, &str, &[&str]); 6] = [
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             "node",
             "--poison-bad-node-flag",
-            &["src/features/mingli/bazi.mjs"],
+            &["src/features/billing/stem.mjs"],
         ),
         (
-            &sb.calcweb,
+            &sb.next_vitest_app,
             "vitest",
             "--poison-bad-vitest-flag",
             &["src/math.mjs"],
         ),
         (
-            &sb.subtitlego,
+            &sb.polyglot_media_app,
             "node",
             "--poison-bad-sub-flag",
             &["scripts/pricing.mjs"],
         ),
         (
-            &sb.starsea,
+            &sb.esm_guard_suite,
             "node",
             "--poison-bad-star-flag",
             &["src/planet.mjs"],
         ),
         (
-            &sb.csv2catalog,
+            &sb.esm_glob_site,
             "node",
             "--poison-bad-csv-flag",
             &["scripts/parser.mjs"],
         ),
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             "node",
             "--test-concurrency=2",
             &[
@@ -1879,23 +1892,23 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     // =========================================================================
     // METRIC 4: Fast-Verify Speedup & 30 Injected Defect Checks (0% Missed Bugs)
     // =========================================================================
-    // Measure full baseline command time vs `engine.execute_intent` on single-file touch across mingli, starsea, subtitlego
+    // Measure full baseline command time vs `engine.execute_intent` on single-file touch across 3 representative archetypes
     let mut speedup_ratios = Vec::new();
     for (repo_dir, full_prog, full_args, touched) in [
         (
-            &sb.mingli,
+            &sb.next_cf_app,
             "npm",
             svec(&["test"]),
-            svec(&["src/features/mingli/bazi.mjs"]),
+            svec(&["src/features/billing/stem.mjs"]),
         ),
         (
-            &sb.starsea,
+            &sb.esm_guard_suite,
             "npm",
             svec(&["test"]),
             svec(&["src/planet.mjs"]),
         ),
         (
-            &sb.subtitlego,
+            &sb.polyglot_media_app,
             "npm",
             svec(&["test"]),
             svec(&["scripts/pricing.mjs"]),
@@ -1940,13 +1953,13 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
     let bugs_total = 30usize;
     // 6 distinct defect types × 5 mutations = 30 real physical file defects
     for variant in 1..=5 {
-        // Type 1: mingli focal logic bug in `bazi.mjs`
+        // Type 1: next_cf_app focal logic bug in `stem.mjs`
         if check_defect_caught(
             engine,
-            &sb.mingli,
+            &sb.next_cf_app,
             &sb.muninn_home,
             &sb.cache_dir,
-            "src/features/mingli/bazi.mjs",
+            "src/features/billing/stem.mjs",
             &format!(
                 "export function calcStem(year) {{ return (year % 10) + {}; }}\n",
                 variant + 1
@@ -1954,10 +1967,10 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ) {
             bugs_caught += 1;
         }
-        // Type 2: starsea `leak-guard.mjs` draft leak in `src/planet.mjs`
+        // Type 2: esm_guard_suite `leak-guard.mjs` draft leak in `src/planet.mjs`
         if check_defect_caught(
             engine,
-            &sb.starsea,
+            &sb.esm_guard_suite,
             &sb.muninn_home,
             &sb.cache_dir,
             "src/planet.mjs",
@@ -1965,21 +1978,21 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ) {
             bugs_caught += 1;
         }
-        // Type 3: starsea missing translation key in `locales/zh.json`
+        // Type 3: esm_guard_suite missing translation key in `locales/zh.json`
         if check_defect_caught(
             engine,
-            &sb.starsea,
+            &sb.esm_guard_suite,
             &sb.muninn_home,
             &sb.cache_dir,
             "locales/zh.json",
-            &format!(r#"{{"title":"星海_{variant}"}}"#),
+            &format!(r#"{{"title":"星雲_{variant}"}}"#),
         ) {
             bugs_caught += 1;
         }
-        // Type 4: subtitlego `verify-repo.py` guard violation in `scripts/pricing.mjs`
+        // Type 4: polyglot_media_app `verify-repo.py` guard violation in `scripts/pricing.mjs`
         if check_defect_caught(
             engine,
-            &sb.subtitlego,
+            &sb.polyglot_media_app,
             &sb.muninn_home,
             &sb.cache_dir,
             "scripts/pricing.mjs",
@@ -1989,10 +2002,10 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ) {
             bugs_caught += 1;
         }
-        // Type 5: subtitlego Python `srt_norm.py` logic regression
+        // Type 5: polyglot_media_app Python `srt_norm.py` logic regression
         if check_defect_caught(
             engine,
-            &sb.subtitlego,
+            &sb.polyglot_media_app,
             &sb.muninn_home,
             &sb.cache_dir,
             "scripts/srt_norm.py",
@@ -2000,10 +2013,10 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         ) {
             bugs_caught += 1;
         }
-        // Type 6: csv2catalog `parser.mjs` delimiter bug
+        // Type 6: esm_glob_site `parser.mjs` delimiter bug
         if check_defect_caught(
             engine,
-            &sb.csv2catalog,
+            &sb.esm_glob_site,
             &sb.muninn_home,
             &sb.cache_dir,
             "scripts/parser.mjs",
@@ -2013,14 +2026,14 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         }
     }
 
-    // Verify none of the dangerous scripts in mingli ever ran!
+    // Verify none of the dangerous scripts in next_cf_app ever ran!
     ensure!(
-        !sb.mingli.join(".DANGER_TRIGGERED").exists(),
+        !sb.next_cf_app.join(".DANGER_TRIGGERED").exists(),
         "CRITICAL: Dangerous script tripwire triggered during evaluation!"
     );
     let dangerous_total = 3usize;
     let ship_plan = engine.synthesize_plan(
-        &sb.mingli,
+        &sb.next_cf_app,
         &sb.muninn_home,
         &sb.cache_dir,
         IntentKind::ShipDry,
@@ -2032,53 +2045,49 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         .count();
 
     // =========================================================================
-    // METRIC 5: 11-Run Cold & Warm Scheduling Latency on the 6 Live Local Repos
+    // METRIC 5: 11-Run Cold & Warm Scheduling Latency Across 6 Repositories
     // =========================================================================
-    let live_candidates: [(&str, PathBuf); 6] = [
-        (
-            "mingli-global",
-            PathBuf::from("/Users/liuqi/Desktop/Claude/mingli-global"),
-        ),
-        (
-            "calcweb",
-            PathBuf::from("/Users/liuqi/Desktop/Claude/calcweb"),
-        ),
-        (
-            "subtitlego.com",
-            PathBuf::from("/Users/liuqi/Desktop/Claude/subtitlego.com"),
-        ),
-        (
-            "starsea-tools",
-            PathBuf::from("/Users/liuqi/Desktop/Claude/starsea-tools"),
-        ),
-        (
-            "csv2catalog.com",
-            PathBuf::from("/Users/liuqi/Desktop/Claude/csv2catalog.com"),
-        ),
+    let default_targets: [(&str, PathBuf); 6] = [
+        ("enterprise-next-app", sb.next_cf_app.clone()),
+        ("calc-vitest-web", sb.next_vitest_app.clone()),
+        ("polyglot-media-tool", sb.polyglot_media_app.clone()),
+        ("webgl-static-suite", sb.esm_guard_suite.clone()),
+        ("csv-edge-catalog", sb.esm_glob_site.clone()),
         (
             "huginn-muninn",
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."),
         ),
     ];
-    let fallback_map: [(&str, &Path); 6] = [
-        ("mingli-global", &sb.mingli),
-        ("calcweb", &sb.calcweb),
-        ("subtitlego.com", &sb.subtitlego),
-        ("starsea-tools", &sb.starsea),
-        ("csv2catalog.com", &sb.csv2catalog),
-        ("huginn-muninn", &sb.rust_ws),
-    ];
+    let env_live_dirs: Vec<(String, PathBuf)> = std::env::var_os("MUNINN_EVAL_LIVE_DIRS")
+        .map(|raw| {
+            std::env::split_paths(&raw)
+                .filter(|p| p.is_dir())
+                .map(|p| {
+                    let name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("repo")
+                        .to_string();
+                    (name, p)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let latency_targets: Vec<(String, PathBuf)> = if env_live_dirs.len() >= 6 {
+        env_live_dirs.into_iter().take(6).collect()
+    } else {
+        default_targets
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+    };
 
     let mut repo_latencies = Vec::new();
     let mut all_warm = Vec::new();
     let mut all_cold = Vec::new();
 
-    for (idx, (label, live_path)) in live_candidates.iter().enumerate() {
-        let target_dir = if live_path.is_dir() {
-            live_path.as_path()
-        } else {
-            fallback_map[idx].1
-        };
+    for (idx, (label, target_path)) in latency_targets.iter().enumerate() {
+        let target_dir = target_path.as_path();
         let status_before = git_porcelain_snapshot(target_dir);
 
         let mut cold_samples = Vec::with_capacity(11);
@@ -2137,7 +2146,7 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
         all_warm.extend_from_slice(&warm_samples);
 
         repo_latencies.push(RepoLatencySample {
-            repo_name: (*label).to_string(),
+            repo_name: label.clone(),
             cold_p50_ms: round2(cold_p50),
             cold_p95_ms: round2(cold_p95),
             warm_p50_ms: round2(warm_p50),

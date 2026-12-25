@@ -50,6 +50,99 @@ pub fn hash_facet(facet: &str) -> FacetHash {
     u64::from_le_bytes(bytes)
 }
 
+/// POSIX-style word splitter that strips outer single/double quotes, preserves spaces inside quotes,
+/// and handles backslash escapes outside single quotes.
+pub fn shell_words_split(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            cur.push(chars.next().unwrap());
+                        } else {
+                            cur.push(ch);
+                        }
+                    } else {
+                        cur.push(ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        words.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                c => {
+                    in_token = true;
+                    cur.push(c);
+                }
+            },
+        }
+    }
+    if in_token {
+        words.push(cur);
+    }
+    words
+}
+
+/// Returns true if a script segment relies on shell operators, redirections, subshells, or `cd`
+/// that cannot be directly executed via `execve` without `sh -c`.
+pub fn has_complex_shell_syntax(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.starts_with("cd ") || trimmed.contains("||") {
+        return true;
+    }
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    let _ = chars.next();
+                }
+                '|' | ';' | '>' | '<' | '`' => return true,
+                '$' if chars.peek().is_some_and(|&n| n == '(' || n == '{') => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextVector {
     pub traits: TraitMask,
@@ -229,7 +322,13 @@ pub struct StageSpec {
     pub idle_timeout_ms: u32,
     pub focus_output: bool,
     pub applied_genes: Vec<AtomId>,
+    #[serde(default)]
+    pub speculative_genes: Vec<AtomId>,
     pub fallback_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub fallback_env: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    pub optional_speculative: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

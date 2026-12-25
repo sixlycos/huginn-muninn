@@ -123,6 +123,13 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                 return None;
             }
             let paths = edit_paths(&ev, &repo.repo_top);
+            crate::autopilot::record_session_write_activity(
+                &repo,
+                home,
+                crate::autopilot::AutopilotStorage::HomeState,
+                session,
+                &paths,
+            );
             if queue(&repo, home, &paths, turn).is_err() {
                 return Some(
                     json!({"systemMessage":"Huginn & Muninn · Could not schedule checks · muninn auto status"}),
@@ -151,13 +158,24 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
             })?;
             Some(format_post_tool_context(ev.harness, Some(&note)))
         }
-        "Stop" if payload["stop_hook_active"] != true && advice::main_agent(payload) => {
-            questions::finish(&repo, home, turn);
-            if let Some(block_json) =
-                crate::autopilot::evaluate_silent_stop_gate(cwd, home, HarnessKind::Codex, payload)
-            {
-                return Some(block_json);
+        "Stop" if advice::main_agent(payload) => {
+            if payload["stop_hook_active"] != true {
+                let has_explicit_auto = memory::auto::watched(&repo, home)
+                    .ok()
+                    .is_some_and(|w| !w.is_empty());
+                if !has_explicit_auto {
+                    if let Some(block_json) = crate::autopilot::evaluate_silent_stop_gate(
+                        cwd,
+                        home,
+                        crate::autopilot::AutopilotStorage::HomeState,
+                        HarnessKind::Codex,
+                        payload,
+                    ) {
+                        return Some(block_json);
+                    }
+                }
             }
+            questions::finish(&repo, home, turn);
             turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
         }
         _ => None,

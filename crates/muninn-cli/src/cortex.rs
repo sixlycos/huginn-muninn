@@ -3,15 +3,18 @@
 use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use anyhow::{bail, ensure, Result};
 use chrono::Utc;
 use muninn_polyglot::fingerprint::{decode_atoms_blob, encode_atoms_blob};
 use muninn_protocol::cortex::{
-    AtomId, AtomPayload, AtomScope, ContextGate, ContextVector, IntentKind, LocalLexicon,
-    MemoryAtom, MutationOp, SlotToken, Stimulus, TraitMask, Vitality, TRAIT_CARGO,
+    shell_words_split, AtomId, AtomPayload, AtomScope, ContextGate, ContextVector, IntentKind,
+    LocalLexicon, MemoryAtom, MutationOp, SlotToken, Stimulus, TraitMask, Vitality, TRAIT_CARGO,
     TRAIT_CLOUDFLARE, TRAIT_DB_INTEGRATION, TRAIT_ESLINT, TRAIT_I18N_LOCALES, TRAIT_JS_ESM,
-    TRAIT_NEXTJS, TRAIT_NODE_TEST, TRAIT_PREVIEW_SCRIPT, TRAIT_PRE_GUARD, TRAIT_PYTEST,
-    TRAIT_PYTHON, TRAIT_PY_UNITTEST, TRAIT_RUST, TRAIT_TS, TRAIT_VITEST,
+    TRAIT_MACOS, TRAIT_NEXTJS, TRAIT_NODE_TEST, TRAIT_NON_TTY, TRAIT_PREVIEW_SCRIPT,
+    TRAIT_PRE_GUARD, TRAIT_PYTEST, TRAIT_PYTHON, TRAIT_PY_UNITTEST, TRAIT_RUST, TRAIT_TS,
+    TRAIT_VITEST,
 };
 use muninn_recorder::signals::scrub_secrets;
 use muninn_rules::local_safety::find_live_secret_line;
@@ -19,6 +22,7 @@ use muninn_rules::local_safety::find_live_secret_line;
 const GLOBAL_CORTEX_FILE: &str = "cortex-v2.bin";
 const LOCAL_CORTEX_FILE: &str = "local-cortex-v2.bin";
 const MAX_ATOMS: usize = 4096;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const KNOWN_TOOLS: &[&str] = &[
     "cargo", "clippy", "rustfmt", "rustc", "node", "tsx", "tsc", "eslint", "vitest", "next",
@@ -37,29 +41,99 @@ const SAFE_GLOBAL_ENV_KEYS: &[&str] = &[
     "UV_LINK_MODE",
 ];
 
+/// Strictly curated universal CLI flags that can never filter out tests into a 0-test false green
+/// or leak business identifiers across repositories.
+const ALLOWED_GLOBAL_EXACT_FLAGS: &[&str] = &[
+    "--",
+    "--locked",
+    "--offline",
+    "--workspace",
+    "--all",
+    "--all-targets",
+    "--all-features",
+    "--check",
+    "--noEmit",
+    "--bail",
+    "--bail=1",
+    "--max-warnings=0",
+    "--test-concurrency=1",
+    "--test-concurrency=2",
+    "--test-reporter=dot",
+    "--test-reporter=spec",
+    "--reporter=dot",
+    "--pool=forks",
+    "--pool=threads",
+    "--no-file-parallelism",
+    "--watch=false",
+    "--no-watch",
+    "--tb=short",
+    "--maxfail=1",
+    "-q",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CortexLearnMode {
+    Off,
+    ProjectOnly,
+    Shared,
+}
+
+pub fn cortex_learn_mode() -> CortexLearnMode {
+    match std::env::var("MUNINN_LEARN").as_deref() {
+        Ok(v) if v.eq_ignore_ascii_case("off") || v == "0" => CortexLearnMode::Off,
+        Ok(v) if v.eq_ignore_ascii_case("project") => CortexLearnMode::ProjectOnly,
+        _ => CortexLearnMode::Shared,
+    }
+}
+
 pub struct CortexStore;
 
 impl CortexStore {
     pub fn load_global(muninn_home: &Path) -> Vec<MemoryAtom> {
+        if cortex_learn_mode() != CortexLearnMode::Shared {
+            return Vec::new();
+        }
         load_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE))
     }
 
     pub fn load_local(local_dir: Option<&Path>) -> Vec<MemoryAtom> {
+        if cortex_learn_mode() == CortexLearnMode::Off {
+            return Vec::new();
+        }
         local_dir
             .map(|d| load_atoms_file(&d.join(LOCAL_CORTEX_FILE)))
             .unwrap_or_default()
     }
 
     pub fn upsert_global(muninn_home: &Path, incoming: MemoryAtom) {
+        if cortex_learn_mode() != CortexLearnMode::Shared {
+            return;
+        }
         let _ = edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
             merge_atom(atoms, incoming);
+            Ok(())
         });
     }
 
     pub fn upsert_local(local_dir: &Path, incoming: MemoryAtom) {
+        if cortex_learn_mode() == CortexLearnMode::Off {
+            return;
+        }
         let _ = edit_atoms_file(&local_dir.join(LOCAL_CORTEX_FILE), |atoms| {
             merge_atom(atoms, incoming);
+            Ok(())
         });
+    }
+
+    /// Unwrap leading `env`, `KEY=VAL`, and `npx`/`pnpm exec` wrappers to extract the canonical primary tool name.
+    pub fn extract_primary_tool(cmd: &str) -> String {
+        let words = shell_words_split(cmd);
+        parse_command_tokens(&words).tool
+    }
+
+    /// Check whether `tool` is a known build/test/runtime toolchain binary (excluding read-only shell diagnostics like `git`/`ls`/`rg`).
+    pub fn is_known_build_or_test_tool(tool: &str) -> bool {
+        KNOWN_TOOLS.contains(&tool)
     }
 
     /// Observe `failed_cmd` -> `fixed_cmd` transition, scrub all project-private tokens,
@@ -73,6 +147,10 @@ impl CortexStore {
         stderr_text: &str,
         fixed_cmd: &[String],
     ) {
+        let mode = cortex_learn_mode();
+        if mode == CortexLearnMode::Off {
+            return;
+        }
         if contains_secret_or_credential(&failed_cmd.join(" "))
             || contains_secret_or_credential(&fixed_cmd.join(" "))
             || contains_secret_or_credential(stderr_text)
@@ -93,10 +171,23 @@ impl CortexStore {
             now,
         );
 
-        for atom in global_atoms {
-            if verify_atom_zero_private_leak(&atom, lexicon) {
-                Self::upsert_global(muninn_home, atom);
+        match mode {
+            CortexLearnMode::Shared => {
+                for atom in global_atoms {
+                    if verify_atom_zero_private_leak(&atom, lexicon) {
+                        Self::upsert_global(muninn_home, atom);
+                    }
+                }
             }
+            CortexLearnMode::ProjectOnly => {
+                if let Some(ldir) = local_dir {
+                    for mut atom in global_atoms {
+                        atom.scope = AtomScope::LocalOnly;
+                        Self::upsert_local(ldir, atom);
+                    }
+                }
+            }
+            CortexLearnMode::Off => {}
         }
         if let Some(ldir) = local_dir {
             for atom in local_atoms {
@@ -108,16 +199,20 @@ impl CortexStore {
     /// Observe a clean successful command execution (habit & convention extraction).
     pub fn observe_clean_success(
         muninn_home: &Path,
+        local_dir: Option<&Path>,
         ctx: &ContextVector,
         lexicon: &LocalLexicon,
         cmd: &[String],
     ) {
-        if contains_secret_or_credential(&cmd.join(" ")) {
+        let mode = cortex_learn_mode();
+        if mode == CortexLearnMode::Off || contains_secret_or_credential(&cmd.join(" ")) {
             return;
         }
         let repo_bit = 1u64 << (ctx.repo_id_hash % 64);
         let now = Utc::now().timestamp();
         let parsed = parse_command_tokens(cmd);
+
+        let mut candidates = Vec::new();
 
         // 1. Rust formatting pre-check habit: `cargo fmt --all -- --check`
         if parsed.tool == "cargo"
@@ -134,17 +229,14 @@ impl CortexStore {
                     SlotToken::Lit("--check".into()),
                 ],
             };
-            let atom = build_atom(
+            candidates.push(build_atom(
                 AtomScope::GlobalCandidate,
                 TRAIT_RUST | TRAIT_CARGO,
                 Stimulus::PipelineIntent(IntentKind::Check),
                 AtomPayload::PipelineGene(op),
                 repo_bit,
                 now,
-            );
-            if verify_atom_zero_private_leak(&atom, lexicon) {
-                Self::upsert_global(muninn_home, atom);
-            }
+            ));
         }
 
         // 2. Local preview script convention (`node scripts/preview-local.mjs`)
@@ -154,15 +246,26 @@ impl CortexStore {
                 program: "node".to_string(),
                 args: vec![SlotToken::LocalBin("preview-entry".to_string())],
             };
-            let atom = build_atom(
+            candidates.push(build_atom(
                 AtomScope::GlobalCandidate,
                 TRAIT_PREVIEW_SCRIPT,
                 Stimulus::PipelineIntent(IntentKind::Preview),
                 AtomPayload::PipelineGene(op),
                 repo_bit,
                 now,
-            );
-            if verify_atom_zero_private_leak(&atom, lexicon) {
+            ));
+        }
+
+        for mut atom in candidates {
+            if !verify_atom_zero_private_leak(&atom, lexicon) {
+                continue;
+            }
+            if mode == CortexLearnMode::ProjectOnly {
+                if let Some(ldir) = local_dir {
+                    atom.scope = AtomScope::LocalOnly;
+                    Self::upsert_local(ldir, atom);
+                }
+            } else {
                 Self::upsert_global(muninn_home, atom);
             }
         }
@@ -175,6 +278,9 @@ impl CortexStore {
         ctx: &ContextVector,
         intent: IntentKind,
     ) -> Vec<MemoryAtom> {
+        if cortex_learn_mode() == CortexLearnMode::Off {
+            return Vec::new();
+        }
         let now = Utc::now().timestamp();
         let mut all = Self::load_local(local_dir);
         all.extend(Self::load_global(muninn_home));
@@ -183,6 +289,7 @@ impl CortexStore {
             .into_iter()
             .filter(|a| a.scope != AtomScope::Quarantined)
             .filter(|a| a.stimulus == Stimulus::PipelineIntent(intent))
+            .filter(|a| matches!(a.payload, AtomPayload::PipelineGene(_)))
             .filter(|a| gate_matches(&a.gate, ctx))
             .map(|a| (score_atom(&a, ctx, now), a))
             .collect();
@@ -208,6 +315,9 @@ impl CortexStore {
         tool: &str,
         stderr_text: &str,
     ) -> Option<String> {
+        if cortex_learn_mode() == CortexLearnMode::Off {
+            return None;
+        }
         let now = Utc::now().timestamp();
         let tool_norm = normalize_tool_name(tool);
         let stderr_lower = stderr_text.to_ascii_lowercase();
@@ -254,16 +364,18 @@ impl CortexStore {
     /// Positive feedback when a synthesized stage succeeds.
     pub fn record_gene_success(
         muninn_home: &Path,
+        local_dir: Option<&Path>,
         atom_ids: &[AtomId],
         ctx: &ContextVector,
         elapsed_ms: u32,
     ) {
-        if atom_ids.is_empty() {
+        let mode = cortex_learn_mode();
+        if mode == CortexLearnMode::Off || atom_ids.is_empty() {
             return;
         }
         let repo_bit = 1u64 << (ctx.repo_id_hash % 64);
         let now = Utc::now().timestamp();
-        let _ = edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+        let apply = |atoms: &mut Vec<MemoryAtom>| -> Result<()> {
             for atom in atoms.iter_mut() {
                 if atom_ids.contains(&atom.id) {
                     atom.vitality.alpha = atom.vitality.alpha.saturating_add(1);
@@ -283,55 +395,97 @@ impl CortexStore {
                     }
                 }
             }
-        });
+            Ok(())
+        };
+        if mode == CortexLearnMode::Shared {
+            let _ = edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), apply);
+        }
+        if let Some(ldir) = local_dir {
+            let _ = edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), apply);
+        }
     }
 
     /// Self-healing feedback when a speculative gene caused failure and fallback succeeded:
-    /// learns conflicting traits/facets or quarantines the faulty gene automatically!
-    pub fn record_gene_rollback(muninn_home: &Path, atom_ids: &[AtomId], ctx: &ContextVector) {
-        if atom_ids.is_empty() {
+    /// ONLY penalizes `speculative_atom_ids`, protects `Pinned` atoms first, and masks out host constants!
+    pub fn record_gene_rollback(
+        muninn_home: &Path,
+        local_dir: Option<&Path>,
+        speculative_atom_ids: &[AtomId],
+        ctx: &ContextVector,
+    ) {
+        let mode = cortex_learn_mode();
+        if mode == CortexLearnMode::Off || speculative_atom_ids.is_empty() {
             return;
         }
-        let _ = edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+        let host_constant_mask = !(TRAIT_NON_TTY | TRAIT_MACOS);
+        let apply = |atoms: &mut Vec<MemoryAtom>| -> Result<()> {
             for atom in atoms.iter_mut() {
-                if atom_ids.contains(&atom.id) {
-                    atom.vitality.beta = atom.vitality.beta.saturating_add(2);
-                    let extra_traits = ctx.traits & !atom.gate.req_traits;
-                    if extra_traits != 0 {
-                        atom.gate.conflict_traits |= extra_traits;
-                    }
-                    for fh in &ctx.facet_hashes {
-                        if !atom.gate.conflict_facets.contains(fh) {
-                            atom.gate.conflict_facets.push(*fh);
-                        }
-                    }
-                    if atom.scope == AtomScope::Pinned {
-                        continue;
-                    }
-                    if atom.vitality.beta > atom.vitality.alpha + 2
-                        || (extra_traits == 0 && ctx.facet_hashes.is_empty())
-                    {
-                        atom.scope = AtomScope::Quarantined;
+                if !speculative_atom_ids.contains(&atom.id) {
+                    continue;
+                }
+                if atom.scope == AtomScope::Pinned {
+                    continue;
+                }
+                atom.vitality.beta = atom.vitality.beta.saturating_add(2);
+                let extra_traits = (ctx.traits & !atom.gate.req_traits) & host_constant_mask;
+                if extra_traits != 0 {
+                    atom.gate.conflict_traits |= extra_traits;
+                }
+                for fh in &ctx.facet_hashes {
+                    if !atom.gate.conflict_facets.contains(fh) {
+                        atom.gate.conflict_facets.push(*fh);
                     }
                 }
+                if atom.vitality.beta > atom.vitality.alpha + 2
+                    || (extra_traits == 0 && ctx.facet_hashes.is_empty())
+                {
+                    atom.scope = AtomScope::Quarantined;
+                }
             }
-        });
+            Ok(())
+        };
+        if mode == CortexLearnMode::Shared {
+            let _ = edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), apply);
+        }
+        if let Some(ldir) = local_dir {
+            let _ = edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), apply);
+        }
     }
 
-    pub fn pin_by_prefix(muninn_home: &Path, hex_prefix: &str) -> anyhow::Result<usize> {
-        let p = hex_prefix
-            .trim()
-            .trim_start_matches('#')
-            .to_ascii_lowercase();
+    pub fn pin_by_prefix(
+        muninn_home: &Path,
+        local_dir: Option<&Path>,
+        hex_prefix: &str,
+    ) -> Result<usize> {
+        let p = validate_hex_prefix(hex_prefix)?;
+        let include_global = cortex_learn_mode() == CortexLearnMode::Shared;
+        ensure_unambiguous_prefix(muninn_home, local_dir, include_global, &p)?;
+
         let mut count = 0usize;
-        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+        let pin_fn = |atoms: &mut Vec<MemoryAtom>, cnt: &mut usize| -> Result<()> {
             for a in atoms.iter_mut() {
                 if atom_hex(&a.id).starts_with(&p) {
+                    if a.scope == AtomScope::Quarantined {
+                        bail!("该记忆处于冲突隔离态（Quarantined），禁止直接钉为铁律；请先删除或重新验证。");
+                    }
                     a.scope = AtomScope::Pinned;
-                    count += 1;
+                    *cnt += 1;
                 }
             }
-        })?;
+            Ok(())
+        };
+
+        if include_global {
+            edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+                pin_fn(atoms, &mut count)
+            })?;
+        }
+        if let Some(ldir) = local_dir {
+            edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), |atoms| {
+                pin_fn(atoms, &mut count)
+            })?;
+        }
+        ensure!(count > 0, "未找到编号前缀为 `{p}` 的记忆条目");
         Ok(count)
     }
 
@@ -339,50 +493,111 @@ impl CortexStore {
         muninn_home: &Path,
         local_dir: Option<&Path>,
         hex_prefix: &str,
-    ) -> anyhow::Result<usize> {
-        let p = hex_prefix
-            .trim()
-            .trim_start_matches('#')
-            .to_ascii_lowercase();
+    ) -> Result<usize> {
+        let p = validate_hex_prefix(hex_prefix)?;
+        let include_global = cortex_learn_mode() == CortexLearnMode::Shared;
+        ensure_unambiguous_prefix(muninn_home, local_dir, include_global, &p)?;
+
         let mut removed = 0usize;
-        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
-            let before = atoms.len();
-            atoms.retain(|a| !atom_hex(&a.id).starts_with(&p));
-            removed += before - atoms.len();
-        })?;
-        if let Some(ldir) = local_dir {
-            let _ = edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), |atoms| {
+        if include_global {
+            edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
                 let before = atoms.len();
                 atoms.retain(|a| !atom_hex(&a.id).starts_with(&p));
                 removed += before - atoms.len();
-            });
+                Ok(())
+            })?;
         }
+        if let Some(ldir) = local_dir {
+            edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), |atoms| {
+                let before = atoms.len();
+                atoms.retain(|a| !atom_hex(&a.id).starts_with(&p));
+                removed += before - atoms.len();
+                Ok(())
+            })?;
+        }
+        ensure!(removed > 0, "未找到编号前缀为 `{p}` 的记忆条目");
         Ok(removed)
     }
 
     pub fn prune_quarantined_and_stale(
         muninn_home: &Path,
+        local_dir: Option<&Path>,
         now_s: i64,
         stale_secs: i64,
-    ) -> anyhow::Result<usize> {
+    ) -> Result<usize> {
+        let include_global = cortex_learn_mode() == CortexLearnMode::Shared;
         let mut pruned = 0usize;
-        edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
-            let before = atoms.len();
-            atoms.retain(|a| {
-                if a.scope == AtomScope::Pinned {
-                    return true;
-                }
-                if a.scope == AtomScope::Quarantined {
-                    return false;
-                }
-                let is_stale = a.vitality.last_verified_at > 0
-                    && (now_s - a.vitality.last_verified_at) > stale_secs;
-                !is_stale
-            });
-            pruned = before - atoms.len();
-        })?;
+        let retain_active = |a: &MemoryAtom| -> bool {
+            if a.scope == AtomScope::Pinned {
+                return true;
+            }
+            if a.scope == AtomScope::Quarantined {
+                return false;
+            }
+            let is_stale = a.vitality.last_verified_at > 0
+                && (now_s - a.vitality.last_verified_at) > stale_secs;
+            !is_stale
+        };
+
+        if include_global {
+            edit_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE), |atoms| {
+                let before = atoms.len();
+                atoms.retain(retain_active);
+                pruned += before - atoms.len();
+                Ok(())
+            })?;
+        }
+        if let Some(ldir) = local_dir {
+            edit_atoms_file(&ldir.join(LOCAL_CORTEX_FILE), |atoms| {
+                let before = atoms.len();
+                atoms.retain(retain_active);
+                pruned += before - atoms.len();
+                Ok(())
+            })?;
+        }
         Ok(pruned)
     }
+}
+
+fn validate_hex_prefix(raw: &str) -> Result<String> {
+    let p = raw.trim().trim_start_matches('#').to_ascii_lowercase();
+    ensure!(
+        p.len() >= 4 && p.chars().all(|c| c.is_ascii_hexdigit()),
+        "记忆短编号至少需提供 4 位十六进制字符（如 `7f3a`），以防误操作整库"
+    );
+    Ok(p)
+}
+
+fn ensure_unambiguous_prefix(
+    muninn_home: &Path,
+    local_dir: Option<&Path>,
+    include_global: bool,
+    prefix: &str,
+) -> Result<()> {
+    let mut matched_ids = std::collections::BTreeSet::new();
+    if include_global {
+        for a in load_atoms_file(&muninn_home.join(GLOBAL_CORTEX_FILE)) {
+            let h = atom_hex(&a.id);
+            if h.starts_with(prefix) {
+                matched_ids.insert(h);
+            }
+        }
+    }
+    if let Some(ldir) = local_dir {
+        for a in load_atoms_file(&ldir.join(LOCAL_CORTEX_FILE)) {
+            let h = atom_hex(&a.id);
+            if h.starts_with(prefix) {
+                matched_ids.insert(h);
+            }
+        }
+    }
+    if matched_ids.len() > 1 {
+        bail!(
+            "编号前缀 `{prefix}` 同时匹配了 {} 条不同记忆，请提供更长的编号前缀消歧",
+            matched_ids.len()
+        );
+    }
+    Ok(())
 }
 
 fn atom_hex(id: &AtomId) -> String {
@@ -410,7 +625,6 @@ fn score_atom(atom: &MemoryAtom, ctx: &ContextVector, now_s: i64) -> f64 {
     let a = atom.vitality.alpha as f64;
     let b = atom.vitality.beta as f64;
     let n = a + b;
-    // Wilson lower bound (z = 1.28 for ~80% confidence interval, responsive on small sample sizes)
     let p = a / n;
     let z = 1.28f64;
     let z2 = z * z;
@@ -460,8 +674,12 @@ fn parse_command_tokens(raw: &[String]) -> ParsedCmd {
             continue;
         }
         if let Some((k, v)) = tok.split_once('=') {
-            if !k.starts_with('-') && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                envs.push((k.to_string(), v.to_string()));
+            if !k.is_empty()
+                && !k.starts_with('-')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                let clean_val = strip_matching_outer_quotes(v);
+                envs.push((k.to_string(), clean_val.to_string()));
                 idx += 1;
                 continue;
             }
@@ -475,9 +693,11 @@ fn parse_command_tokens(raw: &[String]) -> ParsedCmd {
         };
     }
 
-    // Unwrap package-manager runners (`pnpm exec vitest`, `npx tsc`, `pnpm --filter @x test`)
     let mut tool = normalize_tool_name(&raw[idx]);
-    let mut args: Vec<String> = raw[idx + 1..].to_vec();
+    let mut args: Vec<String> = raw[idx + 1..]
+        .iter()
+        .map(|s| strip_matching_outer_quotes(s).to_string())
+        .collect();
     if matches!(tool.as_str(), "pnpm" | "npm" | "yarn" | "bun" | "npx") {
         let mut sub_idx = 0;
         while sub_idx < args.len() {
@@ -511,8 +731,19 @@ fn parse_command_tokens(raw: &[String]) -> ParsedCmd {
     }
 }
 
+fn strip_matching_outer_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
 fn normalize_tool_name(prog: &str) -> String {
-    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let trimmed = strip_matching_outer_quotes(prog);
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
     base.strip_suffix(".exe")
         .or_else(|| base.strip_suffix(".cmd"))
         .unwrap_or(base)
@@ -534,7 +765,7 @@ fn distill_transition_atoms(
     let fail_p = parse_command_tokens(failed_cmd);
     let fix_p = parse_command_tokens(fixed_cmd);
 
-    // 1. Check added safe global tuning environment variables (e.g. NODE_OPTIONS, NEXT_TELEMETRY_DISABLED, PYTHONDONTWRITEBYTECODE)
+    // 1. Check added safe global tuning environment variables
     for (k, v) in &fix_p.envs {
         if !fail_p.envs.iter().any(|(fk, fv)| fk == k && fv == v)
             && is_safe_global_env(k, v, lexicon)
@@ -559,7 +790,7 @@ fn distill_transition_atoms(
         }
     }
 
-    // 2. Same tool, CLI flag / subcommand mutation (de-lexicalized!)
+    // 2. Same tool, CLI flag / subcommand mutation (de-lexicalized via strict allowlist!)
     if !fix_p.tool.is_empty() && fail_p.tool == fix_p.tool {
         let fail_clean = extract_clean_cli_tokens(&fail_p.tool, &fail_p.args, lexicon);
         let fix_clean = extract_clean_cli_tokens(&fix_p.tool, &fix_p.args, lexicon);
@@ -581,12 +812,7 @@ fn distill_transition_atoms(
             if fail_p.had_integration_path || fix_p.had_integration_path {
                 req |= TRAIT_DB_INTEGRATION;
             }
-            // Only emit automatic pipeline gene when it applies to check/test/build runners
-            // (port flags like `--port 0` on preview servers belong in failure prescriptions, not forced on every run).
-            let is_reactive_only_flag = added
-                .iter()
-                .any(|a| a == "--port" || a == "--check" || a == "--conditions=react-server");
-            if req != 0 && !is_reactive_only_flag && KNOWN_TOOLS.contains(&fix_p.tool.as_str()) {
+            if req != 0 && KNOWN_TOOLS.contains(&fix_p.tool.as_str()) {
                 let op = MutationOp::PatchArgs {
                     tool: fix_p.tool.clone(),
                     add: added.iter().cloned().map(SlotToken::Lit).collect(),
@@ -602,24 +828,35 @@ fn distill_transition_atoms(
                     now,
                 ));
             }
-        } else {
-            // Pure path/local change -> store in local cortex only
-            let local_hint = scrub_secrets(&fixed_cmd.join(" "));
-            locals.push(build_atom(
-                AtomScope::LocalOnly,
-                0,
-                Stimulus::PipelineIntent(infer_intent_for_tool(&fix_p.tool, &fix_p.args)),
-                AtomPayload::PitfallPrescription {
-                    hint: "Local command adjustment".to_string(),
-                    fix_hint: Some(local_hint),
-                },
-                repo_bit,
-                now,
-            ));
+        } else if !stderr_text.trim().is_empty() {
+            // Pure path/local change -> store sanitized recallable FailureSignature in local cortex only
+            let local_hint = sanitize_local_command_hint(fixed_cmd);
+            let sig_pat: String = scrub_secrets(stderr_text)
+                .lines()
+                .next()
+                .unwrap_or("error")
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            if !sig_pat.is_empty() && !local_hint.is_empty() {
+                locals.push(build_atom(
+                    AtomScope::LocalOnly,
+                    0,
+                    Stimulus::FailureSignature {
+                        tool: fix_p.tool.clone(),
+                        pattern: sig_pat,
+                    },
+                    AtomPayload::PitfallPrescription {
+                        hint: "Local command adjustment".to_string(),
+                        fix_hint: Some(local_hint),
+                    },
+                    repo_bit,
+                    now,
+                ));
+            }
         }
     } else if !fix_p.tool.is_empty() && !fail_p.tool.is_empty() && fail_p.tool != fix_p.tool {
-        // 3. Different tool invoked to fix failure (e.g. `tsc` failed with CloudflareEnv -> `wrangler types`,
-        //    or `cargo check` -> `cargo clippy ...`)
         let fix_clean = extract_clean_cli_tokens(&fix_p.tool, &fix_p.args, lexicon);
         if KNOWN_TOOLS.contains(&fix_p.tool.as_str())
             && fix_clean.iter().all(|t| is_safe_global_token(t, lexicon))
@@ -664,7 +901,7 @@ fn distill_transition_atoms(
         ));
     }
 
-    // 4. Failure Signature -> Pitfall Prescription distillation (zero file paths!)
+    // Failure Signature -> Pitfall Prescription distillation
     if let Some((sig_tool, pattern, req_traits, hint, fix_hint)) =
         distill_error_prescription(&fail_p, &fix_p, stderr_text, ctx.traits, lexicon)
     {
@@ -722,8 +959,11 @@ fn distill_error_prescription(
             tool,
             "no matches found:".into(),
             TRAIT_NEXTJS | TRAIT_TS,
-            "Dynamic route brackets expanded as shell glob".into(),
-            Some("Prefix `./` or quote dynamic `[param]` test paths".into()),
+            "Dynamic route brackets expanded as shell/picomatch glob".into(),
+            Some(
+                "Escape brackets for `node --test` (e.g. `'src/app/[[]id[]]/route.test.ts'`) or quote path"
+                    .into(),
+            ),
         ));
     }
     if lower.contains("missing locale key") {
@@ -811,7 +1051,6 @@ fn distill_error_prescription(
         ));
     }
 
-    // Generic safe flag prescription fallback if an explicit error code `E####` or `ERR_*` exists
     let clean_added: Vec<String> = extract_clean_cli_tokens(&fix_p.tool, &fix_p.args, lexicon)
         .into_iter()
         .filter(|t| !extract_clean_cli_tokens(&fail_p.tool, &fail_p.args, lexicon).contains(t))
@@ -892,55 +1131,94 @@ fn infer_tool_domain_traits(tool: &str, args: &[String], repo_traits: TraitMask)
     }
 }
 
-/// Strip all file paths, package names, and private identifiers, keeping ONLY universal CLI flags & subcommands.
+/// Strip all file paths, package names, test-filter arguments, and private identifiers,
+/// keeping ONLY allowlisted universal CLI flags & position-validated subcommands.
 fn extract_clean_cli_tokens(tool: &str, args: &[String], lexicon: &LocalLexicon) -> Vec<String> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        let tok = &args[i];
-        // Drop `--filter <pkg>` / `--env=<path>` / `-p <pkg>` private bindings
+        let tok = args[i].as_str();
+        let next = args.get(i + 1).map(String::as_str);
+
+        // 1. Explicitly paired universal two-word flags
+        if let Some(n) = next {
+            let valid_pair = match (tok, n) {
+                ("--pretty", "false" | "true") => true,
+                ("-D", "warnings") => true,
+                ("--reporter" | "--test-reporter", "dot" | "spec") => true,
+                ("--bail", "1") => true,
+                ("-m", "unittest" | "pytest") if matches!(tool, "python" | "python3") => true,
+                _ => false,
+            };
+            if valid_pair && is_safe_global_token(tok, lexicon) && is_safe_global_token(n, lexicon)
+            {
+                out.push(tok.to_string());
+                out.push(n.to_string());
+                i += 2;
+                continue;
+            }
+        }
+
+        // 2. Drop two-word selector/filter/path/unknown flags TOGETHER with their non-flag value
+        // so orphan values (like `"json"` after `--format json` or `"foo"` after `--grep foo`) never enter global memory!
         if matches!(
-            tok.as_str(),
-            "--filter" | "-F" | "-p" | "--package" | "--config"
+            tok,
+            "--filter"
+                | "-F"
+                | "-p"
+                | "--package"
+                | "--config"
+                | "-c"
+                | "-k"
+                | "-t"
+                | "--grep"
+                | "--test-name-pattern"
+                | "--testNamePattern"
+                | "--port"
+                | "--env-file"
+                | "--format"
+                | "--incremental"
         ) {
             i += 2;
             continue;
         }
-        if tok.starts_with("--env=") || tok.starts_with("--config=") || tok.starts_with("--filter=")
+        if tok.starts_with('-')
+            && tok != "--"
+            && !tok.contains('=')
+            && !ALLOWED_GLOBAL_EXACT_FLAGS.contains(&tok)
         {
-            i += 1;
+            if next.is_some_and(|n| !n.starts_with('-')) {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if is_safe_global_token(tok, lexicon) && is_valid_tool_token(tool, tok) {
-            out.push(tok.clone());
+
+        if is_safe_global_token(tok, lexicon) && is_valid_tool_token(tool, tok, i) {
+            out.push(tok.to_string());
         }
         i += 1;
     }
     out
 }
 
-fn is_valid_tool_token(tool: &str, tok: &str) -> bool {
-    if tok == "." {
-        return false;
-    }
-    if tok.starts_with('-') {
+fn is_valid_tool_token(tool: &str, tok: &str, pos: usize) -> bool {
+    if ALLOWED_GLOBAL_EXACT_FLAGS.contains(&tok) {
         return true;
     }
-    // Allow known subcommands or literal flag values (`false`, `true`, `0`, `1`, `2`, `dot`, `run`, `build`, `test`, `check`, `clippy`, `fmt`, `types`, `warnings`, `unittest`)
-    matches!(
-        (tool, tok),
-        (
-            _,
-            "false" | "true" | "0" | "1" | "2" | "dot" | "short" | "json"
-        ) | ("vitest", "run")
-            | ("next", "build" | "dev")
-            | ("wrangler", "types")
-            | ("python" | "python3", "unittest" | "pytest")
-            | (
-                "cargo",
-                "test" | "check" | "clippy" | "fmt" | "build" | "warnings"
-            )
-    )
+    // Subcommands are ONLY valid at position 0 (never as trailing test-name filter arguments!)
+    if pos == 0 {
+        return matches!(
+            (tool, tok),
+            ("vitest", "run")
+                | ("next", "build" | "dev")
+                | ("wrangler", "types")
+                | ("cargo", "test" | "check" | "clippy" | "fmt" | "build")
+                | ("go", "test" | "vet" | "build")
+        );
+    }
+    false
 }
 
 pub fn is_safe_global_token(tok: &str, lexicon: &LocalLexicon) -> bool {
@@ -950,10 +1228,11 @@ pub fn is_safe_global_token(tok: &str, lexicon: &LocalLexicon) -> bool {
     if contains_secret_or_credential(tok) {
         return false;
     }
-    // Reject any path, scoped package, file extension, URL, or dot-relative specifier
     if tok.contains('/')
         || tok.contains('\\')
         || tok.contains('@')
+        || tok.contains('"')
+        || tok.contains('\'')
         || tok.contains("..")
         || tok.contains("://")
         || tok.ends_with(".ts")
@@ -1007,13 +1286,23 @@ fn is_safe_global_env(key: &str, val: &str, lexicon: &LocalLexicon) -> bool {
     if lexicon.env_keys.iter().any(|ek| ek == key) {
         return false;
     }
-    if contains_secret_or_credential(val)
+    if val.is_empty()
+        || val.len() > 64
+        || contains_secret_or_credential(val)
         || val.contains('/')
         || val.contains('\\')
         || val.contains('@')
-        || val.len() > 64
+        || val.contains('"')
+        || val.contains('\'')
+        || val.contains(';')
+        || val.contains('$')
     {
         return false;
+    }
+    if key == "NODE_OPTIONS" {
+        return val
+            .split_whitespace()
+            .all(|part| part.starts_with("--max-old-space-size=") || part == "--no-warnings");
     }
     true
 }
@@ -1023,22 +1312,89 @@ fn contains_secret_or_credential(text: &str) -> bool {
         return true;
     }
     let lower = text.to_ascii_lowercase();
-    lower.contains("secret")
+    if lower.contains("secret")
         || lower.contains("password")
         || lower.contains("passwd")
         || lower.contains("api_key")
         || lower.contains("api-key")
         || lower.contains("_token")
         || lower.contains("bearer")
+        || lower.contains("authorization")
+        || lower.contains("cookie=")
+        || lower.contains("--env-file")
+        || lower.contains("--env=")
         || lower.contains("sk_live_")
         || lower.contains("sk_test_")
         || lower.contains("cf_tok_")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("xoxb-")
+        || lower.contains("xoxp-")
         || lower.contains("://")
         || text.contains("eyJhbG")
+        || text.contains("AIza")
+    {
+        return true;
+    }
+    // Check `KEY=VAL` tokens for any sensitive env key suffix (`_KEY=`, `_AUTH=`, `_PASS=`, `_PWD=`, `_TOKEN=`)
+    for word in text.split_whitespace() {
+        if let Some((k, v)) = word.split_once('=') {
+            let ku = k.trim_start_matches('-').to_ascii_uppercase();
+            if !v.is_empty()
+                && !SAFE_GLOBAL_ENV_KEYS.contains(&ku.as_str())
+                && (ku.ends_with("_KEY")
+                    || ku == "KEY"
+                    || ku.ends_with("_AUTH")
+                    || ku.ends_with("_TOKEN")
+                    || ku.ends_with("_SECRET")
+                    || ku.ends_with("_PASS")
+                    || ku.ends_with("_PWD")
+                    || ku.ends_with("_CREDENTIAL"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Final mathematical post-check on serialized `MemoryAtom`: guarantees 0 bytes of `lexicon`
-/// private names/scripts ever enter global `cortex-v2.bin`.
+fn sanitize_local_command_hint(tokens: &[String]) -> String {
+    let mut clean = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if tok.starts_with("--env-file") || tok.starts_with("--env=") {
+            clean.push("--env-file=[REDACTED]".to_string());
+            continue;
+        }
+        if let Some((k, _v)) = tok.split_once('=') {
+            if !k.is_empty()
+                && !k.starts_with('-')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                if SAFE_GLOBAL_ENV_KEYS.contains(&k) {
+                    clean.push(scrub_secrets(tok));
+                } else {
+                    clean.push(format!("{k}=[REDACTED]"));
+                }
+                continue;
+            }
+        }
+        // Redact absolute host paths (`/Users/...`, `/home/...`, `C:\Users\...`, `/private/...`)
+        let norm = tok.replace('\\', "/");
+        if norm.starts_with("/Users/")
+            || norm.starts_with("/home/")
+            || norm.starts_with("/private/")
+            || norm.starts_with("/var/")
+            || (norm.len() > 3 && norm.as_bytes()[1] == b':' && norm.as_bytes()[2] == b'/')
+        {
+            let base = norm.rsplit('/').next().unwrap_or("file");
+            clean.push(format!("<local-path>/{base}"));
+            continue;
+        }
+        clean.push(scrub_secrets(tok));
+    }
+    clean.join(" ")
+}
+
 fn verify_atom_zero_private_leak(atom: &MemoryAtom, lexicon: &LocalLexicon) -> bool {
     let Ok(json_str) = serde_json::to_string(atom) else {
         return false;
@@ -1117,7 +1473,9 @@ fn merge_atom(atoms: &mut Vec<MemoryAtom>, incoming: MemoryAtom) {
     }
     atoms.push(incoming);
     if atoms.len() > MAX_ATOMS {
-        atoms.sort_by_key(|a| std::cmp::Reverse(a.vitality.last_verified_at));
+        atoms.sort_by_key(|a| {
+            std::cmp::Reverse((a.scope == AtomScope::Pinned, a.vitality.last_verified_at))
+        });
         atoms.truncate(MAX_ATOMS);
     }
 }
@@ -1129,7 +1487,10 @@ fn load_atoms_file(path: &Path) -> Vec<MemoryAtom> {
         .unwrap_or_default()
 }
 
-fn edit_atoms_file(path: &Path, mutate: impl FnOnce(&mut Vec<MemoryAtom>)) -> anyhow::Result<()> {
+fn edit_atoms_file(
+    path: &Path,
+    mutate: impl FnOnce(&mut Vec<MemoryAtom>) -> Result<()>,
+) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1140,12 +1501,29 @@ fn edit_atoms_file(path: &Path, mutate: impl FnOnce(&mut Vec<MemoryAtom>)) -> an
         .create(true)
         .truncate(false)
         .open(lock_path)?;
-    lock.try_lock()?;
+    // Blocking lock ensures concurrent stage threads & CLI curations never silently drop writes
+    lock.lock()?;
 
-    let mut atoms = load_atoms_file(path);
-    mutate(&mut atoms);
+    let mut atoms = match fs::read(path) {
+        Ok(bytes) if bytes.is_empty() => Vec::new(),
+        Ok(bytes) => match decode_atoms_blob(&bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                // Back up corrupt non-empty store before resetting so data is never silently lost
+                let backup = path.with_extension(format!("corrupt.{}", Utc::now().timestamp()));
+                let _ = fs::copy(path, &backup);
+                Vec::new()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        // Abort write on transient I/O errors (SharingViolation, EMFILE, etc.) rather than overwriting with empty Vec!
+        Err(e) => return Err(e.into()),
+    };
+
+    mutate(&mut atoms)?;
     let encoded = encode_atoms_blob(&atoms)?;
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     fs::write(&tmp, encoded)?;
     if fs::rename(&tmp, path).is_err() {
         let _ = fs::remove_file(path);

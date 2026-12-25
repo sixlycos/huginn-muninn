@@ -176,7 +176,7 @@ fn collect_git_dirty_files(repo_root: &Path) -> Vec<String> {
     collect_git_dirty_files_internal(repo_root, false)
 }
 
-fn collect_git_dirty_files_including_deleted(repo_root: &Path) -> Vec<String> {
+pub(crate) fn collect_git_dirty_files_including_deleted(repo_root: &Path) -> Vec<String> {
     collect_git_dirty_files_internal(repo_root, true)
 }
 
@@ -387,7 +387,7 @@ fn run() -> Result<i32> {
                 return memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &rest[1..]);
             }
             let dirty = collect_git_dirty_files(&ws_root);
-            hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, rest)
+            hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &dirty, rest)
         }
         "cortex" | "memory-hub" => memory_hub::handle_cortex_cli(&ws_root, &muninn_home, rest),
         "autopilot" => {
@@ -1088,7 +1088,7 @@ pub fn h_bin_main() -> ! {
     {
         memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &args[1..])
     } else {
-        hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, &args)
+        hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &dirty, &args)
     };
 
     let code = match action_res {

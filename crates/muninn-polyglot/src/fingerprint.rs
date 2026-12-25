@@ -8,12 +8,12 @@ use std::time::UNIX_EPOCH;
 use anyhow::{bail, Result};
 use muninn_protocol::canon_path;
 use muninn_protocol::cortex::{
-    hash_facet, ContextVector, LocalLexicon, MemoryAtom, TraitMask, TRAIT_BROWSER_EXT, TRAIT_BUN,
-    TRAIT_CARGO, TRAIT_CLOUDFLARE, TRAIT_DB_INTEGRATION, TRAIT_ESLINT, TRAIT_GO,
-    TRAIT_I18N_LOCALES, TRAIT_JS_ESM, TRAIT_MACOS, TRAIT_MONOREPO, TRAIT_NEXTJS, TRAIT_NODE_TEST,
-    TRAIT_NON_TTY, TRAIT_NPM, TRAIT_PNPM, TRAIT_PREVIEW_SCRIPT, TRAIT_PRE_GUARD, TRAIT_PYTEST,
-    TRAIT_PYTHON, TRAIT_PY_UNITTEST, TRAIT_RUST, TRAIT_TS, TRAIT_TSX_LOADER, TRAIT_UV,
-    TRAIT_VITEST, TRAIT_YARN,
+    hash_facet, shell_words_split, ContextVector, LocalLexicon, MemoryAtom, TraitMask,
+    TRAIT_BROWSER_EXT, TRAIT_BUN, TRAIT_CARGO, TRAIT_CLOUDFLARE, TRAIT_DB_INTEGRATION,
+    TRAIT_ESLINT, TRAIT_GO, TRAIT_I18N_LOCALES, TRAIT_JS_ESM, TRAIT_MACOS, TRAIT_MONOREPO,
+    TRAIT_NEXTJS, TRAIT_NODE_TEST, TRAIT_NON_TTY, TRAIT_NPM, TRAIT_PNPM, TRAIT_PREVIEW_SCRIPT,
+    TRAIT_PRE_GUARD, TRAIT_PYTEST, TRAIT_PYTHON, TRAIT_PY_UNITTEST, TRAIT_RUST, TRAIT_TS,
+    TRAIT_TSX_LOADER, TRAIT_UV, TRAIT_VITEST, TRAIT_YARN,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,6 +42,9 @@ const ROOT_WATCH_PATHS: &[&str] = &[
     "pytest.ini",
     "requirements.txt",
     "go.mod",
+    ".env.example",
+    ".env.sample",
+    ".env.template",
     "locales",
     "messages",
     "i18n",
@@ -85,18 +88,42 @@ pub fn decode_atoms_blob(bytes: &[u8]) -> Result<Vec<MemoryAtom>> {
 fn compute_fast_stamp(ws_root: &Path) -> [u8; 16] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(ws_root.to_string_lossy().as_bytes());
-    for rel in ROOT_WATCH_PATHS {
-        let p = ws_root.join(rel);
-        if let Ok(meta) = fs::metadata(&p) {
+    let record_meta = |hasher: &mut blake3::Hasher, label: &str, p: &Path| {
+        if let Ok(meta) = fs::metadata(p) {
             let mtime = meta
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0);
-            hasher.update(rel.as_bytes());
+            hasher.update(label.as_bytes());
             hasher.update(&mtime.to_le_bytes());
             hasher.update(&meta.len().to_le_bytes());
+        }
+    };
+    for rel in ROOT_WATCH_PATHS {
+        record_meta(&mut hasher, rel, &ws_root.join(rel));
+    }
+    for container in SUBWORKSPACE_CONTAINERS {
+        let cdir = ws_root.join(container);
+        if let Ok(rd) = fs::read_dir(&cdir) {
+            let mut sub_names: Vec<String> = rd
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            sub_names.sort();
+            for sub in sub_names {
+                for mf in [
+                    "Cargo.toml",
+                    "package.json",
+                    "tsconfig.json",
+                    "pyproject.toml",
+                ] {
+                    let rel = format!("{container}/{sub}/{mf}");
+                    record_meta(&mut hasher, &rel, &ws_root.join(&rel));
+                }
+            }
         }
     }
     let digest = hasher.finalize();
@@ -364,7 +391,10 @@ fn extract_fingerprint_cold(ws_root: &Path, repo_id_hash: u64) -> (ContextVector
                             traits |= TRAIT_JS_ESM;
                         }
                         if trimmed.contains("--test")
-                            && (trimmed.contains("node ") || trimmed.starts_with("node "))
+                            && (trimmed.contains("node ")
+                                || trimmed.starts_with("node ")
+                                || trimmed.contains("tsx ")
+                                || trimmed.starts_with("tsx "))
                         {
                             traits |= TRAIT_NODE_TEST;
                         }
@@ -398,8 +428,7 @@ fn extract_fingerprint_cold(ws_root: &Path, repo_id_hash: u64) -> (ContextVector
                     // Extract ordered pre-test guards from `test` script
                     if let Some(test_body) = scripts.get("test").and_then(Value::as_str) {
                         for seg in test_body.split("&&") {
-                            let words: Vec<String> =
-                                seg.split_whitespace().map(str::to_string).collect();
+                            let words = shell_words_split(seg);
                             if is_pre_test_guard_segment(&words) {
                                 traits |= TRAIT_PRE_GUARD;
                                 if !guard_commands.contains(&words) {
@@ -416,8 +445,7 @@ fn extract_fingerprint_cold(ws_root: &Path, repo_id_hash: u64) -> (ContextVector
                             .or_else(|| scripts.get("dev"))
                             .and_then(Value::as_str)
                         {
-                            let words: Vec<String> =
-                                prev.split_whitespace().map(str::to_string).collect();
+                            let words = shell_words_split(prev);
                             if !words.is_empty() {
                                 if prev.contains("preview-local") {
                                     traits |= TRAIT_PREVIEW_SCRIPT;
@@ -557,23 +585,18 @@ pub fn is_dangerous_side_effect_script(name: &str, body: &str) -> bool {
 
     if matches!(
         n.as_str(),
-        "release"
-            | "deploy"
-            | "publish"
-            | "db:push"
-            | "db:migrate"
-            | "indexnow:submit"
-            | "guides:publish"
-            | "guides:resume"
-            | "sync:draft"
-            | "ootd:import"
-            | "rbac:init"
-            | "rbac:assign"
+        "release" | "deploy" | "publish" | "db:push" | "db:migrate" | "migrate:deploy"
     ) || n.starts_with("reconcile:")
         || n.starts_with("process:payment")
         || n.starts_with("replay:payment")
         || n.starts_with("purge:")
         || n.starts_with("cleanup:")
+        || n.starts_with("sync:")
+        || n.starts_with("rbac:")
+        || n.ends_with(":publish")
+        || n.ends_with(":submit")
+        || n.ends_with(":import")
+        || n.ends_with(":resume")
     {
         return true;
     }

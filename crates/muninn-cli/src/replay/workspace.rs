@@ -79,6 +79,8 @@ impl Workspace {
             c.env(key, &self.home);
         }
         c.env("MUNINN_HOME", self.home.join("state"))
+            .env("MUNINN_AUTOPILOT", "off")
+            .env("MUNINN_LEARN", "off")
             .env("GIT_CONFIG_GLOBAL", self.home.join("empty.gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")

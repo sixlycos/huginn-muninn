@@ -55,11 +55,16 @@ pub fn build_inventory(
         .map(|r| r.common_git_dir.join("muninn"));
 
     let mut cards = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
     for atom in CortexStore::load_local(local_dir.as_deref()) {
-        cards.push(atom_to_card(&atom, "本仓专属", now));
+        if seen_ids.insert(atom.id) {
+            cards.push(atom_to_card(&atom, "本仓专属", now));
+        }
     }
     for atom in CortexStore::load_global(muninn_home) {
-        cards.push(atom_to_card(&atom, "跨项目共享", now));
+        if seen_ids.insert(atom.id) {
+            cards.push(atom_to_card(&atom, "跨项目共享", now));
+        }
     }
 
     if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
@@ -105,7 +110,11 @@ pub fn build_inventory(
 
 fn atom_to_card(atom: &MemoryAtom, scope_origin: &'static str, now: i64) -> MemoryCardView {
     let short_id = hex_prefix(&atom.id);
-    let age_secs = (now - atom.vitality.last_verified_at).max(0);
+    let age_secs = if atom.vitality.last_verified_at > 0 {
+        (now - atom.vitality.last_verified_at).max(0)
+    } else {
+        0
+    };
     let is_stale = atom.vitality.last_verified_at > 0 && age_secs > STALE_SECS;
 
     let (tier, tier_label) = match atom.scope {
@@ -113,7 +122,7 @@ fn atom_to_card(atom: &MemoryAtom, scope_origin: &'static str, now: i64) -> Memo
         AtomScope::Quarantined => ("cleanup", "冲突已隔离（建议清理）"),
         _ if is_stale => ("cleanup", "超90天未用（建议清理）"),
         AtomScope::GlobalVerified => ("verified", "跨站主力（多仓已验）"),
-        AtomScope::LocalOnly => ("verified", "本仓专属经验"),
+        AtomScope::LocalOnly => ("verified", "本仓已验专属经验"),
         AtomScope::GlobalCandidate => ("candidate", "新晋观察（带回退保护）"),
     };
 
@@ -250,6 +259,8 @@ pub fn handle_cortex_cli(ws_root: &Path, muninn_home: &Path, args: &[String]) ->
         .collect();
     let sub = clean_args.first().copied().unwrap_or("list");
 
+    let local_dir = discover_git_repo(ws_root).map(|r| r.common_git_dir.join("muninn"));
+
     match sub {
         "list" | "ls" => {
             let q = clean_args.get(1).copied();
@@ -275,22 +286,26 @@ pub fn handle_cortex_cli(ws_root: &Path, muninn_home: &Path, args: &[String]) ->
             let prefix = clean_args
                 .get(1)
                 .context("用法: muninn cortex pin <记忆短编号>")?;
-            let count = CortexStore::pin_by_prefix(muninn_home, prefix)?;
-            println!("已将 {count} 条跨项目记忆钉为长期铁律（永不自动衰减淘汰）。");
+            let count = CortexStore::pin_by_prefix(muninn_home, local_dir.as_deref(), prefix)?;
+            println!("已将 {count} 条记忆钉为长期铁律（永不自动衰减淘汰）。");
             Ok(0)
         }
         "drop" | "rm" | "delete" => {
             let prefix = clean_args
                 .get(1)
                 .context("用法: muninn cortex drop <记忆短编号>")?;
-            let local_dir = discover_git_repo(ws_root).map(|r| r.common_git_dir.join("muninn"));
             let removed = CortexStore::delete_by_prefix(muninn_home, local_dir.as_deref(), prefix)?;
             println!("已删除 {removed} 条匹配 `{prefix}` 的记忆。");
             Ok(0)
         }
         "prune" | "clean" => {
             let now = Utc::now().timestamp();
-            let pruned = CortexStore::prune_quarantined_and_stale(muninn_home, now, STALE_SECS)?;
+            let pruned = CortexStore::prune_quarantined_and_stale(
+                muninn_home,
+                local_dir.as_deref(),
+                now,
+                STALE_SECS,
+            )?;
             println!("盘点清理完成：已移除 {pruned} 条冲突隔离或超 90 天未命中的陈旧记忆。");
             Ok(0)
         }
@@ -344,17 +359,30 @@ pub fn format_inventory_human(rep: &MemoryInventoryReport) -> String {
     lines.join("\n")
 }
 
+fn html_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 pub fn render_inventory_dashboard_html(
     rep: &MemoryInventoryReport,
     ws_root: Option<&Path>,
 ) -> String {
-    let current_stack = ws_root
-        .map(|r| {
-            let (ctx, _) = extract_fingerprint_cached(r, None);
-            decode_trait_tags(ctx.traits).join(" · ")
-        })
-        .unwrap_or_else(|| "全局视角".to_string());
-    let cards_json = serde_json::to_string(&rep.cards).unwrap_or_else(|_| "[]".to_string());
+    let current_stack = html_escape(
+        &ws_root
+            .map(|r| {
+                let (ctx, _) = extract_fingerprint_cached(r, None);
+                decode_trait_tags(ctx.traits).join(" · ")
+            })
+            .unwrap_or_else(|| "全局视角".to_string()),
+    );
+    let cards_json = serde_json::to_string(&rep.cards)
+        .unwrap_or_else(|_| "[]".to_string())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
 
     format!(
         r#"<!DOCTYPE html>
@@ -362,6 +390,7 @@ pub fn render_inventory_dashboard_html(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
 <title>Muninn 跨项目记忆盘点与整理台</title>
 <style>
   * {{ box-sizing: border-box; }}
@@ -521,7 +550,8 @@ pub fn render_inventory_dashboard_html(
   <div class="kpi-grid" style="margin-bottom:0">
     <div class="kpi"><div class="kpi-num" id="k-all">{total}</div><div class="kpi-lbl">全部跨站/本仓记忆</div></div>
     <div class="kpi"><div class="kpi-num" id="k-pin">{pinned}</div><div class="kpi-lbl">已钉死长期铁律</div></div>
-    <div class="kpi"><div class="kpi-num" id="k-ver">{verified}</div><div class="kpi-lbl">多仓验证主力记忆</div></div>
+    <div class="kpi"><div class="kpi-num" id="k-ver">{verified}</div><div class="kpi-lbl">多仓/本仓主力记忆</div></div>
+    <div class="kpi"><div class="kpi-num" id="k-cand">{candidate}</div><div class="kpi-lbl">新晋观察（带回退保护）</div></div>
     <div class="kpi"><div class="kpi-num" id="k-clean">{cleanup}</div><div class="kpi-lbl">隔离/过期建议清理</div></div>
   </div>
 </div>
@@ -546,6 +576,15 @@ const listEl = document.getElementById('list');
 const qEl = document.getElementById('q');
 const toastEl = document.getElementById('toast');
 
+function esc(s) {{
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}}
+
 function badgeClass(t) {{
   if (t === 'pinned') return 'b-pinned';
   if (t === 'verified') return 'b-verified';
@@ -569,6 +608,7 @@ function render() {{
   document.getElementById('k-all').textContent = items.length;
   document.getElementById('k-pin').textContent = items.filter(x => x.tier === 'pinned').length;
   document.getElementById('k-ver').textContent = items.filter(x => x.tier === 'verified').length;
+  document.getElementById('k-cand').textContent = items.filter(x => x.tier === 'candidate').length;
   document.getElementById('k-clean').textContent = items.filter(x => x.tier === 'cleanup').length;
 
   if (!filtered.length) {{
@@ -579,23 +619,30 @@ function render() {{
     <div class="card">
       <div class="card-head">
         <div class="badges">
-          <span class="badge ${{badgeClass(it.tier)}}">${{it.tier_label}}</span>
-          <span class="tag">#${{it.short_id}}</span>
-          ${{it.stack_tags.map(t => `<span class="tag">${{t}}</span>`).join('')}}
+          <span class="badge ${{badgeClass(it.tier)}}">${{esc(it.tier_label)}}</span>
+          <span class="tag">#${{esc(it.short_id)}}</span>
+          ${{it.stack_tags.map(t => `<span class="tag">${{esc(t)}}</span>`).join('')}}
         </div>
-        <span class="sub">${{it.scope_origin}} · 已覆盖 ${{it.distinct_repos}} 个项目</span>
+        <span class="sub">${{esc(it.scope_origin)}} · 已覆盖 ${{Number(it.distinct_repos) || 1}} 个项目</span>
       </div>
-      <div class="sub">${{it.trigger_label}}</div>
-      <div class="action-text">${{it.action_summary}}</div>
+      <div class="sub">${{esc(it.trigger_label)}}</div>
+      <div class="action-text">${{esc(it.action_summary)}}</div>
       <div class="meta">
-        <span>实战绿灯 ${{it.verified_passes}} 次 · 自动回退 ${{it.rollbacks}} 次</span>
+        <span>实战绿灯 ${{Number(it.verified_passes) || 0}} 次 · 自动回退 ${{Number(it.rollbacks) || 0}} 次</span>
         <div class="btns">
-          <button class="mini-btn" onclick="pinItem('${{it.short_id}}')">钉为铁律</button>
-          <button class="mini-btn" onclick="dropItem('${{it.short_id}}')">归档移除</button>
+          ${{it.tier !== 'cleanup' ? `<button class="mini-btn" data-act="pin" data-id="${{esc(it.short_id)}}">钉为铁律</button>` : ''}}
+          <button class="mini-btn" data-act="drop" data-id="${{esc(it.short_id)}}">归档移除</button>
         </div>
       </div>
     </div>
   `).join('');
+  listEl.querySelectorAll('.mini-btn').forEach(btn => {{
+    btn.addEventListener('click', () => {{
+      const id = btn.getAttribute('data-id') || '';
+      if (btn.getAttribute('data-act') === 'pin') window.pinItem(id);
+      else window.dropItem(id);
+    }});
+  }});
 }}
 
 window.pinItem = function(id) {{
@@ -627,6 +674,7 @@ render();
         total = rep.total_count,
         pinned = rep.pinned_count,
         verified = rep.verified_count,
+        candidate = rep.candidate_count,
         cleanup = rep.cleanup_count,
         cards_json = cards_json,
     )

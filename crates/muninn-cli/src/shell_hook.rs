@@ -6,10 +6,11 @@ use std::path::Path;
 use anyhow::{bail, Result};
 use chrono::Utc;
 use muninn_polyglot::fingerprint::extract_fingerprint_cached;
+use muninn_protocol::cortex::shell_words_split;
 use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use serde::{Deserialize, Serialize};
 
-use crate::cortex::CortexStore;
+use crate::cortex::{cortex_learn_mode, CortexLearnMode, CortexStore};
 
 const PENDING_FAIL_FILE: &str = "pending-cortex-failure.json";
 const RECOVERY_WINDOW_SECS: i64 = 180;
@@ -22,7 +23,7 @@ struct PendingShellFailure {
 }
 
 fn learning_allowed() -> bool {
-    !std::env::var("MUNINN_LEARN").is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0")
+    cortex_learn_mode() != CortexLearnMode::Off
 }
 
 /// Record a failed command into the per-worktree 180-second recovery window.
@@ -58,27 +59,32 @@ pub fn recall_cortex_hint(
     }
     let local_dir = discover_git_repo(ws_root).map(|r| r.common_git_dir.join("muninn"));
     let (ctx, _) = extract_fingerprint_cached(ws_root, local_dir.as_deref());
-    let first_word = cmd.split_whitespace().next().unwrap_or("");
+    let primary_tool = CortexStore::extract_primary_tool(cmd);
     let hint = CortexStore::recall_prescription(
         muninn_home,
         local_dir.as_deref(),
         &ctx,
-        first_word,
+        &primary_tool,
         stderr_text,
     )?;
     let formatted = format!("[Muninn] {hint}");
     Some(formatted.chars().take(120).collect())
 }
 
-/// Resolve a pending failure when a command succeeds within 180 seconds in the same worktree,
-/// automatically distilling cross-project genes or clean habits.
+/// Resolve a pending failure when a build/test command succeeds within 180 seconds in the same worktree.
+/// Read-only diagnostic shell commands (`git status`, `ls`, `rg`, `cat`, `pwd`, etc.) do NOT clear
+/// the pending failure slot, preserving multi-step debugging recovery learning!
 pub fn resolve_pending_failure_on_success(repo: &GitRepoPaths, muninn_home: &Path, cmd: &str) {
     if !learning_allowed() || cmd.trim().is_empty() {
         return;
     }
+    let primary_tool = CortexStore::extract_primary_tool(cmd);
+    if !CortexStore::is_known_build_or_test_tool(&primary_tool) {
+        return;
+    }
     let local_dir = repo.common_git_dir.join("muninn");
     let (ctx, lexicon) = extract_fingerprint_cached(&repo.repo_top, Some(&local_dir));
-    let fixed_tokens: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+    let fixed_tokens = shell_words_split(cmd);
     if fixed_tokens.is_empty() {
         return;
     }
@@ -89,8 +95,7 @@ pub fn resolve_pending_failure_on_success(repo: &GitRepoPaths, muninn_home: &Pat
         if let Ok(pending) = serde_json::from_slice::<PendingShellFailure>(&bytes) {
             let age = Utc::now().timestamp() - pending.at_epoch_s;
             if (0..=RECOVERY_WINDOW_SECS).contains(&age) {
-                let failed_tokens: Vec<String> =
-                    pending.cmd.split_whitespace().map(str::to_string).collect();
+                let failed_tokens = shell_words_split(&pending.cmd);
                 if !failed_tokens.is_empty() {
                     CortexStore::observe_transition(
                         muninn_home,
@@ -107,7 +112,13 @@ pub fn resolve_pending_failure_on_success(repo: &GitRepoPaths, muninn_home: &Pat
         }
     }
 
-    CortexStore::observe_clean_success(muninn_home, &ctx, &lexicon, &fixed_tokens);
+    CortexStore::observe_clean_success(
+        muninn_home,
+        Some(&local_dir),
+        &ctx,
+        &lexicon,
+        &fixed_tokens,
+    );
 }
 
 /// Direct CLI transition hook invoked asynchronously by `zsh` / `bash` precmd hook.
@@ -151,8 +162,8 @@ pub fn handle_shell_observe(ws_root: &Path, muninn_home: &Path, args: &[String])
 
     let local_dir = discover_git_repo(ws_root).map(|r| r.common_git_dir.join("muninn"));
     let (ctx, lexicon) = extract_fingerprint_cached(ws_root, local_dir.as_deref());
-    let fail_toks: Vec<String> = failed_cmd.split_whitespace().map(str::to_string).collect();
-    let fix_toks: Vec<String> = fixed_cmd.split_whitespace().map(str::to_string).collect();
+    let fail_toks = shell_words_split(&failed_cmd);
+    let fix_toks = shell_words_split(&fixed_cmd);
 
     if !fail_toks.is_empty() && !fix_toks.is_empty() {
         CortexStore::observe_transition(
@@ -165,28 +176,46 @@ pub fn handle_shell_observe(ws_root: &Path, muninn_home: &Path, args: &[String])
             &fix_toks,
         );
     } else if !fix_toks.is_empty() {
-        CortexStore::observe_clean_success(muninn_home, &ctx, &lexicon, &fix_toks);
+        CortexStore::observe_clean_success(
+            muninn_home,
+            local_dir.as_deref(),
+            &ctx,
+            &lexicon,
+            &fix_toks,
+        );
     }
     Ok(0)
 }
 
 /// Emit zero-overhead ambient shell integration script (`eval "$(h shell-init zsh)"`).
-/// Spawns 0 subprocesses during normal passing commands; only activates on failure or recovery!
 pub fn render_shell_init_script(shell: &str) -> Result<&'static str> {
     match shell.trim().to_ascii_lowercase().as_str() {
         "" | "zsh" => Ok(
             r#"# Hugin x Muninn zero-friction shell hook (0ms overhead on normal commands; set MUNINN_LEARN=off to pause)
+zmodload zsh/datetime 2>/dev/null || true
+_hugin_is_diag() {
+  case "${1%% *}" in
+    git|ls|ll|la|cat|head|tail|rg|grep|find|pwd|cd|echo|which|type|stat|less|more) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 _hugin_preexec() { _hugin_last_cmd="$1"; }
 _hugin_precmd() {
   local code=$?
-  [[ "${MUNINN_LEARN:-1}" == "off" || -z "${_hugin_last_cmd:-}" ]] && { _hugin_last_cmd=""; return; }
-  if (( code != 0 )); then
-    _hugin_fail_cmd="$_hugin_last_cmd"
-    _hugin_fail_cwd="$PWD"
-    _hugin_fail_at=$EPOCHSECONDS
-  elif [[ -n "${_hugin_fail_cmd:-}" && "$_hugin_fail_cwd" == "$PWD" ]] && (( EPOCHSECONDS - _hugin_fail_at <= 180 )); then
-    (muninn shell-observe --failed "$_hugin_fail_cmd" --fixed "$_hugin_last_cmd" >/dev/null 2>&1 &!)
-    _hugin_fail_cmd=""
+  local mode="${MUNINN_LEARN:-1}"
+  [[ "$mode" == "off" || "$mode" == "OFF" || "$mode" == "0" || -z "${_hugin_last_cmd:-}" ]] && { _hugin_last_cmd=""; return; }
+  local now="${EPOCHSECONDS:-0}"
+  if (( code != 0 && code != 130 )); then
+    if ! _hugin_is_diag "$_hugin_last_cmd"; then
+      _hugin_fail_cmd="$_hugin_last_cmd"
+      _hugin_fail_cwd="$PWD"
+      _hugin_fail_at=$now
+    fi
+  elif (( code == 0 )) && [[ -n "${_hugin_fail_cmd:-}" && "$_hugin_fail_cwd" == "$PWD" ]] && (( now - ${_hugin_fail_at:-0} <= 180 )); then
+    if ! _hugin_is_diag "$_hugin_last_cmd" && [[ "$_hugin_last_cmd" != "$_hugin_fail_cmd" ]]; then
+      (muninn shell-observe --failed "$_hugin_fail_cmd" --fixed "$_hugin_last_cmd" >/dev/null 2>&1 &!)
+      _hugin_fail_cmd=""
+    fi
   fi
   _hugin_last_cmd=""
 }
@@ -197,18 +226,34 @@ add-zsh-hook precmd _hugin_precmd
         ),
         "bash" => Ok(
             r#"# Hugin x Muninn zero-friction bash hook (set MUNINN_LEARN=off to pause)
+_hugin_is_diag() {
+  case "${1%% *}" in
+    git|ls|ll|la|cat|head|tail|rg|grep|find|pwd|cd|echo|which|type|stat|less|more) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 _hugin_precmd() {
   local code=$?
-  local last_cmd
-  last_cmd=$(HISTTIMEFORMAT='' history 1 | sed 's/^[ ]*[0-9]*[ ]*//')
-  [[ "${MUNINN_LEARN:-1}" == "off" || -z "$last_cmd" ]] && return
-  if (( code != 0 )); then
-    _hugin_fail_cmd="$last_cmd"
-    _hugin_fail_cwd="$PWD"
-    _hugin_fail_at=$SECONDS
-  elif [[ -n "${_hugin_fail_cmd:-}" && "$_hugin_fail_cwd" == "$PWD" ]] && (( SECONDS - _hugin_fail_at <= 180 )); then
-    (muninn shell-observe --failed "$_hugin_fail_cmd" --fixed "$last_cmd" >/dev/null 2>&1 &)
-    _hugin_fail_cmd=""
+  local mode="${MUNINN_LEARN:-1}"
+  [[ "$mode" == "off" || "$mode" == "OFF" || "$mode" == "0" ]] && return
+  local hist_line hist_num last_cmd
+  hist_line=$(HISTTIMEFORMAT='' history 1)
+  hist_num=$(printf '%s' "$hist_line" | sed -n 's/^[ ]*\([0-9][0-9]*\).*/\1/p')
+  [[ -z "$hist_num" || "$hist_num" == "${_hugin_last_hist:-}" ]] && return
+  _hugin_last_hist="$hist_num"
+  last_cmd=$(printf '%s' "$hist_line" | sed 's/^[ ]*[0-9][0-9]*[ ]*//')
+  [[ -z "$last_cmd" ]] && return
+  if (( code != 0 && code != 130 )); then
+    if ! _hugin_is_diag "$last_cmd"; then
+      _hugin_fail_cmd="$last_cmd"
+      _hugin_fail_cwd="$PWD"
+      _hugin_fail_at=$SECONDS
+    fi
+  elif (( code == 0 )) && [[ -n "${_hugin_fail_cmd:-}" && "$_hugin_fail_cwd" == "$PWD" ]] && (( SECONDS - ${_hugin_fail_at:-0} <= 180 )); then
+    if ! _hugin_is_diag "$last_cmd" && [[ "$last_cmd" != "$_hugin_fail_cmd" ]]; then
+      (muninn shell-observe --failed "$_hugin_fail_cmd" --fixed "$last_cmd" >/dev/null 2>&1 &)
+      _hugin_fail_cmd=""
+    fi
   fi
 }
 PROMPT_COMMAND="_hugin_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
