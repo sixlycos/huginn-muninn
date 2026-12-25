@@ -280,6 +280,25 @@ impl Memory {
         Ok(())
     }
 
+    pub(crate) fn recall_command_for_eval(&self, prompt: &str) -> Option<String> {
+        let lower = prompt.to_lowercase();
+        learned::hits(self, false, false, Some(&lower))
+            .into_iter()
+            .find(|h| !h.note.text.is_empty())
+            .map(|h| h.note.text)
+    }
+
+    pub(crate) fn recall_auto_first_line_for_eval(&self, term: &str) -> Option<String> {
+        let lower = term.to_lowercase();
+        learned::hits(self, false, false, None)
+            .into_iter()
+            .find(|h| {
+                h.note.key.to_lowercase().contains(&lower)
+                    || h.note.text.to_lowercase().contains(&lower)
+            })
+            .map(|h| h.line())
+    }
+
     pub(crate) fn command(&self, name: &str, args: &[String]) -> Result<i32> {
         if args.first().is_some_and(|a| a == "-h" || a == "--help") {
             println!("{USAGE}");

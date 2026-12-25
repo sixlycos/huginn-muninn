@@ -1,15 +1,19 @@
 #![forbid(unsafe_code)]
 
 mod causal_cmd;
+pub mod cortex;
 mod diagnostic;
+pub mod eval_bench;
 mod handoff;
 mod hook;
+pub mod hugin_jit;
 mod impact;
 mod init;
 mod kernel;
 mod memory;
 mod replay;
 mod runner;
+pub mod shell_hook;
 mod status;
 mod trace_audit;
 mod verify;
@@ -60,10 +64,12 @@ USAGE:
   muninn <command> [options]
 
 CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + REPO IMPACT REPLAY):
+  muninn h [check|test|build|preview|ship] [--dry-run] Zero-config adaptive pipeline & cross-project memory runner
   muninn slice [TARGET] [--budget TOKENS] [--json]   5-layer causal slice (focal + types + callers + twins + verifiers)
   muninn verify [FILES...] [--fast|--mutate] [--json]   Verify affected work or probe one Node test with --mutate
   muninn contract [list|check|twin|invariant|export] Dual-layer declarative repo contracts & counterfactual immunity
   muninn impact [--commits N] [--html FILE.html]     Replay your repo's real commits to measure token & test savings
+  muninn eval [--baseline] [--json]                  Run 6-real-repo cross-project memory & pipeline scorecard
   muninn kernel [status|stop] [--json]               On-demand workspace micro-kernel (auto-exits to 0 MB after idle)
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
@@ -88,6 +94,7 @@ SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn auto try|enable|revoke SOURCE     Trial, approve or revoke one after-edit test
   muninn init                      Read-only repo & agent auto-sensing preview (modifies 0 files)
   muninn init [--claude|--codex|--codex-workflow|--antigravity|--project-rules]
+  muninn shell-init [zsh|bash]     Emit zero-overhead terminal hook for automatic fix learning
   muninn uninstall [--all|...]     Cleanly restore backups and remove explicit hooks
   muninn doctor                    Verify local Git, rules, legacy ~/.cm hints & environment health
 
@@ -364,6 +371,21 @@ fn run() -> Result<i32> {
     let rest = &args[1..];
 
     match sub {
+        "h" => {
+            if rest.first().is_some_and(|a| a == "shell-init") {
+                let sh = rest.get(1).map(String::as_str).unwrap_or("zsh");
+                print!("{}", shell_hook::render_shell_init_script(sh)?);
+                return Ok(0);
+            }
+            let dirty = collect_git_dirty_files(&ws_root);
+            hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, rest)
+        }
+        "shell-init" => {
+            let sh = rest.first().map(String::as_str).unwrap_or("zsh");
+            print!("{}", shell_hook::render_shell_init_script(sh)?);
+            Ok(0)
+        }
+        "shell-observe" => shell_hook::handle_shell_observe(&ws_root, &muninn_home, rest),
         "slice" => {
             let dirty = collect_git_dirty_files_including_deleted(&ws_root);
             causal_cmd::handle_slice(&ws_root, &cwd, git_repo.as_ref(), &dirty, rest)
@@ -377,6 +399,21 @@ fn run() -> Result<i32> {
             causal_cmd::handle_contract(&ws_root, &cwd, git_repo.as_ref(), &dirty, rest)
         }
         "impact" => impact::handle_impact(&ws_root, git_repo.as_ref(), rest),
+        "eval" => {
+            let as_json = rest.iter().any(|a| a == "--json");
+            let use_baseline = rest.iter().any(|a| a == "--baseline");
+            let sc = if use_baseline {
+                eval_bench::evaluate_engine(&eval_bench::LegacyV05Engine)?
+            } else {
+                eval_bench::evaluate_engine(&hugin_jit::RefactoredHuginMuninnEngine)?
+            };
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&sc)?);
+            } else {
+                println!("{}", eval_bench::format_scorecard_human(&sc));
+            }
+            Ok(0)
+        }
         "kernel" => causal_cmd::handle_kernel(&ws_root, git_repo.as_ref(), rest),
         "receipt" => {
             ensure!(
@@ -1004,6 +1041,54 @@ pub fn format_doctor_report(
         ));
     }
     lines.join("\n")
+}
+
+pub fn h_bin_main() -> ! {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "shell-init") {
+        let sh = args.get(1).map(String::as_str).unwrap_or("zsh");
+        match shell_hook::render_shell_init_script(sh) {
+            Ok(s) => {
+                print!("{s}");
+                process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("h error: {e:#}");
+                process::exit(2);
+            }
+        }
+    }
+    let wants_json = args.iter().any(|a| a == "--json");
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let git_repo = discover_git_repo(&cwd);
+    let ws_root = git_repo
+        .as_ref()
+        .map(|r| r.repo_top.clone())
+        .unwrap_or_else(|| cwd.clone());
+    let muninn_home = resolve_muninn_home();
+    let dirty = collect_git_dirty_files(&ws_root);
+
+    let code = match hugin_jit::handle_h_cli(&ws_root, &muninn_home, &dirty, &args) {
+        Ok(c) => c,
+        Err(err) => {
+            let msg = format!("{err:#}");
+            if wants_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": false,
+                        "exit_code": 2,
+                        "error": msg,
+                    }))
+                    .unwrap_or_else(|_| "{\"ok\":false,\"exit_code\":2}".to_string())
+                );
+            } else {
+                eprintln!("h error: {msg}");
+            }
+            2
+        }
+    };
+    process::exit(code)
 }
 
 pub fn cli_main() -> ! {

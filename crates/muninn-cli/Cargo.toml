@@ -14,6 +14,10 @@ path = "src/bin/muninn.rs"
 name = "cm"
 path = "src/bin/cm.rs"
 
+[[bin]]
+name = "h"
+path = "src/bin/h.rs"
+
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true

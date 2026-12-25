@@ -2,6 +2,7 @@
 
 pub mod autosense;
 pub mod causal;
+pub mod fingerprint;
 pub mod flow;
 pub mod graph;
 pub mod index_cache;

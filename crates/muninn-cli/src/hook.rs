@@ -551,6 +551,9 @@ pub fn handle_hook_command_full(
                         HarnessKind::Claude => {
                             if at_worktree_root && ev.error.is_none() {
                                 clear_shell_failure_on_success(&repo, &cmd);
+                                crate::shell_hook::resolve_pending_failure_on_success(
+                                    &repo, cm_home, &cmd,
+                                );
                             }
                         }
                         HarnessKind::Antigravity => {
@@ -593,6 +596,9 @@ pub fn handle_hook_command_full(
                                 }
                             } else if at_worktree_root && outcome.is_some() {
                                 clear_shell_failure_on_success(&repo, &cmd);
+                                crate::shell_hook::resolve_pending_failure_on_success(
+                                    &repo, cm_home, &cmd,
+                                );
                             }
                         }
                         HarnessKind::Codex => {}
@@ -968,8 +974,20 @@ pub fn handle_hook_command_full(
             if is_duplicate_shell_failure(&repo, &ev, &session_key, command, exit_code) {
                 return HookResponse::ok(format_post_tool_failure_context(ev.harness, None));
             }
+            if cwd == repo.repo_top {
+                crate::shell_hook::record_pending_failure(&repo, &cmd, err_text);
+            }
             let remembered = (cwd == repo.repo_top)
-                .then(|| memory::observe_shell(&repo, cm_home, &ev, &cmd))
+                .then(|| {
+                    memory::observe_shell(&repo, cm_home, &ev, &cmd).or_else(|| {
+                        crate::shell_hook::recall_cortex_hint(
+                            &repo.repo_top,
+                            cm_home,
+                            &cmd,
+                            err_text,
+                        )
+                    })
+                })
                 .flatten();
             let warning =
                 shell_failure_warning(&repo, &ev, &session_key, command, exit_code, err_text);
