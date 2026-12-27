@@ -11,6 +11,7 @@ fn run(pack: &str, args: &[&str]) -> Output {
     fs::write(tmp.path().join("input.json"), pack).unwrap();
     let out = Command::new(EXE)
         .current_dir(tmp.path())
+        .env("MUNINN_TEST_HOME", tmp.path())
         .env("MUNINN_HOME", &state)
         .env("MUNINN_CODEX", "off")
         .args(["replay", "input.json"])

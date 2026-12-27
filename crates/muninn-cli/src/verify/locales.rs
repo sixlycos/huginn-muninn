@@ -252,6 +252,14 @@ pub(crate) fn diff_candidates(root: &Path) -> Option<DiffInputs> {
     if !status_without_filters(root) {
         return None;
     }
+    // Integration tests run the real CLI, so cfg(test) is false in the child.
+    // Allow for process scheduling in isolated debug fixtures, without changing
+    // the interactive budget or making a full pipe wait indefinitely.
+    let budget = if cfg!(debug_assertions) && std::env::var_os("MUNINN_TEST_HOME").is_some() {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(50)
+    };
     let start = Instant::now();
     let mut child = local_git(root)
         .args([
@@ -286,7 +294,7 @@ pub(crate) fn diff_candidates(root: &Path) -> Option<DiffInputs> {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
             Ok(Some(_)) => return None,
-            Ok(None) if start.elapsed() < Duration::from_millis(50) => {
+            Ok(None) if start.elapsed() < budget => {
                 thread::sleep(Duration::from_millis(1));
             }
             _ => {

@@ -745,6 +745,10 @@ struct NodeProjectTests {
     standalone_entry: Option<String>,
 }
 
+/// Group checks, empty-suite detection and mutation replays consume TAP.
+/// Node 24 may otherwise select the human-readable spec reporter for pipes.
+pub const NODE_TEST_REPORTER: &str = "--test-reporter=tap";
+
 const NODE_TEST_CHAIN: &str = r#"
 const { spawn } = require('node:child_process');
 const runs = JSON.parse(process.argv[1]);
@@ -1938,6 +1942,9 @@ impl CausalWorkspaceGraph {
                 continue;
             };
             let mut args = suite.args.clone();
+            if program == "node" {
+                args.push(NODE_TEST_REPORTER.to_string());
+            }
             for setup in &suite.input_files {
                 inputs.extend(
                     self.collect_script_closure_files(ws_root, &format!("{prefix}{setup}")),

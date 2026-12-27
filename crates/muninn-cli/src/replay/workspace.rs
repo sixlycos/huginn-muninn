@@ -141,6 +141,9 @@ impl Workspace {
         input.rewind()?;
         let mut out = tempfile::tempfile_in(&self.home)?;
         let mut cmd = self.command(exe);
+        if std::env::var_os("MUNINN_TEST_HOME").is_some() {
+            cmd.env("MUNINN_TEST_HOME", &self.home);
+        }
         cmd.arg("codex-hook").stdin(input).stdout(out.try_clone()?);
         let start = Instant::now();
         let mut child = cmd

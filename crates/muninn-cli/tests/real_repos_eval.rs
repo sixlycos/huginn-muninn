@@ -686,6 +686,7 @@ test('heavy stdout > 192KB without pipe deadlock', () => {
   const chunk = 'X'.repeat(8192) + '\n';
   for (let i = 0; i < 28; i++) process.stdout.write(chunk);
   assert.equal(1 + 1, 2);
+  console.log('heavy-fixture-completed');
 });
 "#,
     )
@@ -724,10 +725,17 @@ test('heavy stdout > 192KB without pipe deadlock', () => {
         stage.env
     );
     let run_rep = execute_pipeline(&deep_repo, &sb.muninn_home, None, &spec, None);
+    // TAP and spec print different summaries. Require one actual execution
+    // of the fixture and enough captured output to exercise pipe draining.
+    let completions = run_rep
+        .output_log
+        .matches("heavy-fixture-completed")
+        .count();
     assert!(
-        run_rep.ok && run_rep.output_log.contains("# tests 1"),
-        ">192KB stdout test in `[id]` route must actually execute `# tests 1` without pipe deadlock: {}",
-        run_rep.output_log
+        run_rep.ok && !run_rep.any_timed_out && completions == 1 && run_rep.output_log.len() > 192 * 1024,
+        "expected one completed [id] test with >192 KiB of output, got {completions} completions, {} bytes, timed_out={}",
+        run_rep.output_log.len(),
+        run_rep.any_timed_out
     );
 
     // 4. `CortexStore::record_gene_rollback` must mask out `TRAIT_NON_TTY | TRAIT_MACOS` from `conflict_traits`

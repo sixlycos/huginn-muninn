@@ -42,6 +42,7 @@ pub(super) fn supported(v: &AffectedVerifier, test: &str) -> bool {
         args = rest;
         match arg.as_str() {
             "--test" if !direct => direct = true,
+            muninn_polyglot::causal::NODE_TEST_REPORTER => {}
             "--import"
                 if args
                     .first()
