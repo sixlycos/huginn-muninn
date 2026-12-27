@@ -743,7 +743,7 @@ if (!args.includes('run') && !process.env.CI) {
                 "sync:draft": "node scripts/sync-cms-drafts.mjs",
                 "verify": "python3 scripts/verify-repo.py",
                 "preview": "node scripts/preview-local.mjs",
-                "test": "python3 scripts/verify-repo.py && python3 -m unittest discover -s scripts -p 'test_*.py' && node --test --test-concurrency=1 scripts/test-pricing.mjs scripts/test-geo.mjs scripts/test-mp4-thumbnail.mjs scripts/test-whisper.mjs scripts/test-export.mjs"
+                "test": "python3 scripts/verify-repo.py && python3 -m unittest discover -s scripts -p \"test_*.py\" && node --test --test-concurrency=1 scripts/test-pricing.mjs scripts/test-geo.mjs scripts/test-mp4-thumbnail.mjs scripts/test-whisper.mjs scripts/test-export.mjs"
             }
         }))
         .unwrap(),
@@ -1923,12 +1923,21 @@ pub fn evaluate_engine(engine: &dyn EvalEngine) -> Result<EvalScorecard> {
             &touched,
         );
         let t_full = Instant::now();
-        let full_ok = Command::new(full_prog)
+        let full = Command::new(crate::verify::resolve_windows_cmd_program(full_prog))
             .args(&full_args)
             .current_dir(repo_dir)
-            .output()
-            .is_ok_and(|o| o.status.success());
+            .output();
         let full_ms = t_full.elapsed().as_secs_f64() * 1000.0;
+        let full_ok = full.is_ok_and(|o| {
+            // Some unittest versions exit successfully on empty discovery.
+            o.status.success()
+                && (repo_dir != &sb.polyglot_media_app
+                    || [&o.stdout, &o.stderr].iter().any(|stream| {
+                        String::from_utf8_lossy(stream)
+                            .lines()
+                            .any(|line| line.starts_with("Ran 1 test in "))
+                    }))
+        });
 
         let fast_out = engine.execute_intent(
             repo_dir,

@@ -30,8 +30,12 @@ impl Workspace {
         let home = tmp.path().join("home");
         fs::create_dir(&root)?;
         fs::create_dir(&home)?;
+        // The event cwd must match the hook's current_dir exactly. Resolve
+        // Unix temp symlinks without adding a Windows verbatim path prefix.
+        #[cfg(unix)]
+        let root = root.canonicalize()?;
         let this = Self {
-            root: root.canonicalize()?,
+            root,
             home: home.canonicalize()?,
             files: case.base.clone(),
             turn: 1,

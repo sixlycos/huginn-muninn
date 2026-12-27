@@ -197,10 +197,11 @@ fn phase5_silent_autopilot_catches_agent_omissions_across_claude_codex_and_antig
 
     let sb = build_six_repo_sandbox();
     let muninn_bin = env!("CARGO_BIN_EXE_muninn");
-    let repo_dir = sb
-        .esm_guard_suite
-        .canonicalize()
-        .unwrap_or_else(|_| sb.esm_guard_suite.clone());
+    // Match the hook's current_dir. Windows canonicalize adds a verbatim
+    // prefix that is absent from the process working directory.
+    let repo_dir = sb.esm_guard_suite.clone();
+    #[cfg(unix)]
+    let repo_dir = repo_dir.canonicalize().unwrap();
 
     // Initialize real Git history in `esm_guard_suite`
     let _ = fs::remove_dir_all(repo_dir.join(".git"));

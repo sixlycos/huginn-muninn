@@ -1647,7 +1647,7 @@ fn run_stage_process(
     let resolved_prog = resolve_project_binary(cwd, program);
     let augmented_path = build_augmented_path(cwd);
 
-    let mut cmd = Command::new(&resolved_prog);
+    let mut cmd = stage_command(cwd, &resolved_prog);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -1792,6 +1792,24 @@ fn drain_pipe_tracking_activity(
         }
     }
     kept
+}
+
+fn stage_command(cwd: &Path, program: &str) -> Command {
+    // Windows cannot launch a Node shebang directly. Preserve the Vitest
+    // stage's arguments, including an injected flag and the clean retry.
+    if cfg!(windows) && program == "./node_modules/.bin/vitest" {
+        let mut head = [0; 21];
+        if fs::File::open(cwd.join(program))
+            .and_then(|mut file| file.read_exact(&mut head))
+            .is_ok()
+            && (head.starts_with(b"#!/usr/bin/env node\n") || &head == b"#!/usr/bin/env node\r\n")
+        {
+            let mut cmd = Command::new("node");
+            cmd.arg(program);
+            return cmd;
+        }
+    }
+    Command::new(program)
 }
 
 fn resolve_project_binary(cwd: &Path, program: &str) -> String {

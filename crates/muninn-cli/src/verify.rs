@@ -841,7 +841,7 @@ pub fn read_saved_log(git_dir: &Path, log_id: &str, range: Option<&str>) -> Resu
     Ok(out.join("\n"))
 }
 
-fn resolve_windows_cmd_program(program: &str) -> String {
+pub(crate) fn resolve_windows_cmd_program(program: &str) -> String {
     #[cfg(windows)]
     {
         if !program.contains('/')

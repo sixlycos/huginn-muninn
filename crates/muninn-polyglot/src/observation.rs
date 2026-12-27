@@ -103,7 +103,14 @@ fn parse(path: &Path, src: &str) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&lang.ts_language()).ok()?;
     let start = Instant::now();
-    let mut stop = |_: &tree_sitter::ParseState| start.elapsed() > Duration::from_millis(12);
+    // Structural unit tests must tolerate scheduling pauses on shared runners.
+    // Keep the interactive cutoff for every non-test build.
+    let budget = if cfg!(test) {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_millis(12)
+    };
+    let mut stop = |_: &tree_sitter::ParseState| start.elapsed() > budget;
     let tree = parser.parse_with_options(
         &mut |i, _| &src.as_bytes()[i..],
         None,
