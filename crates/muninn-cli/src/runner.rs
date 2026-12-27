@@ -187,6 +187,48 @@ fn focused(out: &Report, err: &Report, exit: i32, limit: usize) -> Option<(Strin
     Some((compact(&stdout, share), compact(&stderr, limit - share)))
 }
 
+/// Only fixed CLI entry points are valid here. Pass the worktree separately
+/// so even a path with spaces never needs command-line quoting.
+pub(crate) enum BackgroundTask {
+    Kernel,
+    AutoDrain,
+}
+
+impl BackgroundTask {
+    pub(crate) fn spawn(self, worktree: &std::path::Path) -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let args = match self {
+            Self::Kernel => ["kernel", "--serve"],
+            Self::AutoDrain => ["auto", "--drain"],
+        };
+
+        #[cfg(windows)]
+        // Redirecting stdio alone can leave other copies of the parent's pipe
+        // handles open until the worker exits. Disable inheritance entirely.
+        let _worker = winsafe::CreateProcess(
+            Some(exe.to_str().context("invalid executable path")?),
+            Some(&format!("muninn {} {}", args[0], args[1])),
+            None,
+            None,
+            false,
+            winsafe::co::CREATE::NO_WINDOW,
+            &[],
+            Some(worktree.to_str().context("invalid worktree path")?),
+            &mut winsafe::STARTUPINFO::default(),
+        )?;
+
+        #[cfg(not(windows))]
+        Command::new(exe)
+            .current_dir(worktree)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        Ok(())
+    }
+}
+
 fn launch(
     program: impl AsRef<std::ffi::OsStr>,
     argv: &[String],

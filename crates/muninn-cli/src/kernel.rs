@@ -5,7 +5,6 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -347,32 +346,9 @@ pub fn query_or_spawn_kernel(
         }
     }
 
-    // Spawn detached on-demand micro-kernel with closed stdio so parent pipes NEVER hang!
-    let exe = env::current_exe().ok()?;
-    let idle_ms = configured_idle_ms();
-    let mut cmd = Command::new(exe);
-    cmd.args([
-        "kernel",
-        "--serve",
-        "--ws-root",
-        &ws_root.to_string_lossy(),
-        "--git-dir",
-        &repo.git_dir.to_string_lossy(),
-        "--idle-ms",
-        &idle_ms.to_string(),
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    cmd.spawn().ok()?;
+    // The server discovers the per-worktree Git directory from its cwd and
+    // reads the same idle setting from the inherited environment.
+    crate::runner::BackgroundTask::Kernel.spawn(ws_root).ok()?;
 
     // Because `serve_forever_until_idle` binds `TcpListener` and writes `kernel.json` immediately
     // BEFORE indexing, the endpoint appears in <20ms and the client waits cleanly on the single cold build!
