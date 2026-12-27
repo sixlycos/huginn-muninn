@@ -620,8 +620,11 @@ pub fn attach_runtime_file_auditors(
     let node_hook = audit_dir.join("preload.mjs");
     fs::write(&node_hook, NODE_PRELOAD_MJS.as_bytes()).ok()?;
 
-    let canon_ws = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-    cmd.env("MUNINN_AUDIT_WS_ROOT", &canon_ws);
+    // Let each runtime realpath both sides of its comparison. On Windows,
+    // Rust canonicalize adds a verbatim prefix that Python preserves only on
+    // the root, so ordinary open() paths would never match. Harvesting still
+    // checks every recorded file against the canonical workspace.
+    cmd.env("MUNINN_AUDIT_WS_ROOT", std::path::absolute(ws_root).ok()?);
     cmd.env("MUNINN_AUDIT_TRACE_DIR", &trace_dir);
 
     let sep = if cfg!(windows) { ";" } else { ":" };

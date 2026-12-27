@@ -1,38 +1,9 @@
 use super::activity::Outcome;
 use super::*;
+use crate::runner::BackgroundTask;
 
 fn disabled() -> bool {
     std::env::var("MUNINN_AUTO").is_ok_and(|s| s.eq_ignore_ascii_case("off"))
-}
-
-#[cfg(windows)]
-fn launch(repo: &GitRepoPaths) -> Result<()> {
-    // Redirecting stdio alone leaves the original hook pipes inherited on Windows.
-    let exe = std::env::current_exe()?;
-    let _worker = winsafe::CreateProcess(
-        Some(exe.to_str().context("invalid executable path")?),
-        Some("muninn auto --drain"),
-        None,
-        None,
-        false,
-        winsafe::co::CREATE::NO_WINDOW,
-        &[],
-        Some(repo.repo_top.to_str().context("invalid worktree path")?),
-        &mut winsafe::STARTUPINFO::default(),
-    )?;
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn launch(repo: &GitRepoPaths) -> Result<()> {
-    Command::new(std::env::current_exe()?)
-        .current_dir(&repo.repo_top)
-        .args(["auto", "--drain"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    Ok(())
 }
 
 // Filter by the approval list before opening any file mentioned in a Codex
@@ -130,7 +101,7 @@ pub(crate) fn after_edit(
         }
         Ok((handled, queued))
     })?;
-    if queued && launch(repo).is_err() {
+    if queued && BackgroundTask::AutoDrain.spawn(&repo.repo_top).is_err() {
         edit(&dir, |rules| {
             for rule in rules.values_mut().filter(|r| r.state == State::Queued) {
                 rule.receipt = None;

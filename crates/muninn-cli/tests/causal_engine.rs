@@ -34,7 +34,7 @@ fn init_git_repo(root: &Path) {
 fn micro_kernel_auto_spawns_without_hanging_pipes_accelerates_slice_and_auto_exits_on_idle() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
-    let repo = tmp.path().join("repo");
+    let repo = tmp.path().join("kernel 测试");
     fs::create_dir_all(repo.join("src")).unwrap();
     init_git_repo(&repo);
 
@@ -64,7 +64,7 @@ fn micro_kernel_auto_spawns_without_hanging_pipes_accelerates_slice_and_auto_exi
     let t0 = Instant::now();
     let out = Command::new(muninn_bin())
         .args(["slice", "compute_total", "--json"])
-        .current_dir(&repo)
+        .current_dir(repo.join("src"))
         .env("MUNINN_HOME", &home)
         .env("MUNINN_KERNEL_IDLE_MS", "350")
         .output()
@@ -111,9 +111,18 @@ fn micro_kernel_auto_spawns_without_hanging_pipes_accelerates_slice_and_auto_exi
         warm_json["active"], true,
         "kernel should be warm: {warm_json}"
     );
+    assert_eq!(warm_json["idle_timeout_ms"], 350);
 
-    // 3. Wait past the 350ms idle timeout -> kernel must self-terminate to 0 MB resident!
-    thread::sleep(Duration::from_millis(650));
+    // 3. Poll the endpoint file, not the server. A status RPC would reset the idle timer.
+    let endpoint = repo.join(".git/muninn/kernel.json");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while endpoint.exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !endpoint.exists(),
+        "idle kernel did not remove its endpoint"
+    );
     let k_cold = Command::new(muninn_bin())
         .args(["kernel", "status", "--json"])
         .current_dir(&repo)
@@ -676,6 +685,9 @@ fn python_and_node_dynamic_file_read_tracing_skips_unread_fixtures_and_catches_r
         fs::create_dir_all(repo.join("fixtures")).unwrap();
         init_git_repo(&repo);
 
+        // The checkout below must restore the exact bytes hashed on the first run,
+        // including when the host Git defaults to core.autocrlf=true.
+        fs::write(repo.join(".gitattributes"), "*.py text eol=lf\n").unwrap();
         fs::write(
             repo.join("pyproject.toml"),
             "[project]\nname = \"py_demo\"\n",
@@ -745,6 +757,16 @@ fn python_and_node_dynamic_file_read_tracing_skips_unread_fixtures_and_catches_r
         );
         let j1: Value = serde_json::from_slice(&r1.stdout).unwrap();
         assert_eq!(j1["executed_runs"], 1);
+        let footprints: Value = serde_json::from_slice(
+            &fs::read(repo.join(".git/muninn/dynamic-footprints.json")).unwrap(),
+        )
+        .unwrap();
+        let id = j1["outcomes"][0]["id"].as_str().unwrap();
+        let reads = footprints["entries"][id]["traced_files"]
+            .as_array()
+            .unwrap();
+        assert!(reads.iter().any(|p| p == "fixtures/rates.json"));
+        assert!(!reads.iter().any(|p| p == "fixtures/unread_banner.json"));
 
         // Static multi-line `import lazy_enterprise` inside an unexecuted `if is_ent:` branch
         // MUST appear in `muninn slice lazy_enterprise.py` AND bust Merkle cache when edited!
@@ -2036,6 +2058,19 @@ fn batches_1_2_3_agent_consumability_false_green_guards_and_honest_impact_contra
         .env("MUNINN_HOME", &home)
         .output()
         .unwrap();
+    // This check uses the real background server. Release the temporary worktree now.
+    let stopped = Command::new(muninn_bin())
+        .args(["kernel", "stop", "--json"])
+        .current_dir(&repo)
+        .env("MUNINN_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(stopped.status.success());
+    let stopped: Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(
+        stopped["stopped"], true,
+        "contract check must use a live kernel"
+    );
     assert_eq!(c_poison.status.code(), Some(1));
     let cpj: Value = serde_json::from_slice(&c_poison.stdout).unwrap();
     assert_eq!(cpj["ok"], false);

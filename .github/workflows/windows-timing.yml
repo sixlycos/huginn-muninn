@@ -1,0 +1,79 @@
+name: Windows causal engine timing
+on:
+  push:
+    branches: [ci/windows-kernel-timing]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: before
+          ref: 32de61e519054cb49e0540704bd9e08a03380048
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          path: after
+          persist-credentials: false
+      - name: Compile both revisions outside the timed runs
+        shell: pwsh
+        run: |
+          rustc --version
+          python --version
+          node --version
+          foreach ($dir in 'after', 'before') {
+            Push-Location $dir
+            cargo test --locked -p muninn-cli --test causal_engine --no-run
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            Pop-Location
+          }
+      - name: Compare the same nine tests with default kernel settings
+        shell: python
+        run: |
+          import os, re, statistics, subprocess, tempfile
+          from pathlib import Path
+
+          for program in ("python", "node"):
+              subprocess.run([program, "--version"], check=True)
+
+          slow = "batches_1_2_3_agent_consumability_false_green_guards_and_honest_impact_contracts"
+
+          def measure(folder, *filters):
+              with tempfile.TemporaryDirectory() as home:
+                  env = dict(os.environ, MUNINN_TEST_HOME=home, MUNINN_HOME=home)
+                  run = subprocess.run(
+                      ["cargo", "test", "--locked", "-p", "muninn-cli", "--test", "causal_engine", "--", *filters],
+                      cwd=folder, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                      encoding="utf-8", errors="replace", timeout=900,
+                  )
+              for line in run.stdout.splitlines():
+                  if re.fullmatch(r"test \w+ \.\.\. (ok|FAILED)", line) or "panicked at crates" in line:
+                      print(folder, line[:180], flush=True)
+              result = re.search(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; .*finished in ([\d.]+)s", run.stdout)
+              if not result:
+                  raise RuntimeError(f"{folder} did not report a complete suite")
+              passed, failed, elapsed = result.groups()
+              print(folder, filters or "full", result[0], flush=True)
+              return float(elapsed), int(passed), int(failed), run.returncode
+
+          # Keep the long test separate so parallel tests cannot mask its duration.
+          fixed = [measure("after", "--exact", slow) for _ in range(3)]
+          full = [measure("after") for _ in range(3)]
+          others = measure("before", "--skip", slow)
+          old = measure("before", "--exact", slow)
+          median = statistics.median(row[0] for row in fixed)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as out:
+              print("### Windows causal_engine (test time only)", file=out)
+              print(f"Before: isolated {old[0]}s. Other tests: {others[1]} passed, {others[2]} failed.", file=out)
+              print(f"After: isolated {[r[0] for r in fixed]}s, median {median}s.", file=out)
+              print(f"Full candidate suite: {[r[0] for r in full]}s.", file=out)
+              if not all(r[1:] == (9, 0, 0) for r in full) or not all(r[1:] == (1, 0, 0) for r in fixed):
+                  raise SystemExit("Candidate did not pass every test")
+              if old[1:] != (1, 0, 0) or others[1] + others[2] != 8:
+                  raise SystemExit("Incomplete baseline")
+              print(f"Isolated time saved: {old[0]-median:.2f}s ({old[0]/median:.1f}x).", file=out)
