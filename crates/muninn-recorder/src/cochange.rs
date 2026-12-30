@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,10 +12,39 @@ use serde::{Deserialize, Serialize};
 use crate::git_store::{read_head_and_branch, GitRepoPaths};
 use crate::ledger::{atomic_write_bytes, muninn_dir, DeliveredLedger};
 
+const COCHANGE_MAGIC: &[u8; 8] = b"MNCOHB02";
+const MAX_HOT_SECTION_BYTES: usize = 32 * 1024 * 1024;
 const COCHANGE_HISTORY_LIMIT: &str = "300";
 const MIN_CO_OCCURRENCES: u32 = 5;
 const MIN_RATIO_PERCENT: u32 = 60;
 const MAX_FILES_PER_COMMIT: usize = 30;
+
+#[derive(Serialize)]
+struct HotSectionRef<'a> {
+    head_oid: &'a str,
+    partners: &'a BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct HotSectionOwned {
+    head_oid: String,
+    partners: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ColdSection {
+    paths: Vec<String>,
+    file_commits: Vec<u32>,
+    pair_commits: Vec<(u32, u32, u32)>,
+}
+
+#[derive(Deserialize)]
+struct LegacyHotJson {
+    #[serde(default)]
+    head_oid: String,
+    #[serde(default)]
+    partners: BTreeMap<String, Vec<String>>,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CochangeCache {
@@ -102,15 +131,169 @@ impl CochangeCache {
         muninn_dir(repo).join("cochange.bin")
     }
 
+    /// Read ONLY the hot `(head_oid, partners)` header section of `cochange.bin` without touching
+    /// the multi-MB cold `pair_commits` tail, while transparently supporting legacy JSON files.
+    pub fn load_hot_section(
+        repo: &GitRepoPaths,
+    ) -> Option<(String, BTreeMap<String, Vec<String>>)> {
+        let mut file = File::open(Self::path(repo)).ok()?;
+        let mut header = [0u8; 16];
+        let mut read_len = 0usize;
+        while read_len < header.len() {
+            match file.read(&mut header[read_len..]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
+            }
+        }
+        if read_len == 0 {
+            return None;
+        }
+        if read_len == 16 && &header[..8] == COCHANGE_MAGIC {
+            let hot_len =
+                u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
+            if hot_len > MAX_HOT_SECTION_BYTES {
+                return None;
+            }
+            let hot_crc32 = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
+            let mut hot_bytes = vec![0u8; hot_len];
+            file.read_exact(&mut hot_bytes).ok()?;
+            if crc32fast::hash(&hot_bytes) != hot_crc32 {
+                return None;
+            }
+            let hot: HotSectionOwned = postcard::from_bytes(&hot_bytes).ok()?;
+            return Some((hot.head_oid, hot.partners));
+        }
+
+        // Legacy JSON fallback (`crates/muninn-cli/tests/codex.rs` or older ledgers)
+        let mut all = Vec::with_capacity(read_len + 256);
+        all.extend_from_slice(&header[..read_len]);
+        file.read_to_end(&mut all).ok()?;
+        let legacy: LegacyHotJson = serde_json::from_slice(&all).ok()?;
+        Some((legacy.head_oid, legacy.partners))
+    }
+
     pub fn load(repo: &GitRepoPaths) -> Option<Self> {
         let bytes = fs::read(Self::path(repo)).ok()?;
+        if bytes.len() >= 20 && &bytes[..8] == COCHANGE_MAGIC {
+            let hot_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            if hot_len > MAX_HOT_SECTION_BYTES {
+                return None;
+            }
+            let hot_crc32 = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+            let hot_end = 16usize.checked_add(hot_len)?;
+            let cold_hdr_end = hot_end.checked_add(4)?;
+            if bytes.len() < cold_hdr_end {
+                return None;
+            }
+            let hot_bytes = &bytes[16..hot_end];
+            if crc32fast::hash(hot_bytes) != hot_crc32 {
+                return None;
+            }
+            let cold_crc32 = u32::from_le_bytes([
+                bytes[hot_end],
+                bytes[hot_end + 1],
+                bytes[hot_end + 2],
+                bytes[hot_end + 3],
+            ]);
+            let cold_bytes = &bytes[cold_hdr_end..];
+            if crc32fast::hash(cold_bytes) != cold_crc32 {
+                return None;
+            }
+
+            let hot: HotSectionOwned = postcard::from_bytes(hot_bytes).ok()?;
+            let cold: ColdSection = postcard::from_bytes(cold_bytes).ok()?;
+            if cold.paths.len() != cold.file_commits.len() {
+                return None;
+            }
+
+            let mut file_commits = BTreeMap::new();
+            for (path, &cnt) in cold.paths.iter().zip(&cold.file_commits) {
+                if cnt > 0 {
+                    file_commits.insert(path.clone(), cnt);
+                }
+            }
+            let mut pair_commits = BTreeMap::new();
+            for &(ia, ib, co) in &cold.pair_commits {
+                let a = cold.paths.get(ia as usize)?;
+                let b = cold.paths.get(ib as usize)?;
+                pair_commits.insert(format!("{a}\0{b}"), co);
+            }
+            return Some(Self {
+                head_oid: hot.head_oid,
+                file_commits,
+                pair_commits,
+                partners: hot.partners,
+            });
+        }
+
+        // Legacy JSON fallback
         serde_json::from_slice(&bytes).ok()
     }
 
     pub fn save(&self, repo: &GitRepoPaths) {
-        if let Ok(bytes) = serde_json::to_vec(self) {
-            let _ = atomic_write_bytes(&Self::path(repo), &bytes);
+        let hot = HotSectionRef {
+            head_oid: &self.head_oid,
+            partners: &self.partners,
+        };
+        let Ok(hot_bytes) = postcard::to_allocvec(&hot) else {
+            return;
+        };
+        let Ok(hot_len_u32) = u32::try_from(hot_bytes.len()) else {
+            return;
+        };
+
+        let mut all_paths: BTreeSet<&str> = self.file_commits.keys().map(String::as_str).collect();
+        for pair_key in self.pair_commits.keys() {
+            if let Some((a, b)) = pair_key.split_once('\0') {
+                all_paths.insert(a);
+                all_paths.insert(b);
+            }
         }
+
+        let mut paths = Vec::with_capacity(all_paths.len());
+        let mut file_commits = Vec::with_capacity(all_paths.len());
+        let mut path_to_idx: BTreeMap<&str, u32> = BTreeMap::new();
+        for (idx, p) in all_paths.into_iter().enumerate() {
+            let Ok(idx_u32) = u32::try_from(idx) else {
+                return;
+            };
+            path_to_idx.insert(p, idx_u32);
+            paths.push(p.to_string());
+            file_commits.push(self.file_commits.get(p).copied().unwrap_or(0));
+        }
+
+        let mut pair_commits = Vec::with_capacity(self.pair_commits.len());
+        for (pair_key, &co) in &self.pair_commits {
+            if let Some((a, b)) = pair_key.split_once('\0') {
+                if let (Some(&ia), Some(&ib)) = (path_to_idx.get(a), path_to_idx.get(b)) {
+                    pair_commits.push((ia, ib, co));
+                }
+            }
+        }
+
+        let cold = ColdSection {
+            paths,
+            file_commits,
+            pair_commits,
+        };
+        let Ok(cold_bytes) = postcard::to_allocvec(&cold) else {
+            return;
+        };
+
+        let hot_crc32 = crc32fast::hash(&hot_bytes);
+        let cold_crc32 = crc32fast::hash(&cold_bytes);
+
+        let mut out = Vec::with_capacity(20 + hot_bytes.len() + cold_bytes.len());
+        out.extend_from_slice(COCHANGE_MAGIC);
+        out.extend_from_slice(&hot_len_u32.to_le_bytes());
+        out.extend_from_slice(&hot_crc32.to_le_bytes());
+        out.extend_from_slice(&hot_bytes);
+        out.extend_from_slice(&cold_crc32.to_le_bytes());
+        out.extend_from_slice(&cold_bytes);
+
+        let _ = atomic_write_bytes(&Self::path(repo), &out);
     }
 
     fn ingest_commits(&mut self, commits: &[Vec<String>]) {
@@ -375,6 +558,22 @@ pub fn naming_mapped_partners(repo: &GitRepoPaths, rel_path: &str) -> Vec<String
         .collect()
 }
 
+/// Fast hot-path reader that returns ONLY the derived `partners` table from `cochange.bin`.
+/// When `HEAD` is unchanged and `MNCOHB02` is present, reads only the 16-byte prefix + `hot_len`
+/// bytes without ever reading or deserializing the multi-MB `cold_bytes` tail.
+pub fn load_or_update_cochange_partners(repo: &GitRepoPaths) -> BTreeMap<String, Vec<String>> {
+    let (cur_head_opt, _) = read_head_and_branch(repo);
+    let Some(cur_head) = cur_head_opt else {
+        return BTreeMap::new();
+    };
+    if let Some((cached_head, partners)) = CochangeCache::load_hot_section(repo) {
+        if cached_head == cur_head {
+            return partners;
+        }
+    }
+    load_or_update_cochange(repo).partners
+}
+
 /// Record that `rel_path` was touched in `session_id` and return at most 1 concise co-change
 /// reminder line if a co-change or naming-mapped partner has not been touched in this session
 /// and has not already been reminded for this `(session_id, rel_path, partner)` pair.
@@ -383,7 +582,8 @@ pub fn cochange_reminder_for_edit(
     session_id: &str,
     rel_path: &str,
 ) -> Option<String> {
-    cochange_reminder_from_cache(repo, session_id, rel_path, &load_or_update_cochange(repo))
+    let partners = load_or_update_cochange_partners(repo);
+    cochange_reminder_with_partners(repo, session_id, rel_path, &partners)
 }
 
 pub fn cochange_reminder_from_cache(
@@ -392,9 +592,19 @@ pub fn cochange_reminder_from_cache(
     rel_path: &str,
     cache: &CochangeCache,
 ) -> Option<String> {
+    cochange_reminder_with_partners(repo, session_id, rel_path, &cache.partners)
+}
+
+fn cochange_reminder_with_partners(
+    repo: &GitRepoPaths,
+    session_id: &str,
+    rel_path: &str,
+    partners_map: &BTreeMap<String, Vec<String>>,
+) -> Option<String> {
     let norm = rel_path.replace('\\', "/");
     let now = Utc::now().timestamp();
     let mut delivered = DeliveredLedger::load(repo);
+    let mut dirty = false;
 
     let touched = delivered
         .session_touched
@@ -402,10 +612,11 @@ pub fn cochange_reminder_from_cache(
         .or_default();
     if !touched.iter().any(|p| p == &norm) {
         touched.push(norm.clone());
+        dirty = true;
     }
     let touched_set: BTreeSet<String> = touched.iter().cloned().collect();
 
-    let mut candidates: Vec<String> = cache.partners.get(&norm).cloned().unwrap_or_default();
+    let mut candidates: Vec<String> = partners_map.get(&norm).cloned().unwrap_or_default();
     for mapped in naming_mapped_partners(repo, &norm) {
         if !candidates.contains(&mapped) {
             candidates.push(mapped);
@@ -425,12 +636,15 @@ pub fn cochange_reminder_from_cache(
             continue;
         }
         delivered.cochange_reminded.insert(pair_key, now);
+        dirty = true;
         reminder = Some(format!(
             "Co-change: `{norm}` usually changes with `{partner}` (not touched in this session)."
         ));
         break;
     }
 
-    let _ = delivered.save(repo);
+    if dirty {
+        let _ = delivered.save(repo);
+    }
     reminder
 }

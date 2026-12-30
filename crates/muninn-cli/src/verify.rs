@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, LazyLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,10 +13,11 @@ use std::time::{Duration, Instant};
 use anyhow::{ensure, Context, Result};
 use chrono::Utc;
 use muninn_polyglot::causal::{
-    resolve_confined_workspace_file, AffectedVerifier, CausalWorkspaceGraph, VerifierKind,
+    current_epoch_nanos, file_stat_tuple, resolve_confined_workspace_file,
+    stat_tuple_proves_unchanged, AffectedVerifier, CausalWorkspaceGraph, VerifierKind,
 };
 use muninn_polyglot::graph::EditCallerGraph;
-use muninn_polyglot::languages::{parse_and_mask, BuiltinLang};
+use muninn_polyglot::languages::{is_ignored_workspace_dir, parse_and_mask, BuiltinLang};
 use muninn_polyglot::resolver::normalize_lexically;
 use muninn_protocol::{resolve_muninn_home, CallerBreak, DiagSeverity};
 use muninn_recorder::git_store::{read_head_and_branch, GitRepoPaths};
@@ -34,6 +36,7 @@ use crate::trace_audit::{
 };
 
 pub(crate) mod evidence;
+pub(crate) mod git_odb;
 pub(crate) mod locales;
 mod mutation;
 use evidence::{Evidence, Status};
@@ -43,6 +46,7 @@ const MAX_CACHED_PROOFS: usize = 128;
 const MAX_GREEN_TEMPLATES: usize = 512;
 const MAX_ANOMALY_LINES: usize = 45;
 const MAX_RAW_LOG_BYTES: usize = 512 * 1024;
+static VERIFY_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifyProofCache {
@@ -135,12 +139,26 @@ impl VerifyProofCache {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+            let seq = VERIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
             if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_err() {
-                let _ = fs::remove_file(&p);
-                let _ = fs::rename(&tmp, &p);
+                let _ = fs::remove_file(&tmp);
             }
         }
+    }
+
+    pub fn insert_proof(&mut self, verifier_id: String, entry: ProofEntry) {
+        if self.proofs.len() >= MAX_CACHED_PROOFS && !self.proofs.contains_key(&verifier_id) {
+            if let Some(oldest_key) = self
+                .proofs
+                .iter()
+                .min_by_key(|(_, e)| e.verified_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.proofs.remove(&oldest_key);
+            }
+        }
+        self.proofs.insert(verifier_id, entry);
     }
 }
 
@@ -171,15 +189,15 @@ impl GreenBaselineStore {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec(self) {
-            let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+            let seq = VERIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
             if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_err() {
-                let _ = fs::remove_file(&p);
-                let _ = fs::rename(&tmp, &p);
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
 
-    pub fn record_green_output(&mut self, verifier_id: &str, raw_output: &str) {
+    pub fn record_green_output(&mut self, verifier_id: &str, raw_output: &str) -> bool {
         let mut hashes = BTreeSet::new();
         for line in raw_output.lines() {
             let clean = strip_ansi(line).trim().to_string();
@@ -191,12 +209,19 @@ impl GreenBaselineStore {
                 break;
             }
         }
-        self.templates
-            .insert(verifier_id.to_string(), hashes.into_iter().collect());
+        let next: Vec<u64> = hashes.into_iter().collect();
+        if self.templates.get(verifier_id) == Some(&next) {
+            return false;
+        }
+        self.templates.insert(verifier_id.to_string(), next);
+        true
     }
 }
 
 pub fn strip_ansi(input: &str) -> String {
+    if memchr::memchr(0x1b, input.as_bytes()).is_none() {
+        return input.to_string();
+    }
     static ANSI_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\x1b\[[0-9;:]*[A-Za-z]").unwrap());
     ANSI_RE.replace_all(input, "").into_owned()
@@ -601,6 +626,23 @@ fn collect_confined_dir_files_recursive(
     out: &mut Vec<(String, PathBuf)>,
     total_seen: &mut usize,
 ) {
+    if let Some(cw) = canon_ws {
+        let Ok(canon_dir) = fs::canonicalize(dir) else {
+            return;
+        };
+        if !canon_dir.starts_with(cw) {
+            return;
+        }
+    }
+    collect_non_symlink_dir_files_inner(dir, rel_prefix, out, total_seen);
+}
+
+fn collect_non_symlink_dir_files_inner(
+    dir: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+    total_seen: &mut usize,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -612,51 +654,17 @@ fn collect_confined_dir_files_recursive(
             continue;
         }
         let fname = e.file_name().to_string_lossy().into_owned();
-        if matches!(
-            fname.as_str(),
-            ".git"
-                | "node_modules"
-                | "target"
-                | "dist"
-                | "build"
-                | ".next"
-                | ".nuxt"
-                | ".svelte-kit"
-                | ".turbo"
-                | ".wrangler"
-                | ".cloudflare"
-                | ".vercel"
-                | ".netlify"
-                | ".output"
-                | ".cache"
-                | ".pytest_cache"
-                | ".venv"
-                | "venv"
-                | "vendor"
-                | "__pycache__"
-                | ".cm"
-                | ".muninn"
-                | ".raven"
-                | ".orca"
-        ) {
+        if is_ignored_workspace_dir(&fname) {
             continue;
         }
         let ep = e.path();
-        if let Some(cw) = canon_ws {
-            let Ok(ce) = fs::canonicalize(&ep) else {
-                continue;
-            };
-            if !ce.starts_with(cw) {
-                continue;
-            }
-        }
         let sub_rel = if rel_prefix.is_empty() {
             fname
         } else {
             format!("{rel_prefix}/{fname}")
         };
         if ft.is_dir() {
-            collect_confined_dir_files_recursive(&ep, canon_ws, &sub_rel, out, total_seen);
+            collect_non_symlink_dir_files_inner(&ep, &sub_rel, out, total_seen);
         } else if ft.is_file() {
             *total_seen += 1;
             if out.len() < 2048 {
@@ -679,20 +687,286 @@ fn is_relevant_merkle_env_key(key: &str) -> bool {
             | "GOFLAGS"
             | "CGO_ENABLED"
             | "TZ"
-    ) || key.starts_with("MINGLI_")
-        || key.starts_with("NEXT_PUBLIC_")
+    ) || key.starts_with("NEXT_PUBLIC_")
         || key.starts_with("VITE_")
         || key.starts_with("FEATURE_")
         || key.starts_with("APP_ENV")
 }
 
-fn compute_cone_merkle(
+const MERKLE_STAT_MAGIC: [u8; 8] = *b"MUNMRK01";
+const MERKLE_STAT_VERSION: u32 = 1;
+const MERKLE_STAT_HEADER_LEN: usize = 16;
+const MAX_PERSISTED_MERKLE_STATS: usize = 16_384;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MerkleStatEntry {
+    mtime_nanos: u64,
+    ctime_nanos: u64,
+    ino: u64,
+    size: u64,
+    digest: [u8; 32],
+}
+
+struct ConeMerkleContext<'a> {
+    ws_root: &'a Path,
+    canon_ws: Option<PathBuf>,
+    env_bytes: Vec<u8>,
+    cfg_bytes: Vec<u8>,
+    now_ns: u64,
+    persisted: HashMap<String, MerkleStatEntry>,
+    persisted_dirty: bool,
+    session_files: HashMap<String, Option<[u8; 32]>>,
+    session_dirs: HashMap<String, Vec<u8>>,
+}
+
+impl<'a> ConeMerkleContext<'a> {
+    fn new(ws_root: &'a Path, git_dir: Option<&Path>, canon_ws: Option<PathBuf>) -> Self {
+        let mut env_bytes = Vec::new();
+        let mut env_pairs: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| is_relevant_merkle_env_key(k))
+            .collect();
+        env_pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in env_pairs {
+            env_bytes.extend_from_slice(b"\0env:");
+            env_bytes.extend_from_slice(k.as_bytes());
+            env_bytes.extend_from_slice(b"=");
+            env_bytes.extend_from_slice(blake3::hash(v.as_bytes()).as_bytes());
+        }
+
+        let mut cfg_bytes = Vec::new();
+        for cfg_rel in [
+            ".muninn/contracts.toml",
+            ".muninn/rules.toml",
+            ".cm/rules.toml",
+        ] {
+            if let Ok(bytes) = fs::read(ws_root.join(cfg_rel)) {
+                cfg_bytes.extend_from_slice(b"\0cfg:");
+                cfg_bytes.extend_from_slice(cfg_rel.as_bytes());
+                cfg_bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+            }
+        }
+
+        let persisted = git_dir.and_then(Self::load_persisted).unwrap_or_default();
+
+        Self {
+            ws_root,
+            canon_ws,
+            env_bytes,
+            cfg_bytes,
+            now_ns: current_epoch_nanos(),
+            persisted,
+            persisted_dirty: false,
+            session_files: HashMap::new(),
+            session_dirs: HashMap::new(),
+        }
+    }
+
+    fn cache_path(git_dir: &Path) -> PathBuf {
+        git_dir.join("muninn").join("merkle-stat.bin")
+    }
+
+    fn load_persisted(git_dir: &Path) -> Option<HashMap<String, MerkleStatEntry>> {
+        let raw = fs::read(Self::cache_path(git_dir)).ok()?;
+        if raw.len() < MERKLE_STAT_HEADER_LEN || raw[0..8] != MERKLE_STAT_MAGIC {
+            return None;
+        }
+        let ver = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if ver != MERKLE_STAT_VERSION {
+            return None;
+        }
+        let expected_crc = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+        let body = &raw[MERKLE_STAT_HEADER_LEN..];
+        if crc32fast::hash(body) != expected_crc {
+            return None;
+        }
+        postcard::from_bytes::<HashMap<String, MerkleStatEntry>>(body).ok()
+    }
+
+    fn save_if_dirty(&mut self, git_dir: Option<&Path>) {
+        if !self.persisted_dirty {
+            return;
+        }
+        let Some(gdir) = git_dir else {
+            return;
+        };
+        if self.persisted.len() > MAX_PERSISTED_MERKLE_STATS {
+            self.persisted
+                .retain(|rel, _| self.session_files.contains_key(rel));
+        }
+        let Ok(body) = postcard::to_stdvec(&self.persisted) else {
+            return;
+        };
+        let crc = crc32fast::hash(&body);
+        let mut out = Vec::with_capacity(MERKLE_STAT_HEADER_LEN + body.len());
+        out.extend_from_slice(&MERKLE_STAT_MAGIC);
+        out.extend_from_slice(&MERKLE_STAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&body);
+
+        let p = Self::cache_path(gdir);
+        if let Some(parent) = p.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let seq = VERIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        if fs::write(&tmp, out).is_ok() && fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&p);
+            let _ = fs::rename(&tmp, &p);
+        }
+        self.persisted_dirty = false;
+    }
+
+    fn invalidate_after_subprocess_run(&mut self) {
+        self.session_files.clear();
+        self.session_dirs.clear();
+        self.now_ns = current_epoch_nanos();
+    }
+
+    fn file_digest(&mut self, rel: &str) -> Option<[u8; 32]> {
+        if let Some(&cached) = self.session_files.get(rel) {
+            return cached;
+        }
+        let full = self.ws_root.join(rel);
+        let Ok(meta) = fs::metadata(&full) else {
+            if self.persisted.remove(rel).is_some() {
+                self.persisted_dirty = true;
+            }
+            self.session_files.insert(rel.to_string(), None);
+            return None;
+        };
+        if !meta.is_file() {
+            if self.persisted.remove(rel).is_some() {
+                self.persisted_dirty = true;
+            }
+            self.session_files.insert(rel.to_string(), None);
+            return None;
+        }
+        let (mtime_ns, ctime_ns, ino, size) = file_stat_tuple(&meta);
+        if let Some(prev) = self.persisted.get(rel) {
+            if stat_tuple_proves_unchanged(
+                prev.mtime_nanos,
+                prev.ctime_nanos,
+                prev.ino,
+                prev.size,
+                mtime_ns,
+                ctime_ns,
+                ino,
+                size,
+                self.now_ns,
+            ) {
+                let d = prev.digest;
+                self.session_files.insert(rel.to_string(), Some(d));
+                return Some(d);
+            }
+        }
+        match fs::read(&full) {
+            Ok(bytes) => {
+                let digest = *blake3::hash(&bytes).as_bytes();
+                self.persisted.insert(
+                    rel.to_string(),
+                    MerkleStatEntry {
+                        mtime_nanos: mtime_ns,
+                        ctime_nanos: ctime_ns,
+                        ino,
+                        size,
+                        digest,
+                    },
+                );
+                self.persisted_dirty = true;
+                self.session_files.insert(rel.to_string(), Some(digest));
+                Some(digest)
+            }
+            Err(_) => {
+                if self.persisted.remove(rel).is_some() {
+                    self.persisted_dirty = true;
+                }
+                self.session_files.insert(rel.to_string(), None);
+                None
+            }
+        }
+    }
+
+    fn dir_merkle_payload(&mut self, dir_rel: &str) -> Vec<u8> {
+        if let Some(cached) = self.session_dirs.get(dir_rel) {
+            return cached.clone();
+        }
+        let mut buf = Vec::new();
+        let dir_full = self.ws_root.join(dir_rel);
+        if dir_full.is_dir() {
+            let mut entries = Vec::new();
+            let mut total_seen = 0usize;
+            collect_confined_dir_files_recursive(
+                &dir_full,
+                self.canon_ws.as_deref(),
+                "",
+                &mut entries,
+                &mut total_seen,
+            );
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            buf.extend_from_slice(&total_seen.to_le_bytes());
+            for (fname, _) in entries {
+                buf.extend_from_slice(b"\0dentry:");
+                buf.extend_from_slice(fname.as_bytes());
+                let ws_rel = if dir_rel.is_empty() || dir_rel == "." {
+                    fname
+                } else {
+                    format!("{}/{fname}", dir_rel.trim_end_matches('/'))
+                };
+                if let Some(digest) = self.file_digest(&ws_rel) {
+                    buf.extend_from_slice(&digest);
+                }
+            }
+        } else {
+            buf.extend_from_slice(b"<missing-dir>");
+        }
+        self.session_dirs.insert(dir_rel.to_string(), buf.clone());
+        buf
+    }
+
+    fn compute(&mut self, verifier: &AffectedVerifier, override_cone: Option<&[String]>) -> String {
+        let mut hasher = blake3::Hasher::new();
+        // Older green records did not distinguish empty suites from real passes.
+        hasher.update(b"verify-evidence-v2\0");
+        hasher.update(verifier.id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(verifier.program.as_bytes());
+        for a in &verifier.args {
+            hasher.update(b"\0");
+            hasher.update(a.as_bytes());
+        }
+        hasher.update(&self.env_bytes);
+        hasher.update(&self.cfg_bytes);
+        let files = override_cone.unwrap_or(&verifier.cone_files);
+        for rel in files {
+            if let Some(dir_rel) = rel.strip_prefix("dir:") {
+                hasher.update(b"\0dir:");
+                hasher.update(dir_rel.as_bytes());
+                let dir_payload = self.dir_merkle_payload(dir_rel);
+                hasher.update(&dir_payload);
+                continue;
+            }
+            hasher.update(b"\0file:");
+            hasher.update(rel.as_bytes());
+            match self.file_digest(rel) {
+                Some(digest) => {
+                    hasher.update(&digest);
+                }
+                None => {
+                    hasher.update(b"<missing>");
+                }
+            }
+        }
+        hasher.finalize().to_hex().as_str()[..16].to_string()
+    }
+}
+
+#[cfg(test)]
+fn compute_cone_merkle_uncached_reference(
     ws_root: &Path,
     verifier: &AffectedVerifier,
     override_cone: Option<&[String]>,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    // Older green records did not distinguish empty suites from real passes.
     hasher.update(b"verify-evidence-v2\0");
     hasher.update(verifier.id.as_bytes());
     hasher.update(b"\0");
@@ -701,7 +975,6 @@ fn compute_cone_merkle(
         hasher.update(b"\0");
         hasher.update(a.as_bytes());
     }
-    // Mix deterministic build/feature environment digests (never storing raw secret values)
     let mut env_pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| is_relevant_merkle_env_key(k))
         .collect();
@@ -780,25 +1053,44 @@ fn utf8_safe_prefix(s: &str, max_bytes: usize) -> &str {
 }
 
 fn save_raw_failure_log(git_dir: &Path, verifier_id: &str, raw_output: &str) -> Option<String> {
+    save_raw_failure_log_at(
+        git_dir,
+        verifier_id,
+        raw_output,
+        Utc::now().timestamp_millis(),
+    )
+}
+
+fn save_raw_failure_log_at(
+    git_dir: &Path,
+    verifier_id: &str,
+    raw_output: &str,
+    timestamp_ms: i64,
+) -> Option<String> {
     let logs_dir = git_dir.join("muninn").join("logs");
     fs::create_dir_all(&logs_dir).ok()?;
-    let id = format!(
-        "{}-{}",
-        Utc::now().timestamp_millis() % 1_000_000,
-        &blake3::hash(verifier_id.as_bytes()).to_hex().as_str()[..6]
-    );
+    let ts = timestamp_ms.max(0) as u64;
+    let digest = blake3::hash(verifier_id.as_bytes()).to_hex();
+    let safe_id = &digest.as_str()[..6];
+    let id = format!("{ts:013}-{safe_id}");
     let redacted = redact_secrets(raw_output);
     let capped = utf8_safe_prefix(&redacted, MAX_RAW_LOG_BYTES);
     fs::write(logs_dir.join(format!("{id}.log")), capped.as_bytes()).ok()?;
 
-    // Prune ring buffer to latest 8 logs
+    // Prune ring buffer to latest 8 logs (13-digit zero-padded timestamps make lexical == chronological)
     if let Ok(rd) = fs::read_dir(&logs_dir) {
         let mut entries: Vec<PathBuf> = rd
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "log"))
             .collect();
-        entries.sort();
+        entries.sort_by_key(|p| {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            (name.len(), name)
+        });
         while entries.len() > 8 {
             let old = entries.remove(0);
             let _ = fs::remove_file(old);
@@ -1019,33 +1311,41 @@ fn run_bounded(
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
 
-    thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = (&mut stdout_pipe)
-            .take(2 * 1024 * 1024)
-            .read_to_end(&mut buf);
-        let _ = out_tx.send(buf);
-        // Drain remaining bytes to EOF in background so chatty >2 MiB tests never receive SIGPIPE!
-        let _ = io::copy(&mut stdout_pipe, &mut io::sink());
-    });
+    {
+        let wake = wake_tx.clone();
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut stdout_pipe)
+                .take(2 * 1024 * 1024)
+                .read_to_end(&mut buf);
+            let _ = out_tx.send(buf);
+            let _ = wake.send(());
+            // Drain remaining bytes to EOF in background so chatty >2 MiB tests never receive SIGPIPE!
+            let _ = io::copy(&mut stdout_pipe, &mut io::sink());
+        });
+    }
     thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = (&mut stderr_pipe)
             .take(2 * 1024 * 1024)
             .read_to_end(&mut buf);
         let _ = err_tx.send(buf);
+        let _ = wake_tx.send(());
         let _ = io::copy(&mut stderr_pipe, &mut io::sink());
     });
 
     let child_pid = child.id();
     let deadline = Duration::from_millis(timeout_ms);
     let mut timed_out = false;
+    let mut poll_ms = 1u64;
     let exit_code = loop {
         if let Some(status) = child.try_wait()? {
             break status.code().unwrap_or(1);
         }
-        if start.elapsed() >= deadline {
+        let elapsed = start.elapsed();
+        if elapsed >= deadline {
             timed_out = true;
             #[cfg(unix)]
             {
@@ -1061,7 +1361,13 @@ fn run_bounded(
             let _ = child.wait();
             break 124;
         }
-        thread::sleep(Duration::from_millis(15));
+        let rem = deadline.saturating_sub(elapsed);
+        let wait_dur = Duration::from_millis(poll_ms).min(rem);
+        if wake_rx.recv_timeout(wait_dur).is_ok() {
+            poll_ms = 1;
+        } else {
+            poll_ms = (poll_ms * 2).min(15);
+        }
     };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
@@ -1137,6 +1443,13 @@ pub fn normalize_cli_path_to_ws_rel(cwd: &Path, ws_root: &Path, raw: &str) -> St
 
 pub fn git_show_head_file(ws_root: &Path, rel_path: &str) -> Option<String> {
     let clean = rel_path.trim_start_matches("./");
+    match git_odb::lookup_head_blob_bytes(ws_root, clean, 16 * 1024 * 1024) {
+        git_odb::OdbHeadLookup::Found((_, bytes)) => {
+            return std::str::from_utf8(&bytes).ok().map(str::to_string);
+        }
+        git_odb::OdbHeadLookup::NotInHead => return None,
+        git_odb::OdbHeadLookup::UnsupportedFallback => {}
+    }
     let out = Command::new("git")
         .args([
             "-C",
@@ -1154,6 +1467,11 @@ pub fn git_show_head_file(ws_root: &Path, rel_path: &str) -> Option<String> {
 
 fn git_file_existed_in_head(ws_root: &Path, rel_path: &str) -> bool {
     let clean = rel_path.trim_start_matches("./");
+    match git_odb::lookup_head_entry_exists(ws_root, clean) {
+        git_odb::OdbHeadLookup::Found(exists) => return exists,
+        git_odb::OdbHeadLookup::NotInHead => return false,
+        git_odb::OdbHeadLookup::UnsupportedFallback => {}
+    }
     Command::new("git")
         .args([
             "-C",
@@ -1570,13 +1888,14 @@ pub fn execute_verify(
     // Resolve per-file provenance before execution, using the *previous* traces.
     evidence.project_gaps = graph.node_gaps_for_cone(ws_root, &cone);
     let no_links = BTreeSet::new();
+    let link_index = evidence::VerifierLinkIndex::build(graph, &verifiers);
     for path in &inspected {
         let traced = dynamic_footprints.seeds_for_dynamic_inputs(std::slice::from_ref(path));
-        evidence.link(
+        evidence.link_indexed(
             graph,
             path,
             traced,
-            &verifiers,
+            &link_index,
             declared_links.get(path).unwrap_or(&no_links),
         );
     }
@@ -1627,6 +1946,8 @@ pub fn execute_verify(
     let mut baselines = repo
         .map(|r| GreenBaselineStore::load_shared(&r.common_git_dir, &r.git_dir))
         .unwrap_or_default();
+    let mut proof_cache_dirty = false;
+    let mut baselines_dirty = false;
 
     let eff_timeout = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
 
@@ -1641,6 +1962,11 @@ pub fn execute_verify(
         syntax_valid && learning_scope_matches && !has_blocking_contract && caller_breaks.is_empty()
     });
 
+    let mut merkle_ctx = ConeMerkleContext::new(
+        ws_root,
+        repo.map(|r| r.git_dir.as_path()),
+        canon_ws_opt.clone(),
+    );
     let mut diagnostic =
         mutate.then(|| mutation::Plan::select(&verifiers, &evidence.requested_tests));
     let mut stopped_groups = BTreeSet::new();
@@ -1664,7 +1990,7 @@ pub fn execute_verify(
             continue;
         }
         let refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
-        let merkle = compute_cone_merkle(ws_root, v, refined.as_deref());
+        let merkle = merkle_ctx.compute(v, refined.as_deref());
 
         // A database is mutable even if the source tree and connection string are unchanged.
         let stateful = v.id.contains(".integration.test.")
@@ -1698,6 +2024,7 @@ pub fn execute_verify(
         executed_runs += 1;
         let (exit_code, run_ms, raw_output, traced_reads) =
             run_isolated_verifier_process(ws_root, v, eff_timeout)?;
+        merkle_ctx.invalidate_after_subprocess_run();
         if let Some(plan) = diagnostic.as_mut() {
             plan.baseline(v, exit_code, &raw_output, &traced_reads);
         }
@@ -1709,7 +2036,9 @@ pub fn execute_verify(
             }
         }
         if let Some(reason) = missing {
-            proof_cache.proofs.remove(&v.id);
+            if proof_cache.proofs.remove(&v.id).is_some() {
+                proof_cache_dirty = true;
+            }
             if reason.starts_with("[spawn-error]")
                 || reason.starts_with("[timeout]")
                 || evidence.requested_tests.is_empty()
@@ -1775,17 +2104,12 @@ pub fn execute_verify(
                 footprints_dirty = true;
             }
             let post_refined = dynamic_footprints.refined_cone_files(ws_root, v, graph);
-            let post_merkle = compute_cone_merkle(ws_root, v, post_refined.as_deref());
-            baselines.record_green_output(&v.id, &raw_output);
-            if proof_cache.proofs.len() >= MAX_CACHED_PROOFS
-                && !proof_cache.proofs.contains_key(&v.id)
-            {
-                if let Some(first_key) = proof_cache.proofs.keys().next().cloned() {
-                    proof_cache.proofs.remove(&first_key);
-                }
+            let post_merkle = merkle_ctx.compute(v, post_refined.as_deref());
+            if baselines.record_green_output(&v.id, &raw_output) {
+                baselines_dirty = true;
             }
             if !stateful {
-                proof_cache.proofs.insert(
+                proof_cache.insert_proof(
                     v.id.clone(),
                     ProofEntry {
                         merkle_hex: post_merkle.clone(),
@@ -1793,6 +2117,7 @@ pub fn execute_verify(
                         elapsed_ms: run_ms,
                     },
                 );
+                proof_cache_dirty = true;
             }
             outcomes.push(VerifierOutcome {
                 id: v.id.clone(),
@@ -1812,7 +2137,9 @@ pub fn execute_verify(
             all_verifiers_ok = false;
             sync_signals_ledger_for_outcome(repo, v, false, exit_code);
             // Evict any stale green proof for this verifier immediately on failure!
-            proof_cache.proofs.remove(&v.id);
+            if proof_cache.proofs.remove(&v.id).is_some() {
+                proof_cache_dirty = true;
+            }
             let green_hashes = baselines.templates.get(&v.id).map(Vec::as_slice);
             let anomalies = extract_differential_anomalies(&raw_output, green_hashes);
             let frame = locate_first_workspace_frame_with_cwd(ws_root, &v.cwd_rel, &anomalies)
@@ -1847,12 +2174,19 @@ pub fn execute_verify(
         }
     }
 
-    if let Some(r) = repo {
-        let _guard = acquire_state_lock(&r.common_git_dir, 2_500);
-        proof_cache.save(&r.common_git_dir);
-        baselines.save(&r.common_git_dir);
-        if footprints_dirty {
-            dynamic_footprints.save(&r.common_git_dir);
+    merkle_ctx.save_if_dirty(repo.map(|r| r.git_dir.as_path()));
+    if proof_cache_dirty || baselines_dirty || footprints_dirty {
+        if let Some(r) = repo {
+            let _guard = acquire_state_lock(&r.common_git_dir, 2_500);
+            if proof_cache_dirty {
+                proof_cache.save(&r.common_git_dir);
+            }
+            if baselines_dirty {
+                baselines.save(&r.common_git_dir);
+            }
+            if footprints_dirty {
+                dynamic_footprints.save(&r.common_git_dir);
+            }
         }
     }
 
@@ -2102,5 +2436,143 @@ mod tests {
         let py_frame = locate_first_workspace_frame(dir.path(), &py_lines).expect("python frame");
         assert_eq!(py_frame.file, "services/billing.py");
         assert_eq!(py_frame.line, 3);
+    }
+
+    #[test]
+    fn proof_cache_evicts_oldest_verified_at_ms_instead_of_alphabetical_first_key() {
+        let mut cache = VerifyProofCache::default();
+        // Insert alphabetically first key `"aaa"` as the NEWEST proof
+        cache.insert_proof(
+            "aaa".to_string(),
+            ProofEntry {
+                merkle_hex: "m-newest".to_string(),
+                verified_at_ms: 9_000_000,
+                elapsed_ms: 10,
+            },
+        );
+        // Insert `"zzz"` as the OLDEST proof (`verified_at_ms = 1_000`)
+        cache.insert_proof(
+            "zzz".to_string(),
+            ProofEntry {
+                merkle_hex: "m-oldest".to_string(),
+                verified_at_ms: 1_000,
+                elapsed_ms: 10,
+            },
+        );
+        for i in 0..(MAX_CACHED_PROOFS - 2) {
+            cache.insert_proof(
+                format!("mid-{i:04}"),
+                ProofEntry {
+                    merkle_hex: "m".to_string(),
+                    verified_at_ms: 50_000 + i as i64,
+                    elapsed_ms: 5,
+                },
+            );
+        }
+        assert_eq!(cache.proofs.len(), MAX_CACHED_PROOFS);
+
+        // Inserting one more key must evict `"zzz"` (oldest timestamp), NOT `"aaa"` (alphabetically first)!
+        cache.insert_proof(
+            "incoming".to_string(),
+            ProofEntry {
+                merkle_hex: "m-in".to_string(),
+                verified_at_ms: 9_500_000,
+                elapsed_ms: 5,
+            },
+        );
+        assert_eq!(cache.proofs.len(), MAX_CACHED_PROOFS);
+        assert!(
+            cache.proofs.contains_key("aaa"),
+            "newest alphabetically-first entry `aaa` must survive eviction"
+        );
+        assert!(
+            !cache.proofs.contains_key("zzz"),
+            "oldest entry `zzz` must be evicted"
+        );
+    }
+
+    #[test]
+    fn save_raw_failure_log_preserves_newest_log_across_16_minute_millisecond_wraparound() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let git_dir = dir.path();
+
+        // Simulate 8 older logs just before a `% 1_000_000` wraparound boundary (e.g. ...999_991..=999_998)
+        let base_ts = 1_700_000_999_990i64;
+        for i in 1..=8 {
+            let id = save_raw_failure_log_at(git_dir, "suite", &format!("old-{i}"), base_ts + i)
+                .unwrap();
+            assert_eq!(id.split('-').next().unwrap().len(), 13);
+        }
+
+        // Now record the 9th (newest!) log right AFTER crossing the `...1_000_000` boundary!
+        // Under the old `% 1_000_000` scheme this got prefix `5-...` and immediately deleted itself!
+        let newest_ts = 1_700_001_000_005i64;
+        let newest_id =
+            save_raw_failure_log_at(git_dir, "suite", "newest-failure-payload", newest_ts).unwrap();
+        let loaded = read_saved_log(git_dir, &newest_id, None).unwrap();
+        assert!(
+            loaded.contains("newest-failure-payload"),
+            "newest log across 1_000_000ms boundary must never self-delete: {loaded}"
+        );
+    }
+
+    #[test]
+    fn stat_cached_cone_merkle_is_bit_for_bit_identical_to_uncached_across_same_length_mtime_resets(
+    ) {
+        use std::fs::{File, FileTimes};
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git_dir = root.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("migrations")).unwrap();
+        fs::create_dir_all(root.join(".muninn")).unwrap();
+        fs::write(root.join(".muninn/contracts.toml"), "").unwrap();
+        fs::write(root.join("src/a.ts"), "export const a = 111;\n").unwrap();
+        fs::write(root.join("migrations/01.sql"), "SELECT 1;\n").unwrap();
+
+        let v = AffectedVerifier {
+            id: "node.node_test:.:tests/a.test.ts".to_string(),
+            kind: VerifierKind::NodeTestFiles,
+            cwd_rel: ".".to_string(),
+            program: "node".to_string(),
+            args: vec!["--test".to_string(), "tests/a.test.ts".to_string()],
+            reason: "test".to_string(),
+            cone_files: vec![
+                "src/a.ts".to_string(),
+                "dir:migrations".to_string(),
+                "src/missing.ts".to_string(),
+            ],
+        };
+
+        let canon = fs::canonicalize(root).ok();
+        let mut ctx1 = ConeMerkleContext::new(root, Some(&git_dir), canon.clone());
+        let d1 = ctx1.compute(&v, None);
+        let ref1 = compute_cone_merkle_uncached_reference(root, &v, None);
+        assert_eq!(d1, ref1);
+        ctx1.save_if_dirty(Some(&git_dir));
+
+        // Warm session reload from `merkle-stat.bin`
+        let mut ctx2 = ConeMerkleContext::new(root, Some(&git_dir), canon.clone());
+        assert_eq!(ctx2.compute(&v, None), ref1);
+
+        // Same-length overwrite with `mtime` rolled back (kernel advances `ctime`) -> must invalidate!
+        let old_mtime = fs::metadata(root.join("src/a.ts"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        fs::write(root.join("src/a.ts"), "export const a = 222;\n").unwrap();
+        File::options()
+            .write(true)
+            .open(root.join("src/a.ts"))
+            .unwrap()
+            .set_times(FileTimes::new().set_modified(old_mtime))
+            .unwrap();
+
+        let mut ctx3 = ConeMerkleContext::new(root, Some(&git_dir), canon);
+        let d3 = ctx3.compute(&v, None);
+        let ref3 = compute_cone_merkle_uncached_reference(root, &v, None);
+        assert_ne!(ref1, ref3);
+        assert_eq!(d3, ref3);
     }
 }

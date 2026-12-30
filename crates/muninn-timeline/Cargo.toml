@@ -8,9 +8,14 @@ license.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 chrono.workspace = true
+flate2.workspace = true
+globset.workspace = true
+memchr.workspace = true
 muninn-protocol = { path = "../muninn-protocol" }
+muninn-recorder = { path = "../muninn-recorder" }
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

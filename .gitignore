@@ -1,4 +1,5 @@
 # Local private memory, personal policies, and denylists (NEVER commit)
+.codegraph/
 .privacy-denylist.local
 policy.json
 *.local.json

@@ -10,9 +10,10 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::drift::Hunk;
+use crate::drift::{normalize_lf, Hunk};
 use crate::git_store::{
-    keep_blobs_alive, read_blob, read_head_and_branch, write_loose_blob, GitRepoPaths,
+    compute_blob_oid, keep_blobs_alive, read_blob, read_head_and_branch, write_loose_blob,
+    GitRepoPaths,
 };
 
 pub const MAX_LEDGER_BYTES: usize = 256 * 1024;
@@ -54,11 +55,36 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn backup_corrupt_json(path: &Path) {
+    let ts = Utc::now().timestamp_millis();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ledger.json");
+    let mut backup = path.with_file_name(format!("{fname}.corrupt.{ts}"));
+    if backup.exists() {
+        let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup = path.with_file_name(format!("{fname}.corrupt.{ts}.{seq}"));
+    }
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::copy(path, &backup);
+    }
+}
+
 fn load_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = fs::read(path) else {
+        return T::default();
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return T::default();
+    }
+    match serde_json::from_slice::<T>(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            backup_corrupt_json(path);
+            T::default()
+        }
+    }
 }
 
 fn save_json_evicted<T: Serialize>(
@@ -124,6 +150,83 @@ pub struct WriteEntry {
     pub harness: String,
     pub session_id: String,
     pub at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mtime_sec: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_mtime_nsec: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_ino: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_lf_blob_oid: Option<String>,
+}
+
+impl WriteEntry {
+    pub(crate) fn extract_stat(
+        meta: &fs::Metadata,
+    ) -> (Option<i64>, Option<u32>, Option<u64>, Option<u64>) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let nsec = u32::try_from(meta.mtime_nsec()).ok();
+            (
+                Some(meta.mtime()),
+                nsec,
+                Some(meta.size()),
+                Some(meta.ino()),
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            use std::time::UNIX_EPOCH;
+            let (sec, nsec) = match meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            {
+                Some(d) => (i64::try_from(d.as_secs()).ok(), Some(d.subsec_nanos())),
+                None => (None, None),
+            };
+            (sec, nsec, Some(meta.len()), None)
+        }
+    }
+
+    /// Returns `true` when `meta` proves the regular file on disk is byte-for-byte unchanged
+    /// since `record_after_edit` wrote `self.agent_blob_oid` (guarded against racy-clean windows).
+    pub fn matches_disk_stat(&self, meta: &fs::Metadata) -> bool {
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return false;
+        }
+        let (Some(exp_sec), Some(exp_nsec), Some(exp_size)) =
+            (self.disk_mtime_sec, self.disk_mtime_nsec, self.disk_size)
+        else {
+            return false;
+        };
+        let (cur_sec, cur_nsec, cur_size, cur_ino) = Self::extract_stat(meta);
+        if cur_sec != Some(exp_sec) || cur_nsec != Some(exp_nsec) || cur_size != Some(exp_size) {
+            return false;
+        }
+        if self.disk_ino.is_some() && cur_ino != self.disk_ino {
+            return false;
+        }
+
+        // Guard against racy-clean same-tick mutations: require >= 10 ms elapsed when sub-second
+        // nanoseconds are non-zero (past Linux 1-4 ms coarse timer ticks), or > 2 s when nsec == 0.
+        let Ok(now_dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        if exp_nsec != 0 {
+            if exp_sec < 0 {
+                return false;
+            }
+            let file_ns = (exp_sec as u128) * 1_000_000_000 + (exp_nsec as u128);
+            now_dur.as_nanos() >= file_ns.saturating_add(10_000_000)
+        } else {
+            let now_sec = i64::try_from(now_dur.as_secs()).unwrap_or(0);
+            now_sec >= exp_sec.saturating_add(2)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -339,6 +442,7 @@ pub fn record_after_edit(
     let head_oid = head_oid_opt.unwrap_or_default();
 
     let mut writes = WritesLedger::load(repo);
+    let prev_write_count = writes.write_count;
     let mut results = Vec::with_capacity(target_paths.len());
     let mut recorded_any = false;
 
@@ -358,6 +462,19 @@ pub fn record_after_edit(
         let agent_blob_oid = if path.is_file() {
             let bytes = fs::read(path)
                 .with_context(|| format!("failed reading post-edit file {}", path.display()))?;
+            let stat_tuple = fs::symlink_metadata(path)
+                .ok()
+                .filter(|m| {
+                    m.is_file() && !m.file_type().is_symlink() && m.len() == bytes.len() as u64
+                })
+                .map(|m| WriteEntry::extract_stat(&m))
+                .unwrap_or((None, None, None, None));
+            let disk_lf_blob_oid = if memchr::memchr(b'\r', &bytes).is_some() {
+                let lf = normalize_lf(&bytes);
+                (lf.len() != bytes.len()).then(|| compute_blob_oid(&lf))
+            } else {
+                None
+            };
             let oid = write_loose_blob(repo, &bytes)?;
             writes.entries.insert(
                 rel.clone(),
@@ -369,6 +486,11 @@ pub fn record_after_edit(
                     harness: harness.to_string(),
                     session_id: session_id.to_string(),
                     at: now,
+                    disk_mtime_sec: stat_tuple.0,
+                    disk_mtime_nsec: stat_tuple.1,
+                    disk_size: stat_tuple.2,
+                    disk_ino: stat_tuple.3,
+                    disk_lf_blob_oid,
                 },
             );
             writes.write_count += 1;
@@ -391,8 +513,11 @@ pub fn record_after_edit(
 
     writes.save(repo)?;
 
-    // Every 50 writes, pin all active blobs in `refs/muninn/keep` so `git gc` preserves them.
-    if recorded_any && writes.write_count.is_multiple_of(KEEP_ALIVE_WRITE_INTERVAL) {
+    // Whenever `write_count` crosses a 50-write boundary (even across multi-file edit batches),
+    // pin all active blobs in `refs/muninn/keep/<wt_key>` so `git gc` preserves them.
+    let crossed_keep_interval = (prev_write_count / KEEP_ALIVE_WRITE_INTERVAL)
+        < (writes.write_count / KEEP_ALIVE_WRITE_INTERVAL);
+    if recorded_any && crossed_keep_interval {
         let undo_ledger = UndoLedger::load(repo);
         let mut blobs = BTreeSet::new();
         for e in writes.entries.values() {

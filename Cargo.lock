@@ -454,19 +454,26 @@ dependencies = [
 name = "muninn-cli"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64",
  "blake3",
  "chrono",
+ "crc32fast",
+ "flate2",
+ "globset",
  "memchr",
  "muninn-polyglot",
  "muninn-protocol",
  "muninn-recorder",
  "muninn-rules",
  "muninn-timeline",
+ "muninn-vault",
+ "postcard",
  "regex",
  "serde",
  "serde_json",
+ "sha1",
  "tempfile",
  "toml",
  "winsafe",
@@ -476,9 +483,12 @@ dependencies = [
 name = "muninn-polyglot"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "blake3",
  "crc32fast",
+ "globset",
+ "memchr",
  "muninn-protocol",
  "postcard",
  "regex",
@@ -497,9 +507,8 @@ dependencies = [
 name = "muninn-protocol"
 version = "0.5.0"
 dependencies = [
- "anyhow",
  "blake3",
- "chrono",
+ "memchr",
  "serde",
  "serde_json",
 ]
@@ -511,9 +520,12 @@ dependencies = [
  "anyhow",
  "blake3",
  "chrono",
+ "crc32fast",
  "flate2",
+ "memchr",
  "muninn-polyglot",
  "muninn-protocol",
+ "postcard",
  "regex",
  "serde",
  "serde_json",
@@ -526,10 +538,12 @@ dependencies = [
 name = "muninn-rules"
 version = "0.5.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "blake3",
  "chrono",
  "globset",
+ "memchr",
  "muninn-polyglot",
  "muninn-protocol",
  "regex",
@@ -546,7 +560,31 @@ dependencies = [
  "anyhow",
  "blake3",
  "chrono",
+ "flate2",
+ "globset",
+ "memchr",
  "muninn-protocol",
+ "muninn-recorder",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+]
+
+[[package]]
+name = "muninn-vault"
+version = "0.5.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "blake3",
+ "chrono",
+ "crc32fast",
+ "globset",
+ "memchr",
+ "muninn-protocol",
+ "postcard",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

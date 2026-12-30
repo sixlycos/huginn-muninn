@@ -8,7 +8,7 @@ use regex::Regex;
 use std::sync::{LazyLock, OnceLock};
 
 mod facts;
-pub(crate) mod questions;
+mod links;
 mod routes;
 mod signals;
 use crate::memory::patterns::{digest, Index};
@@ -440,12 +440,7 @@ pub(super) fn edited(
     edits: Option<&BTreeMap<String, Vec<&str>>>,
     prior: &Prior<'_>,
     check_rules: bool,
-    turn: Option<&str>,
 ) -> Option<String> {
-    let pending = turn
-        .filter(|_| paths.iter().any(|f| script(f) || f.ends_with(".py")))
-        .and_then(|id| questions::pending(repo, home, id))
-        .unwrap_or_default();
     // The full recorder already reports project invariants.
     let rules = if check_rules {
         rules(repo)
@@ -460,43 +455,38 @@ pub(super) fn edited(
             edits.is_none_or(|map| {
                 map.get(*f).is_some_and(|lines| {
                     let js = script(f);
-                    let watch = pending.contains_key(*f)
-                        || (turn.is_some() && questions::relevant(f, lines));
                     lines.len() <= 4096
-                        && (watch
-                            || lines.iter().any(|l| {
-                                (js && l.starts_with(['+', '-'])
-                                    && (l.contains("const ")
-                                        || l.contains("let ")
-                                        || l.contains("var ")
-                                        || l.contains("function ")
-                                        || l.contains("import ")
-                                        || l.contains("class ")
-                                        || l.contains('`')
-                                        || l.contains(".slice(")
-                                        || l.contains(".substring(")
-                                        || l.contains("JSON.stringify(")
-                                        || l.contains("===")
-                                        || l.contains("!==")
-                                        || l.contains("(null)")
-                                        || l.contains("(undefined)")
-                                        || l.contains("('')")
-                                        || l.contains("(\"\")")
-                                        || l.contains(':')))
-                                    || (f.ends_with(".json")
-                                        && l.starts_with('+')
-                                        && l.contains(':'))
-                                    || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
-                                    || (l.starts_with('+')
-                                        && (l.contains("\\n")
-                                            || l.contains("\\t")
-                                            || l.contains("data-")
-                                            || l.contains("sku")))
-                                    || (l.starts_with('-')
-                                        && (l.contains(['<', '>', '"', '\''])
-                                            || l.contains("||")
-                                            || l.contains("??")))
-                            }))
+                        && lines.iter().any(|l| {
+                            (js && l.starts_with(['+', '-'])
+                                && (l.contains("const ")
+                                    || l.contains("let ")
+                                    || l.contains("var ")
+                                    || l.contains("function ")
+                                    || l.contains("import ")
+                                    || l.contains("class ")
+                                    || l.contains('`')
+                                    || l.contains(".slice(")
+                                    || l.contains(".substring(")
+                                    || l.contains("JSON.stringify(")
+                                    || l.contains("===")
+                                    || l.contains("!==")
+                                    || l.contains("(null)")
+                                    || l.contains("(undefined)")
+                                    || l.contains("('')")
+                                    || l.contains("(\"\")")
+                                    || l.contains(':')))
+                                || (f.ends_with(".json") && l.starts_with('+') && l.contains(':'))
+                                || (!rules.invariants.is_empty() && l.starts_with(['+', '-']))
+                                || (l.starts_with('+')
+                                    && (l.contains("\\n")
+                                        || l.contains("\\t")
+                                        || l.contains("data-")
+                                        || l.contains("sku")))
+                                || (l.starts_with('-')
+                                    && (l.contains(['<', '>', '"', '\''])
+                                        || l.contains("||")
+                                        || l.contains("??")))
+                        })
                 })
             })
         })
@@ -517,20 +507,14 @@ pub(super) fn edited(
                     .is_some_and(|lines| text_only(f, lines))
         })
         .filter(|f| {
-            pending.contains_key(*f)
-                || (turn.is_some()
-                    && f.ends_with(".py")
-                    && edits.is_some_and(|m| {
-                        m.get(*f).is_some_and(|lines| questions::relevant(f, lines))
-                    }))
-                || related.relevant(
-                    repo,
-                    &rules,
-                    f,
-                    !edits
-                        .and_then(|m| m.get(*f))
-                        .is_some_and(|lines| literal_only(lines)),
-                )
+            related.relevant(
+                repo,
+                &rules,
+                f,
+                !edits
+                    .and_then(|m| m.get(*f))
+                    .is_some_and(|lines| literal_only(lines)),
+            )
         })
         .collect();
     let changes: Vec<_> = read(repo, files)
@@ -544,11 +528,7 @@ pub(super) fn edited(
             .then_some((file, old, after))
         })
         .collect();
-    let note = review(&related, repo, &rules, &changes).or_else(test_gap);
-    if let Some(turn) = turn.filter(|_| note.is_none()) {
-        questions::track(repo, home, turn, &changes, edits, pending);
-    }
-    note
+    review(&related, repo, &rules, &changes).or_else(test_gap)
 }
 
 pub(super) enum CheckResult {
@@ -683,7 +663,7 @@ pub(crate) fn verification(
     let previous = locales::previous(&repo.repo_top, &changed).unwrap_or_default();
     let mut reviews = Vec::new();
     let mut test_budget = LIMIT;
-    let mut transfers = questions::links::Links::default();
+    let mut transfers = links::Links::default();
     let mut budget = muninn_polyglot::observation::discovery::Budget::default();
     let mut deltas = Vec::new();
     for file in roots {

@@ -1,23 +1,27 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-use std::time::UNIX_EPOCH;
+use std::sync::{Arc, LazyLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use muninn_protocol::PolyglotScanReport;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 mod related;
 pub use related::RelatedLocation;
 
 use crate::autosense::scan_workspace_topology;
-use crate::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
+use crate::graph::{extract_raw_caller_imports, resolve_raw_caller_imports, RawCallerImport};
+use crate::languages::{
+    is_ignored_workspace_dir, parse_tree_and_mask, parse_with_cached_parser, BuiltinLang,
+};
 use crate::resolver::{
-    load_tsconfig_aliases, normalize_lexically, resolve_import_target, TsPathAliases,
+    load_tsconfig_aliases, normalize_lexically, resolve_import_target_with_fs, TsPathAliases,
+    WorkspaceFsIndex,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -99,12 +103,69 @@ pub enum StandaloneTestKind {
     Python { uses_pytest: bool },
 }
 
+fn default_syntax_ok() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) enum RawTsBindingKind {
+    Named(Vec<(String, String)>),
+    Namespace(String),
+    Default(String),
+    SideEffect,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RawTsImportSpec {
+    pub spec: String,
+    pub lead_default: Option<String>,
+    pub kind: RawTsBindingKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RawPyFromSpec {
+    pub spec: String,
+    pub items: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct RawRsUseSpec {
+    pub module_segs: Vec<String>,
+    pub exported_sym: String,
+    pub local_sym: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct RawCausalRebind {
+    pub lang_tag: u8,
+    pub has_caller_targets: bool,
+    pub has_dynamic_dir_load: bool,
+    pub rs_has_cargo_bin_exe: bool,
+    pub ts_imports: Vec<RawTsImportSpec>,
+    pub ts_cjs_specs: Vec<String>,
+    pub ts_api_paths: Vec<String>,
+    pub py_froms: Vec<RawPyFromSpec>,
+    pub py_plains: Vec<(String, String)>,
+    pub go_imports: Vec<(String, String)>,
+    pub rs_mods: Vec<String>,
+    pub rs_uses: Vec<RawRsUseSpec>,
+    pub rs_colon_idents: Vec<String>,
+    pub raw_asset_lits: Vec<String>,
+    pub raw_caller_imports: Vec<RawCallerImport>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CausalFileNode {
     pub rel_path: String,
     pub mtime_nanos: u64,
+    #[serde(default)]
+    pub ctime_nanos: u64,
+    #[serde(default)]
+    pub ino: u64,
     pub size: u64,
     pub blake3_hex: String,
+    #[serde(default = "default_syntax_ok")]
+    pub syntax_ok: bool,
     pub is_test_file: bool,
     pub uses_e2e_browser_runner: bool,
     pub standalone_test: Option<StandaloneTestKind>,
@@ -114,6 +175,8 @@ pub struct CausalFileNode {
     pub call_sites: Vec<CausalCallSite>,
     /// None requires the full caller parser (e.g. SFC dialect selection).
     pub(crate) caller_targets: Option<BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) raw_rebind: Option<RawCausalRebind>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,34 +364,13 @@ pub struct CausalWorkspaceGraph {
     pub reverse_importers: BTreeMap<String, BTreeSet<String>>,
     /// embedded asset rel_path -> set of embedding source rel_paths
     pub asset_embedders: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    pub(crate) manifest_stats: Vec<(String, u64, u64, u64, u64)>,
+    #[serde(default)]
+    pub(crate) all_files_fingerprint: u64,
+    #[serde(skip)]
+    pub(crate) fs_index: Option<Arc<WorkspaceFsIndex>>,
 }
-
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".turbo",
-    ".wrangler",
-    ".cloudflare",
-    ".vercel",
-    ".netlify",
-    ".output",
-    ".cache",
-    ".pytest_cache",
-    ".venv",
-    "venv",
-    "vendor",
-    "__pycache__",
-    ".cm",
-    ".muninn",
-    ".raven",
-    ".orca",
-];
 
 pub const PY_UNIVERSAL_TEST_RUNNER: &str = concat!(
     "import asyncio,importlib.util,inspect,os,runpy,sys,unittest\n",
@@ -383,14 +425,62 @@ pub fn estimate_tokens(text: &str) -> usize {
     }
 }
 
-fn file_mtime_and_size(meta: &fs::Metadata) -> (u64, u64) {
+pub fn current_epoch_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+pub fn file_stat_tuple(meta: &fs::Metadata) -> (u64, u64, u64, u64) {
     let mtime_nanos = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    (mtime_nanos, meta.len())
+    let size = meta.len();
+    #[cfg(unix)]
+    let (ctime_nanos, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        let secs = meta.ctime();
+        let nsecs = meta.ctime_nsec();
+        let ctime = if secs >= 0 && nsecs >= 0 {
+            (secs as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add(nsecs as u64)
+        } else {
+            0
+        };
+        (ctime, meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (ctime_nanos, ino) = (0u64, 0u64);
+    (mtime_nanos, ctime_nanos, ino, size)
+}
+
+/// Racy-clean-safe POSIX 5-tuple proof that a file's bytes on disk have not changed.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn stat_tuple_proves_unchanged(
+    prev_mtime_ns: u64,
+    prev_ctime_ns: u64,
+    prev_ino: u64,
+    prev_size: u64,
+    cur_mtime_ns: u64,
+    cur_ctime_ns: u64,
+    cur_ino: u64,
+    cur_size: u64,
+    now_ns: u64,
+) -> bool {
+    prev_size == cur_size
+        && prev_mtime_ns == cur_mtime_ns
+        && prev_ctime_ns == cur_ctime_ns
+        && prev_ino == cur_ino
+        && cur_ctime_ns > 0
+        && (!cur_mtime_ns.is_multiple_of(1_000_000_000)
+            || !cur_ctime_ns.is_multiple_of(1_000_000_000)
+            || now_ns.saturating_sub(cur_ctime_ns.max(cur_mtime_ns)) > 2_000_000_000)
 }
 
 fn short_ast_hash(text: &str) -> String {
@@ -611,11 +701,7 @@ pub fn inert_node_test_module(path: &Path, code: &str) -> bool {
     let Some(lang) = BuiltinLang::from_path(path) else {
         return false;
     };
-    let mut parser = Parser::new();
-    if parser.set_language(&lang.ts_language()).is_err() {
-        return false;
-    }
-    let Some(tree) = parser.parse(code, None) else {
+    let Some(tree) = parse_with_cached_parser(lang, code.as_bytes()) else {
         return false;
     };
     let root = tree.root_node();
@@ -1040,10 +1126,9 @@ fn is_watched_manifest_name(file_name: &str) -> bool {
         || file_name.starts_with("jest.config.")
 }
 
-fn hash_manifests(ws_root: &Path, mut manifests: Vec<(String, u64, u64)>) -> String {
-    manifests.sort_by(|a, b| a.0.cmp(&b.0));
+fn hash_manifests(ws_root: &Path, manifests: &[(String, u64, u64, u64, u64)]) -> String {
     let mut hasher = blake3::Hasher::new();
-    for (rel, mtime, size) in manifests {
+    for (rel, mtime, _ctime, _ino, size) in manifests {
         hasher.update(rel.as_bytes());
         hasher.update(&[0]);
         hasher.update(&mtime.to_le_bytes());
@@ -1055,7 +1140,21 @@ fn hash_manifests(ws_root: &Path, mut manifests: Vec<(String, u64, u64)>) -> Str
     hasher.finalize().to_hex().as_str()[..16].to_string()
 }
 
-pub const CAUSAL_RULES_VERSION: &str = "MUNCSL08";
+fn fingerprint_all_files(sorted_files: &[String]) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(sorted_files.len() as u64).to_le_bytes());
+    for rel in sorted_files {
+        hasher.update(rel.as_bytes());
+        hasher.update(&[0]);
+    }
+    let b = hasher.finalize();
+    let bytes = b.as_bytes();
+    u64::from_le_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+    ])
+}
+
+pub const CAUSAL_RULES_VERSION: &str = "MUNCSL10";
 
 impl CausalWorkspaceGraph {
     /// Load without pruning. Verification needs the old reverse edges for
@@ -1101,7 +1200,7 @@ impl CausalWorkspaceGraph {
     fn empty(ws_root: &Path) -> Self {
         let report = scan_workspace_topology(ws_root);
         let ts_aliases = load_tsconfig_aliases(ws_root, &report);
-        let rust_packages = discover_rust_packages(ws_root);
+        let rust_packages = discover_rust_packages_with_fs(ws_root, None);
         Self {
             report,
             ts_aliases,
@@ -1110,6 +1209,9 @@ impl CausalWorkspaceGraph {
             files: BTreeMap::new(),
             reverse_importers: BTreeMap::new(),
             asset_embedders: BTreeMap::new(),
+            manifest_stats: Vec::new(),
+            all_files_fingerprint: 0,
+            fs_index: None,
         }
     }
 
@@ -1119,66 +1221,209 @@ impl CausalWorkspaceGraph {
         graph
     }
 
+    fn get_or_build_fs_index(&self, ws_root: &Path) -> Arc<WorkspaceFsIndex> {
+        if let Some(idx) = &self.fs_index {
+            if idx.norm_ws == normalize_lexically(ws_root) {
+                return Arc::clone(idx);
+            }
+        }
+        Arc::new(WorkspaceFsIndex::build(ws_root))
+    }
+
     /// Incrementally refresh only added, modified, or deleted source files (and workspace manifests) on disk.
     /// Returns the number of re-parsed files (+1 if workspace manifests changed).
     pub fn refresh_incremental(&mut self, ws_root: &Path) -> usize {
         let mut disk = Vec::new();
         let mut manifests = Vec::new();
-        walk_workspace_sources(ws_root, ws_root, &mut disk, &mut manifests);
+        let mut all_files = Vec::new();
+        let mut dirs_set = HashSet::new();
+        dirs_set.insert(String::new());
+        let mut has_symlinks = false;
+        walk_workspace_sources(
+            ws_root,
+            ws_root,
+            &mut disk,
+            &mut manifests,
+            &mut all_files,
+            &mut dirs_set,
+            &mut has_symlinks,
+        );
+        manifests.sort_by(|a, b| a.0.cmp(&b.0));
+        all_files.sort();
+        all_files.dedup();
+        let all_files_fp = fingerprint_all_files(&all_files);
 
-        let fingerprint = hash_manifests(ws_root, manifests);
         let initial = self.manifest_fingerprint.is_empty();
-        let manifest_changed = !initial && self.manifest_fingerprint != fingerprint;
-        self.manifest_fingerprint = fingerprint;
-        let seen: BTreeSet<_> = disk.iter().map(|(rel, ..)| rel.as_str()).collect();
+        let now_ns = current_epoch_nanos();
+
+        let manifests_stat_identical = !initial
+            && manifests.len() == self.manifest_stats.len()
+            && manifests
+                .iter()
+                .zip(&self.manifest_stats)
+                .all(|(cur, prev)| {
+                    cur.0 == prev.0
+                        && stat_tuple_proves_unchanged(
+                            prev.1, prev.2, prev.3, prev.4, cur.1, cur.2, cur.3, cur.4, now_ns,
+                        )
+                });
+        let manifest_changed = if manifests_stat_identical {
+            false
+        } else {
+            let fingerprint = hash_manifests(ws_root, &manifests);
+            let changed = !initial && self.manifest_fingerprint != fingerprint;
+            self.manifest_fingerprint = fingerprint;
+            self.manifest_stats = manifests;
+            changed
+        };
+
+        // 0-Change Ultra-Fast Path (`B9a`): 0 file reads, 0 BLAKE3, 0 Tree-sitter, 0 reverse-edge rebuild!
+        if !initial
+            && !manifest_changed
+            && disk.len() == self.files.len()
+            && all_files_fp == self.all_files_fingerprint
+            && disk.iter().all(|(rel, _, mtime, ctime, ino, size)| {
+                self.files.get(rel).is_some_and(|n| {
+                    stat_tuple_proves_unchanged(
+                        n.mtime_nanos,
+                        n.ctime_nanos,
+                        n.ino,
+                        n.size,
+                        *mtime,
+                        *ctime,
+                        *ino,
+                        *size,
+                        now_ns,
+                    )
+                })
+            })
+        {
+            if self.fs_index.is_none() {
+                self.fs_index = Some(Arc::new(WorkspaceFsIndex::from_parts(
+                    ws_root,
+                    all_files,
+                    dirs_set,
+                    has_symlinks,
+                )));
+            }
+            return 0;
+        }
+
+        let fs_idx = Arc::new(WorkspaceFsIndex::from_parts(
+            ws_root,
+            all_files,
+            dirs_set,
+            has_symlinks,
+        ));
+
+        let seen: BTreeSet<&str> = disk.iter().map(|(rel, ..)| rel.as_str()).collect();
         let previous = self.files.len();
         self.files.retain(|rel, _| seen.contains(rel.as_str()));
         let removed = previous - self.files.len();
         // A new file can shadow an existing resolution (including aliases,
         // index files and Go packages). Re-resolve all edges on topology changes.
         let topology_changed = removed > 0 || self.files.len() != disk.len();
+        let assets_topology_changed =
+            topology_changed || (!initial && all_files_fp != self.all_files_fingerprint);
+        self.all_files_fingerprint = all_files_fp;
+
         if !initial && (manifest_changed || topology_changed) {
             self.report = scan_workspace_topology(ws_root);
             self.ts_aliases = load_tsconfig_aliases(ws_root, &self.report);
-            self.rust_packages = discover_rust_packages(ws_root);
+            self.rust_packages = discover_rust_packages_with_fs(ws_root, Some(&fs_idx));
         }
-        let rebuild = initial || manifest_changed || topology_changed;
-        // The same timestamp and size do not guarantee the same contents
-        // after a checkout, a file restore, or a fast editor save.
-        let parse = |(rel, path, mtime, size): &(String, PathBuf, u64, u64)| {
-            let Ok(raw) = fs::read_to_string(path) else {
-                return Some((rel.clone(), None));
+
+        // Only read & Tree-sitter-parse files that are NEW or whose 5-tuple metadata changed
+        // (or legacy snapshots lacking `raw_rebind` when topology/manifests changed).
+        let need_rebind_all = !initial && (manifest_changed || assets_topology_changed);
+        let to_inspect: Vec<&(String, PathBuf, u64, u64, u64, u64)> = disk
+            .iter()
+            .filter(|(rel, _, mtime, ctime, ino, size)| {
+                if initial {
+                    return true;
+                }
+                let Some(node) = self.files.get(rel) else {
+                    return true;
+                };
+                if need_rebind_all && node.raw_rebind.is_none() {
+                    return true;
+                }
+                !stat_tuple_proves_unchanged(
+                    node.mtime_nanos,
+                    node.ctime_nanos,
+                    node.ino,
+                    node.size,
+                    *mtime,
+                    *ctime,
+                    *ino,
+                    *size,
+                    now_ns,
+                )
+            })
+            .collect();
+
+        enum FileInspectOutcome {
+            Parsed(String, Box<CausalFileNode>),
+            StatOnly(String, u64, u64, u64),
+            Unreadable(String),
+        }
+
+        let fs_ref: &WorkspaceFsIndex = &fs_idx;
+        let parse_one =
+            |entry: &&(String, PathBuf, u64, u64, u64, u64)| -> Option<FileInspectOutcome> {
+                let (rel, path, mtime, ctime, ino, size) = *entry;
+                let Ok(raw) = fs::read_to_string(path) else {
+                    return Some(FileInspectOutcome::Unreadable(rel.clone()));
+                };
+                if !initial {
+                    if let Some(existing) = self.files.get(rel) {
+                        if (!need_rebind_all || existing.raw_rebind.is_some())
+                            && existing.size == *size
+                            && existing.blake3_hex == blake3::hash(raw.as_bytes()).to_hex().as_str()
+                        {
+                            if existing.mtime_nanos == *mtime
+                                && existing.ctime_nanos == *ctime
+                                && existing.ino == *ino
+                            {
+                                return None;
+                            }
+                            return Some(FileInspectOutcome::StatOnly(
+                                rel.clone(),
+                                *mtime,
+                                *ctime,
+                                *ino,
+                            ));
+                        }
+                    }
+                }
+                let mut node = parse_causal_file_with_fs(
+                    ws_root,
+                    rel,
+                    path,
+                    &raw,
+                    *mtime,
+                    *ctime,
+                    *ino,
+                    *size,
+                    &self.report,
+                    &self.ts_aliases,
+                    &self.rust_packages,
+                    Some(fs_ref),
+                );
+                let has_dyn = node
+                    .raw_rebind
+                    .as_ref()
+                    .is_some_and(|r| r.has_dynamic_dir_load);
+                expand_directory_loads_with_flag(has_dyn, &seen, &mut node.embedded_assets);
+                Some(FileInspectOutcome::Parsed(rel.clone(), Box::new(node)))
             };
-            if !rebuild
-                && self.files.get(rel).is_some_and(|n| {
-                    n.size == *size
-                        && n.blake3_hex == blake3::hash(raw.as_bytes()).to_hex().as_str()
-                })
-            {
-                return None;
-            }
-            let mut node = parse_causal_file(
-                ws_root,
-                rel,
-                path,
-                &raw,
-                *mtime,
-                *size,
-                &self.report,
-                &self.ts_aliases,
-                &self.rust_packages,
-            );
-            expand_directory_loads(&raw, &seen, &mut node.embedded_assets);
-            Some((rel.clone(), Some(node)))
-        };
-        // Keep parsing bounded and independent. Apply in BTreeMap order after
-        // all workers have stopped reading the previous graph.
+
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
-            .min(4)
-            .min(disk.len().div_ceil(64));
-        let changes: Vec<_> = if workers < 2 {
-            disk.iter().filter_map(parse).collect()
+            .min(12)
+            .min(to_inspect.len().div_ceil(32));
+        let outcomes: Vec<FileInspectOutcome> = if workers < 2 {
+            to_inspect.iter().filter_map(parse_one).collect()
         } else {
             let cursor = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|scope| {
@@ -1186,11 +1431,11 @@ impl CausalWorkspaceGraph {
                     .map(|_| {
                         scope.spawn(|| {
                             let mut local = Vec::new();
-                            while let Some(file) =
-                                disk.get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            while let Some(item) = to_inspect
+                                .get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                             {
-                                if let Some(change) = parse(file) {
-                                    local.push(change);
+                                if let Some(out) = parse_one(item) {
+                                    local.push(out);
                                 }
                             }
                             local
@@ -1202,15 +1447,52 @@ impl CausalWorkspaceGraph {
                     .collect()
             })
         };
-        let count = changes.len() + removed + usize::from(manifest_changed);
-        for (rel, node) in changes {
-            if let Some(node) = node {
-                self.files.insert(rel, node);
-            } else {
-                self.files.remove(&rel);
+
+        let mut freshly_parsed = HashSet::new();
+        let mut parsed_or_removed_changes = 0usize;
+        for outcome in outcomes {
+            match outcome {
+                FileInspectOutcome::Parsed(rel, node) => {
+                    freshly_parsed.insert(rel.clone());
+                    self.files.insert(rel, *node);
+                    parsed_or_removed_changes += 1;
+                }
+                FileInspectOutcome::StatOnly(rel, mtime, ctime, ino) => {
+                    if let Some(node) = self.files.get_mut(&rel) {
+                        node.mtime_nanos = mtime;
+                        node.ctime_nanos = ctime;
+                        node.ino = ino;
+                    }
+                }
+                FileInspectOutcome::Unreadable(rel) => {
+                    self.files.remove(&rel);
+                    parsed_or_removed_changes += 1;
+                }
             }
         }
-        if count > 0 {
+
+        // +1/-1 Topology / Manifest Rebind Fast Path (`B9b`): re-resolve edges for all unchanged
+        // files purely in memory against `WorkspaceFsIndex` (0 file reads, 0 Tree-sitter)!
+        if need_rebind_all {
+            for (rel, node) in &mut self.files {
+                if freshly_parsed.contains(rel) {
+                    continue;
+                }
+                rebind_causal_node_in_memory(
+                    ws_root,
+                    node,
+                    fs_ref,
+                    &seen,
+                    &self.report,
+                    &self.ts_aliases,
+                    &self.rust_packages,
+                );
+            }
+        }
+
+        self.fs_index = Some(fs_idx);
+        let count = parsed_or_removed_changes + removed + usize::from(manifest_changed);
+        if count > 0 || assets_topology_changed {
             self.rebuild_reverse_edges();
         }
         count
@@ -1332,6 +1614,7 @@ impl CausalWorkspaceGraph {
         if cone.is_empty() {
             return Vec::new();
         }
+        let fs_idx = self.get_or_build_fs_index(ws_root);
         let mut verifiers = BTreeMap::<String, AffectedVerifier>::new();
 
         // Check if root Cargo.toml or Cargo.lock changed -> full workspace check/test fallback
@@ -1342,10 +1625,7 @@ impl CausalWorkspaceGraph {
         if !self.rust_packages.is_empty() {
             if global_rust_manifest_changed {
                 let id = "rust.workspace:all".to_string();
-                let mut all_inputs = Vec::new();
-                collect_all_files_under(ws_root, ws_root, &mut all_inputs);
-                all_inputs.sort();
-                all_inputs.dedup();
+                let all_inputs = fs_idx.sorted_files.clone();
                 verifiers.insert(
                     id.clone(),
                     AffectedVerifier {
@@ -1364,6 +1644,7 @@ impl CausalWorkspaceGraph {
                     },
                 );
             } else {
+                let mut pkg_cone_cache: HashMap<&str, Vec<String>> = HashMap::new();
                 for pkg in &self.rust_packages {
                     let pkg_prefix = if pkg.rel_dir.is_empty() || pkg.rel_dir == "." {
                         String::new()
@@ -1411,9 +1692,16 @@ impl CausalWorkspaceGraph {
 
                     if lib_or_bin_touched {
                         let id = format!("rust.lib:{}", pkg.name);
-                        // Include all files inside this package + upstream crate dependencies in cone hash
-                        let full_pkg_inputs =
-                            self.collect_package_cone_files(ws_root, &pkg.rel_dir);
+                        let full_pkg_inputs = pkg_cone_cache
+                            .entry(pkg.rel_dir.as_str())
+                            .or_insert_with(|| {
+                                self.collect_package_cone_files_with_fs(
+                                    ws_root,
+                                    &pkg.rel_dir,
+                                    &fs_idx,
+                                )
+                            })
+                            .clone();
                         verifiers.insert(
                             id.clone(),
                             AffectedVerifier {
@@ -1436,6 +1724,12 @@ impl CausalWorkspaceGraph {
                     }
 
                     // Select ONLY affected integration tests (`tests/*.rs`) in this package!
+                    let tests_dir_rel = if pkg.rel_dir.is_empty() || pkg.rel_dir == "." {
+                        "tests".to_string()
+                    } else {
+                        format!("{}/tests", pkg.rel_dir)
+                    };
+                    let tests_dir_files = fs_idx.files_under_prefix(&tests_dir_rel);
                     for (test_name, test_rel) in &pkg.integration_tests {
                         let test_directly_in_cone = cone.contains(test_rel);
                         let test_imports_cone = self.files.get(test_rel).is_some_and(|tnode| {
@@ -1446,25 +1740,20 @@ impl CausalWorkspaceGraph {
                         });
                         if test_directly_in_cone || test_imports_cone {
                             let id = format!("rust.test:{}:{test_name}", pkg.name);
-                            let mut inputs = self.collect_package_cone_files(ws_root, &pkg.rel_dir);
-                            let tests_dir = if pkg.rel_dir.is_empty() || pkg.rel_dir == "." {
-                                ws_root.join("tests")
-                            } else {
-                                ws_root.join(&pkg.rel_dir).join("tests")
-                            };
-                            collect_all_files_under(ws_root, &tests_dir, &mut inputs);
-                            if !inputs.contains(test_rel) {
-                                inputs.push(test_rel.clone());
-                            }
-                            for asset in self
-                                .files
-                                .get(test_rel)
-                                .map(|n| n.embedded_assets.clone())
-                                .unwrap_or_default()
-                            {
-                                if !inputs.contains(&asset) {
-                                    inputs.push(asset);
-                                }
+                            let mut inputs = pkg_cone_cache
+                                .entry(pkg.rel_dir.as_str())
+                                .or_insert_with(|| {
+                                    self.collect_package_cone_files_with_fs(
+                                        ws_root,
+                                        &pkg.rel_dir,
+                                        &fs_idx,
+                                    )
+                                })
+                                .clone();
+                            inputs.extend_from_slice(tests_dir_files);
+                            inputs.push(test_rel.clone());
+                            if let Some(tnode) = self.files.get(test_rel) {
+                                inputs.extend(tnode.embedded_assets.iter().cloned());
                             }
                             inputs.sort();
                             inputs.dedup();
@@ -1519,10 +1808,7 @@ impl CausalWorkspaceGraph {
             } else {
                 ws_root.join(&zone.rel_root)
             };
-            let mut full_zone_inputs = Vec::new();
-            collect_all_files_under(ws_root, &zone_dir, &mut full_zone_inputs);
-            full_zone_inputs.sort();
-            full_zone_inputs.dedup();
+            let full_zone_inputs = fs_idx.files_under_prefix(&zone.rel_root).to_vec();
 
             if zone.ecosystem == "python" {
                 let has_py_or_data = zone_cone.iter().any(|f| {
@@ -1805,7 +2091,7 @@ impl CausalWorkspaceGraph {
             let Some(st_kind) = fnode.standalone_test else {
                 continue;
             };
-            if !cone.contains(rel) || !ws_root.join(rel).is_file() {
+            if !cone.contains(rel) || !fs_idx.contains_file(ws_root, rel) {
                 continue;
             }
             match st_kind {
@@ -1817,7 +2103,11 @@ impl CausalWorkspaceGraph {
                         continue;
                     }
                     let id = format!("node.script:{rel}");
-                    let cone_files = self.collect_script_closure_files(ws_root, rel);
+                    let cone_files = self.collect_multi_script_closure_files_with_fs(
+                        ws_root,
+                        std::slice::from_ref(rel),
+                        Some(&fs_idx),
+                    );
                     verifiers.insert(
                         id.clone(),
                         AffectedVerifier {
@@ -1854,7 +2144,11 @@ impl CausalWorkspaceGraph {
                             vec!["-q".into(), "--".into(), rel.clone()],
                         )
                     };
-                    let cone_files = self.collect_script_closure_files(ws_root, rel);
+                    let cone_files = self.collect_multi_script_closure_files_with_fs(
+                        ws_root,
+                        std::slice::from_ref(rel),
+                        Some(&fs_idx),
+                    );
                     verifiers.insert(
                         id.clone(),
                         AffectedVerifier {
@@ -1876,6 +2170,7 @@ impl CausalWorkspaceGraph {
         verifiers.into_values().collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn node_project_verifier(
         &self,
         ws_root: &Path,
@@ -1885,14 +2180,20 @@ impl CausalWorkspaceGraph {
         manifest_changed: bool,
         plan: &NodeProjectTests,
     ) -> Option<AffectedVerifier> {
+        let fs_idx = self.get_or_build_fs_index(ws_root);
         let zone_dir = ws_root.join(cwd_rel);
         let cone: BTreeSet<&str> = cone.iter().map(String::as_str).collect();
         let mut runs = Vec::new();
         let mut files = Vec::new();
-        let mut inputs = BTreeSet::new();
+        let mut closure_seeds = Vec::new();
         for suite in &plan.suites {
             if suite.input_files.iter().any(|rel| {
-                resolve_confined_workspace_file(ws_root, &format!("{prefix}{rel}")).is_none()
+                resolve_confined_workspace_file_with_fs(
+                    ws_root,
+                    &format!("{prefix}{rel}"),
+                    Some(&fs_idx),
+                )
+                .is_none()
             }) {
                 continue;
             }
@@ -1913,7 +2214,8 @@ impl CausalWorkspaceGraph {
                         && !node_separate_test_file(sub)
                         && node_isolated_suite(plan, sub).is_none()
                         && suite.includes(sub)
-                        && resolve_confined_workspace_file(ws_root, rel).is_some()
+                        && resolve_confined_workspace_file_with_fs(ws_root, rel, Some(&fs_idx))
+                            .is_some()
                     {
                         Some((rel, sub))
                     } else {
@@ -1946,12 +2248,10 @@ impl CausalWorkspaceGraph {
                 args.push(NODE_TEST_REPORTER.to_string());
             }
             for setup in &suite.input_files {
-                inputs.extend(
-                    self.collect_script_closure_files(ws_root, &format!("{prefix}{setup}")),
-                );
+                closure_seeds.push(format!("{prefix}{setup}"));
             }
             for (rel, sub) in selected {
-                inputs.extend(self.collect_script_closure_files(ws_root, rel));
+                closure_seeds.push(rel.clone());
                 files.push(rel.clone());
                 args.push(if sub.starts_with('-') {
                     format!("./{sub}")
@@ -1989,6 +2289,8 @@ impl CausalWorkspaceGraph {
         if args.iter().map(|arg| arg.len() + 1).sum::<usize>() > max_arg_bytes {
             return None;
         }
+        let cone_files =
+            self.collect_multi_script_closure_files_with_fs(ws_root, &closure_seeds, Some(&fs_idx));
         Some(AffectedVerifier {
             id: format!("node.{tag}:{cwd_rel}:{}", files.join(",")),
             kind: VerifierKind::NodeTestFiles,
@@ -2000,7 +2302,7 @@ impl CausalWorkspaceGraph {
                 files.len(),
                 count
             ),
-            cone_files: inputs.into_iter().collect(),
+            cone_files,
         })
     }
 
@@ -2112,21 +2414,73 @@ impl CausalWorkspaceGraph {
         if trimmed.is_empty() {
             return Vec::new();
         }
+        let fs_idx = self.get_or_build_fs_index(ws_root);
+        let reason = format!("Contract verifier `{trimmed}` — {contract_reason}");
         // 1. Direct workspace test/manifest path
-        if let Some((clean_rel, _)) = resolve_confined_workspace_file(ws_root, trimmed) {
+        if let Some((clean_rel, _)) =
+            resolve_confined_workspace_file_with_fs(ws_root, trimmed, Some(&fs_idx))
+        {
             let mut matched = self.affected_verifiers(ws_root, std::slice::from_ref(&clean_rel));
             for v in &mut matched {
-                v.reason = format!("Contract verifier `{trimmed}` — {contract_reason}");
+                v.reason = reason.clone();
             }
             if !matched.is_empty() {
                 return matched;
+            }
+        }
+        // 1b. Direct prefix resolution for structured verifier IDs without building a full-repo cone!
+        let mut narrow_cone = BTreeSet::new();
+        if let Some(pkg_name) = trimmed.strip_prefix("rust.lib:") {
+            if let Some(pkg) = self.rust_packages.iter().find(|p| p.name == pkg_name) {
+                let mf = if pkg.rel_dir.is_empty() || pkg.rel_dir == "." {
+                    pkg.lib_entry
+                        .clone()
+                        .unwrap_or_else(|| "src/lib.rs".to_string())
+                } else {
+                    format!("{}/Cargo.toml", pkg.rel_dir)
+                };
+                narrow_cone.insert(mf);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("rust.test:") {
+            if let Some((pkg_name, test_name)) = rest.split_once(':') {
+                if let Some(pkg) = self.rust_packages.iter().find(|p| p.name == pkg_name) {
+                    if let Some(test_rel) = pkg.integration_tests.get(test_name) {
+                        narrow_cone.insert(test_rel.clone());
+                    }
+                }
+            }
+        } else if trimmed.starts_with("zone.") {
+            if let Some((_, cwd_rel)) = trimmed.rsplit_once(':') {
+                let target_rel = if cwd_rel == "." { "" } else { cwd_rel };
+                for z in &self.report.zones {
+                    if z.rel_root == target_rel && !z.manifest.is_empty() {
+                        narrow_cone.insert(z.manifest.clone());
+                    }
+                }
+            }
+        } else if let Some(rel) = trimmed
+            .strip_prefix("node.script:")
+            .or_else(|| trimmed.strip_prefix("python.script:"))
+        {
+            narrow_cone.insert(rel.to_string());
+        }
+        if !narrow_cone.is_empty() {
+            let mut out = Vec::new();
+            for mut v in self.verifiers_for_cone(ws_root, &narrow_cone) {
+                if v.id == trimmed || v.display_target_labels().iter().any(|l| l == trimmed) {
+                    v.reason = reason.clone();
+                    out.push(v);
+                }
+            }
+            if !out.is_empty() {
+                return out;
             }
         }
         // 2. Allowlisted verifier ID match across discovered workspace verifiers
         let mut out = Vec::new();
         for mut v in self.all_workspace_verifiers(ws_root) {
             if v.id == trimmed || v.display_target_labels().iter().any(|l| l == trimmed) {
-                v.reason = format!("Contract verifier `{trimmed}` — {contract_reason}");
+                v.reason = reason.clone();
                 out.push(v);
             }
         }
@@ -2243,11 +2597,18 @@ impl CausalWorkspaceGraph {
         })
     }
 
-    fn collect_script_closure_files(&self, ws_root: &Path, entry_rel: &str) -> Vec<String> {
+    fn collect_multi_script_closure_files_with_fs(
+        &self,
+        ws_root: &Path,
+        entries: &[String],
+        fs_idx: Option<&WorkspaceFsIndex>,
+    ) -> Vec<String> {
         let mut out = BTreeSet::new();
         let mut queue = VecDeque::new();
-        if out.insert(entry_rel.to_string()) {
-            queue.push_back(entry_rel.to_string());
+        for entry_rel in entries {
+            if out.insert(entry_rel.clone()) {
+                queue.push_back(entry_rel.clone());
+            }
         }
         while let Some(cur) = queue.pop_front() {
             if let Some(node) = self.files.get(&cur) {
@@ -2269,14 +2630,23 @@ impl CausalWorkspaceGraph {
             "jsconfig.json",
             "pyproject.toml",
         ] {
-            if ws_root.join(mf).is_file() {
+            let exists = match fs_idx {
+                Some(idx) => idx.contains_file(ws_root, mf),
+                None => ws_root.join(mf).is_file(),
+            };
+            if exists {
                 out.insert(mf.to_string());
             }
         }
         out.into_iter().collect()
     }
 
-    fn collect_package_cone_files(&self, ws_root: &Path, pkg_rel_dir: &str) -> Vec<String> {
+    fn collect_package_cone_files_with_fs(
+        &self,
+        ws_root: &Path,
+        pkg_rel_dir: &str,
+        fs_idx: &WorkspaceFsIndex,
+    ) -> Vec<String> {
         let prefix = if pkg_rel_dir.is_empty() || pkg_rel_dir == "." {
             String::new()
         } else {
@@ -2290,14 +2660,14 @@ impl CausalWorkspaceGraph {
         let mut pkg_queue = VecDeque::new();
         pkg_queue.push_back(pkg_rel_dir.to_string());
 
+        let src_prefix = if prefix.is_empty() {
+            "src".to_string()
+        } else {
+            format!("{prefix}src")
+        };
         let mut file_queue = VecDeque::new();
-        for rel in self.files.keys() {
-            let in_pkg = if prefix.is_empty() {
-                rel.starts_with("src/")
-            } else {
-                rel.starts_with(&format!("{prefix}src/"))
-            };
-            if in_pkg && out.insert(rel.clone()) {
+        for rel in fs_idx.files_under_prefix(&src_prefix) {
+            if self.files.contains_key(rel) && out.insert(rel.clone()) {
                 file_queue.push_back(rel.clone());
             }
         }
@@ -2328,22 +2698,21 @@ impl CausalWorkspaceGraph {
             if !visited_pkg_dirs.insert(pdir.clone()) {
                 continue;
             }
-            let pkg_fs_dir = if pdir.is_empty() || pdir == "." {
-                if ws_root.join("build.rs").is_file() {
+            let src_dir_rel = if pdir.is_empty() || pdir == "." {
+                if fs_idx.contains_file(ws_root, "build.rs") {
                     out.insert("build.rs".to_string());
                 }
-                ws_root.to_path_buf()
+                "src".to_string()
             } else {
                 out.insert(format!("{pdir}/Cargo.toml"));
-                if ws_root.join(&pdir).join("build.rs").is_file() {
-                    out.insert(format!("{pdir}/build.rs"));
+                let build_rel = format!("{pdir}/build.rs");
+                if fs_idx.contains_file(ws_root, &build_rel) {
+                    out.insert(build_rel);
                 }
-                ws_root.join(&pdir)
+                format!("{pdir}/src")
             };
-            let mut src_files = Vec::new();
-            collect_all_files_under(ws_root, &pkg_fs_dir.join("src"), &mut src_files);
-            for sf in src_files {
-                out.insert(sf);
+            for sf in fs_idx.files_under_prefix(&src_dir_rel) {
+                out.insert(sf.clone());
             }
         }
 
@@ -2359,6 +2728,23 @@ impl CausalWorkspaceGraph {
         token_budget: usize,
         twins: &[ExternalTwinNote],
         antibodies: &[ExternalAntibodyNote],
+    ) -> CausalSliceReport {
+        self.build_slice_with_context(ws_root, query_target, dirty_files, token_budget, |_| {
+            (twins.to_vec(), antibodies.to_vec())
+        })
+    }
+
+    /// Build a 5-layer Causal Slice in a single pass, resolving coupled twins and antibodies
+    /// lazily once Layer 1 focal snippets have been selected.
+    pub fn build_slice_with_context(
+        &self,
+        ws_root: &Path,
+        query_target: Option<&str>,
+        dirty_files: &[String],
+        token_budget: usize,
+        resolve_context: impl FnOnce(
+            &[FocalSnippet],
+        ) -> (Vec<ExternalTwinNote>, Vec<ExternalAntibodyNote>),
     ) -> CausalSliceReport {
         let budget = token_budget.clamp(120, 16384);
         let char_budget = budget * 4;
@@ -2545,7 +2931,7 @@ impl CausalWorkspaceGraph {
                 }
             }
         } else {
-            // Mode C: Symbol / dirty-tree query (`muninn slice signInReturnCookie`, `muninn slice MINGLI_QUESTION_PACKS`)
+            // Mode C: Symbol / dirty-tree query (`muninn slice signInReturnCookie`, `muninn slice DEFAULT_RETRY_BUDGET`)
             let mut seen_spans = BTreeSet::<(String, usize, usize)>::new();
             for (rel, sym_idx) in &resolved_q.targets {
                 naive_files.insert(rel.clone());
@@ -2587,7 +2973,7 @@ impl CausalWorkspaceGraph {
             }
 
             // Enrich single-file symbol queries with directly coupled same-file helper constants/functions
-            // so `muninn slice signInReturnCookie` or `muninn slice MINGLI_QUESTION_PACKS` includes local siblings in 1 turn!
+            // so `muninn slice signInReturnCookie` or `muninn slice DEFAULT_RETRY_BUDGET` includes local siblings in 1 turn!
             if target_files.len() == 1 && !focal.is_empty() {
                 let primary_rel = focal[0].file.clone();
                 if let Some(fnode) = self.files.get(&primary_rel) {
@@ -2942,8 +3328,9 @@ impl CausalWorkspaceGraph {
             .collect();
 
         related::rank_tests(ws_root, &mut test_candidates, &target_symbol_names);
+        let (twins, antibodies) = resolve_context(&focal);
         let related = if let Some(first) = focal.first().filter(|_| target_files.len() == 1) {
-            related::find(self, ws_root, first, &prod_file_set, twins, budget)
+            related::find(self, ws_root, first, &prod_file_set, &twins, budget)
         } else {
             Vec::new()
         };
@@ -3109,9 +3496,9 @@ impl CausalWorkspaceGraph {
             symbol_caller_counts,
             unshown_prod_caller_files,
             related,
-            coupled_twins: twins.iter().take(5).cloned().collect(),
+            coupled_twins: twins.into_iter().take(5).collect(),
             verifiers,
-            antibodies: antibodies.iter().take(5).cloned().collect(),
+            antibodies: antibodies.into_iter().take(5).collect(),
         };
         if !report.related.is_empty() && format_causal_slice_human(&report).len() > char_budget {
             report.also_in_file.clear();
@@ -4437,9 +4824,37 @@ fn rust_parent_module_candidates(rel: &str) -> Vec<String> {
     out
 }
 
-fn discover_rust_packages(ws_root: &Path) -> Vec<RustPackageMeta> {
-    let mut manifests = Vec::new();
-    collect_cargo_manifests(ws_root, 0, &mut manifests);
+fn discover_rust_packages_with_fs(
+    ws_root: &Path,
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> Vec<RustPackageMeta> {
+    let manifests: Vec<PathBuf> = if let Some(idx) = fs_idx {
+        idx.sorted_files
+            .iter()
+            .filter(|rel| {
+                let is_cargo = *rel == "Cargo.toml" || rel.ends_with("/Cargo.toml");
+                if !is_cargo {
+                    return false;
+                }
+                let dir_part = rel.strip_suffix("/Cargo.toml").unwrap_or("");
+                let depth = if dir_part.is_empty() {
+                    0
+                } else {
+                    dir_part.split('/').count()
+                };
+                depth <= 4
+                    && !dir_part
+                        .split('/')
+                        .any(|seg| seg == "tests" || seg == "src")
+            })
+            .map(|rel| ws_root.join(rel))
+            .collect()
+    } else {
+        let mut m = Vec::new();
+        collect_cargo_manifests(ws_root, 0, &mut m);
+        m
+    };
+
     let mut pkgs = Vec::new();
 
     for mf in manifests {
@@ -4463,28 +4878,48 @@ fn discover_rust_packages(ws_root: &Path) -> Vec<RustPackageMeta> {
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
         let lib_entry = ["src/lib.rs", "src/main.rs"].into_iter().find_map(|cand| {
-            let p = pkg_dir.join(cand);
-            p.is_file().then(|| {
-                if rel_dir.is_empty() {
-                    cand.to_string()
-                } else {
-                    format!("{rel_dir}/{cand}")
-                }
-            })
+            let full_rel = if rel_dir.is_empty() {
+                cand.to_string()
+            } else {
+                format!("{rel_dir}/{cand}")
+            };
+            let exists = match fs_idx {
+                Some(idx) => idx.contains_file(ws_root, &full_rel),
+                None => pkg_dir.join(cand).is_file(),
+            };
+            exists.then_some(full_rel)
         });
         let mut integration_tests = BTreeMap::new();
-        let tests_dir = pkg_dir.join("tests");
-        if let Ok(rd) = fs::read_dir(&tests_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_file() && p.extension().is_some_and(|x| x == "rs") {
-                    if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                        let trel = p
-                            .strip_prefix(ws_root)
-                            .unwrap_or(&p)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        integration_tests.insert(stem.to_string(), trel);
+        if let Some(idx) = fs_idx {
+            let tests_prefix = if rel_dir.is_empty() {
+                "tests".to_string()
+            } else {
+                format!("{rel_dir}/tests")
+            };
+            for trel in idx.files_under_prefix(&tests_prefix) {
+                let sub = &trel[tests_prefix.len() + 1..];
+                if !sub.contains('/') {
+                    if let Some(stem) = sub.strip_suffix(".rs") {
+                        if !stem.is_empty() {
+                            integration_tests.insert(stem.to_string(), trel.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            let tests_dir = pkg_dir.join("tests");
+            if let Ok(rd) = fs::read_dir(&tests_dir) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_file() && p.extension().is_some_and(|x| x == "rs") {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            let trel = p
+                                .strip_prefix(ws_root)
+                                .unwrap_or(&p)
+                                .to_string_lossy()
+                                .replace('\\', "/");
+                            integration_tests.insert(stem.to_string(), trel);
+                        }
                     }
                 }
             }
@@ -4514,7 +4949,7 @@ fn collect_cargo_manifests(cur: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for e in rd.flatten() {
         let ns = e.file_name().to_string_lossy().to_string();
-        if IGNORED_DIRS.contains(&ns.as_str()) || ns == "tests" || ns == "src" {
+        if is_ignored_workspace_dir(&ns) || ns == "tests" || ns == "src" {
             continue;
         }
         if e.file_type().is_ok_and(|ft| ft.is_dir()) {
@@ -4551,6 +4986,31 @@ pub fn resolve_confined_workspace_dir(
         .to_string_lossy()
         .replace('\\', "/");
     Some((rel, canon_dir))
+}
+
+pub fn resolve_confined_workspace_file_with_fs(
+    ws_root: &Path,
+    candidate: &str,
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> Option<(String, PathBuf)> {
+    if let Some(idx) = fs_idx {
+        let trimmed = candidate.trim().trim_start_matches("./").replace('\\', "/");
+        if trimmed.is_empty()
+            || trimmed.starts_with('/')
+            || trimmed.contains("..")
+            || trimmed.contains(':')
+        {
+            return None;
+        }
+        if idx.files_set.contains(&trimmed) {
+            if let Some(canon_ws) = &idx.canon_ws {
+                return Some((trimmed.clone(), canon_ws.join(&trimmed)));
+            }
+        } else if !idx.has_symlinks && !trimmed.split('/').any(is_ignored_workspace_dir) {
+            return None;
+        }
+    }
+    resolve_confined_workspace_file(ws_root, candidate)
 }
 
 pub fn resolve_confined_workspace_file(
@@ -4598,35 +5058,15 @@ fn executable_on_path(bin_name: &str) -> bool {
     false
 }
 
-fn collect_all_files_under(ws_root: &Path, cur: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = fs::read_dir(cur) else {
-        return;
-    };
-    for entry in rd.flatten() {
-        let name = entry.file_name();
-        let ns = name.to_string_lossy();
-        if IGNORED_DIRS.contains(&ns.as_ref()) {
-            continue;
-        }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        let p = entry.path();
-        if ft.is_dir() {
-            collect_all_files_under(ws_root, &p, out);
-        } else if ft.is_file() {
-            if let Ok(rel) = p.strip_prefix(ws_root) {
-                out.push(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-}
-
+#[allow(clippy::too_many_arguments)]
 fn walk_workspace_sources(
     base: &Path,
     cur: &Path,
-    out: &mut Vec<(String, PathBuf, u64, u64)>,
-    manifests: &mut Vec<(String, u64, u64)>,
+    out: &mut Vec<(String, PathBuf, u64, u64, u64, u64)>,
+    manifests: &mut Vec<(String, u64, u64, u64, u64)>,
+    all_files: &mut Vec<String>,
+    dirs_set: &mut HashSet<String>,
+    has_symlinks: &mut bool,
 ) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
@@ -4634,37 +5074,39 @@ fn walk_workspace_sources(
     for entry in rd.flatten() {
         let name = entry.file_name();
         let ns = name.to_string_lossy();
-        if IGNORED_DIRS.contains(&ns.as_ref()) {
+        if is_ignored_workspace_dir(&ns) {
             continue;
         }
         let p = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            *has_symlinks = true;
+            continue;
+        }
         if ft.is_dir() {
-            walk_workspace_sources(base, &p, out, manifests);
-        } else if ft.is_file() {
-            if is_watched_manifest_name(&ns) {
-                if let Ok(meta) = entry.metadata() {
-                    let (mtime, size) = file_mtime_and_size(&meta);
-                    let rel = p
-                        .strip_prefix(base)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    manifests.push((rel, mtime, size));
-                }
+            if let Ok(rel) = p.strip_prefix(base) {
+                dirs_set.insert(rel.to_string_lossy().replace('\\', "/"));
             }
-            if BuiltinLang::from_path(&p).is_some() {
+            walk_workspace_sources(base, &p, out, manifests, all_files, dirs_set, has_symlinks);
+        } else if ft.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            all_files.push(rel.clone());
+            let is_manifest = is_watched_manifest_name(&ns);
+            let is_source = BuiltinLang::from_path(&p).is_some();
+            if is_manifest || is_source {
                 if let Ok(meta) = entry.metadata() {
-                    let (mtime, size) = file_mtime_and_size(&meta);
-                    if size <= 2 * 1024 * 1024 {
-                        let rel = p
-                            .strip_prefix(base)
-                            .unwrap_or(&p)
-                            .to_string_lossy()
-                            .replace('\\', "/");
-                        out.push((rel, p, mtime, size));
+                    let (mtime, ctime, ino, size) = file_stat_tuple(&meta);
+                    if is_manifest {
+                        manifests.push((rel.clone(), mtime, ctime, ino, size));
+                    }
+                    if is_source && size <= 2 * 1024 * 1024 {
+                        out.push((rel, p, mtime, ctime, ino, size));
                     }
                 }
             }
@@ -4729,7 +5171,11 @@ fn find_reexport_line(raw: &str) -> Option<usize> {
     None
 }
 
-fn resolve_implicit_api_route_file(ws_root: &Path, api_path: &str) -> Option<String> {
+fn resolve_implicit_api_route_file_with_fs(
+    ws_root: &Path,
+    api_path: &str,
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> Option<String> {
     let clean = api_path.trim_matches('/');
     if clean.is_empty() || clean.contains("..") {
         return None;
@@ -4752,24 +5198,52 @@ fn resolve_implicit_api_route_file(ws_root: &Path, api_path: &str) -> Option<Str
     ];
     for &(prefix, suffix) in ROUTE_CANDIDATES {
         let rel = format!("{prefix}/{clean}{suffix}");
-        if resolve_confined_workspace_file(ws_root, &rel).is_some() {
+        if resolve_confined_workspace_file_with_fs(ws_root, &rel, fs_idx).is_some() {
             return Some(rel);
         }
     }
     None
 }
 
+fn builtin_lang_to_tag(lang: BuiltinLang) -> u8 {
+    match lang {
+        BuiltinLang::TypeScript => 1,
+        BuiltinLang::Tsx => 2,
+        BuiltinLang::JavaScript => 3,
+        BuiltinLang::WebSfc => 4,
+        BuiltinLang::Python => 5,
+        BuiltinLang::Rust => 6,
+        BuiltinLang::Go => 7,
+    }
+}
+
+fn builtin_lang_from_tag(tag: u8) -> Option<BuiltinLang> {
+    match tag {
+        1 => Some(BuiltinLang::TypeScript),
+        2 => Some(BuiltinLang::Tsx),
+        3 => Some(BuiltinLang::JavaScript),
+        4 => Some(BuiltinLang::WebSfc),
+        5 => Some(BuiltinLang::Python),
+        6 => Some(BuiltinLang::Rust),
+        7 => Some(BuiltinLang::Go),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn parse_causal_file(
+fn parse_causal_file_with_fs(
     ws_root: &Path,
     rel_path: &str,
     full_path: &Path,
     raw_source: &str,
     mtime_nanos: u64,
+    ctime_nanos: u64,
+    ino: u64,
     size: u64,
     report: &PolyglotScanReport,
     ts_aliases: &HashMap<String, TsPathAliases>,
     rust_packages: &[RustPackageMeta],
+    fs_idx: Option<&WorkspaceFsIndex>,
 ) -> CausalFileNode {
     let blake3_hex = blake3::hash(raw_source.as_bytes()).to_hex().to_string();
     let is_test_file = is_test_rel_path(rel_path);
@@ -4779,8 +5253,11 @@ fn parse_causal_file(
         return CausalFileNode {
             rel_path: rel_path.to_string(),
             mtime_nanos,
+            ctime_nanos,
+            ino,
             size,
             blake3_hex,
+            syntax_ok: true,
             is_test_file,
             uses_e2e_browser_runner,
             standalone_test,
@@ -4789,67 +5266,80 @@ fn parse_causal_file(
             embedded_assets: Vec::new(),
             call_sites: Vec::new(),
             caller_targets: None,
+            raw_rebind: None,
         };
     };
 
-    let code = if lang == BuiltinLang::WebSfc {
-        extract_sfc_script_preserving_lines(raw_source)
-    } else {
-        raw_source.to_string()
-    };
+    let (parsed, tree_opt) = parse_tree_and_mask(full_path, raw_source);
+    let code = &parsed.effective_code;
 
-    let imports = resolve_all_file_imports(
+    let mut rebind = extract_raw_rebind_data(
+        lang,
+        &parsed.comment_masked_code,
+        code,
+        raw_source,
+        tree_opt.is_some(),
+    );
+    let imports = resolve_raw_file_imports(
         ws_root,
         rel_path,
         lang,
-        &code,
+        &rebind,
         report,
         ts_aliases,
         rust_packages,
+        fs_idx,
     );
-    let embedded_assets = extract_embedded_assets(ws_root, rel_path, lang, &code);
+    let embedded_assets =
+        resolve_raw_embedded_assets(ws_root, rel_path, lang, &rebind.raw_asset_lits, fs_idx);
 
     let mut symbols = Vec::new();
     let mut call_sites = Vec::new();
 
     let mut caller_targets = None;
-    let mut parser = Parser::new();
-    if parser.set_language(&lang.ts_language()).is_ok() {
-        if let Some(tree) = parser.parse(&code, None) {
-            // The slice graph also follows implicit edges. The caller guard
-            // needs the exact comment-masked bindings used by EditCallerGraph.
-            if lang != BuiltinLang::WebSfc {
-                let (masked, _) = crate::languages::mask_tree_comments(tree.root_node(), &code);
-                caller_targets = Some(
-                    crate::graph::extract_resolved_imports(
-                        ws_root, rel_path, lang, &masked, report, ts_aliases,
-                    )
-                    .into_values()
-                    .map(|b| b.target_path)
-                    .collect(),
-                );
-            }
-            (uses_e2e_browser_runner, standalone_test) =
-                test_syntax_signals(rel_path, lang, tree.root_node(), &code);
-            collect_symbols_and_calls(
-                tree.root_node(),
-                code.as_bytes(),
-                lang,
-                false,
-                false,
-                None,
-                None,
-                &mut symbols,
-                &mut call_sites,
+    if let Some(tree) = tree_opt {
+        // The slice graph also follows implicit edges. The caller guard
+        // needs the exact comment-masked bindings used by EditCallerGraph.
+        if lang != BuiltinLang::WebSfc {
+            rebind.has_caller_targets = true;
+            caller_targets = Some(
+                resolve_raw_caller_imports(
+                    ws_root,
+                    rel_path,
+                    lang,
+                    &rebind.raw_caller_imports,
+                    report,
+                    ts_aliases,
+                    fs_idx,
+                )
+                .into_values()
+                .map(|b| b.target_path)
+                .collect(),
             );
         }
+        (uses_e2e_browser_runner, standalone_test) =
+            test_syntax_signals(rel_path, lang, tree.root_node(), code);
+        collect_symbols_and_calls(
+            tree.root_node(),
+            code.as_bytes(),
+            lang,
+            false,
+            false,
+            None,
+            None,
+            &mut symbols,
+            &mut call_sites,
+        );
     }
 
     CausalFileNode {
         rel_path: rel_path.to_string(),
         mtime_nanos,
+        ctime_nanos,
+        ino,
         size,
         blake3_hex,
+        syntax_ok: parsed.syntax_ok,
         is_test_file,
         uses_e2e_browser_runner,
         standalone_test,
@@ -4858,6 +5348,59 @@ fn parse_causal_file(
         embedded_assets,
         call_sites,
         caller_targets,
+        raw_rebind: Some(rebind),
+    }
+}
+
+fn rebind_causal_node_in_memory(
+    ws_root: &Path,
+    node: &mut CausalFileNode,
+    fs_idx: &WorkspaceFsIndex,
+    sources: &BTreeSet<&str>,
+    report: &PolyglotScanReport,
+    ts_aliases: &HashMap<String, TsPathAliases>,
+    rust_packages: &[RustPackageMeta],
+) {
+    let Some(rebind) = &node.raw_rebind else {
+        return;
+    };
+    let Some(lang) = builtin_lang_from_tag(rebind.lang_tag) else {
+        return;
+    };
+    node.imports = resolve_raw_file_imports(
+        ws_root,
+        &node.rel_path,
+        lang,
+        rebind,
+        report,
+        ts_aliases,
+        rust_packages,
+        Some(fs_idx),
+    );
+    let mut embedded = resolve_raw_embedded_assets(
+        ws_root,
+        &node.rel_path,
+        lang,
+        &rebind.raw_asset_lits,
+        Some(fs_idx),
+    );
+    expand_directory_loads_with_flag(rebind.has_dynamic_dir_load, sources, &mut embedded);
+    node.embedded_assets = embedded;
+    if rebind.has_caller_targets {
+        node.caller_targets = Some(
+            resolve_raw_caller_imports(
+                ws_root,
+                &node.rel_path,
+                lang,
+                &rebind.raw_caller_imports,
+                report,
+                ts_aliases,
+                Some(fs_idx),
+            )
+            .into_values()
+            .map(|b| b.target_path)
+            .collect(),
+        );
     }
 }
 
@@ -5625,17 +6168,22 @@ fn collect_inner_callees(node: Node<'_>, src: &[u8], out: &mut BTreeSet<String>)
     }
 }
 
-// A directory consumer may execute discovered modules. Include those files
-// in both reverse selection and forward proof inputs. A plain directory
-// reference (e.g. mkdir in a test fixture) does not imply module execution.
-fn expand_directory_loads(code: &str, sources: &BTreeSet<&str>, assets: &mut Vec<String>) {
-    if !assets.iter().any(|a| a.starts_with("dir:")) {
-        return;
-    }
+fn code_has_dynamic_dir_load(raw_source: &str) -> bool {
     static LOAD: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"\b(?:(?:import|require)\s*\(\s*(?:[^\s'"]|['"][^'"\n]*['"]\s*\+)|(?:import_module|__import__|spec_from_file_location|run_path)\s*\()"#).unwrap()
     });
-    if !LOAD.is_match(code) {
+    LOAD.is_match(raw_source)
+}
+
+// A directory consumer may execute discovered modules. Include those files
+// in both reverse selection and forward proof inputs. A plain directory
+// reference (e.g. mkdir in a test fixture) does not imply module execution.
+fn expand_directory_loads_with_flag(
+    has_dynamic_load: bool,
+    sources: &BTreeSet<&str>,
+    assets: &mut Vec<String>,
+) {
+    if !has_dynamic_load || !assets.iter().any(|a| a.starts_with("dir:")) {
         return;
     }
     // The sorted index already excludes symlinks, ignored directories and
@@ -5656,36 +6204,15 @@ fn expand_directory_loads(code: &str, sources: &BTreeSet<&str>, assets: &mut Vec
     assets.dedup();
 }
 
-fn extract_embedded_assets(
-    ws_root: &Path,
-    caller_rel: &str,
-    lang: BuiltinLang,
-    code: &str,
-) -> Vec<String> {
-    let Ok(canon_ws) = fs::canonicalize(ws_root) else {
-        return Vec::new();
-    };
-    let caller_dir = ws_root
-        .join(caller_rel)
-        .parent()
-        .unwrap_or(ws_root)
-        .to_path_buf();
-    let norm_ws = normalize_lexically(ws_root);
-    let mut assets = BTreeSet::new();
-
+fn extract_raw_asset_literals(lang: BuiltinLang, code: &str) -> Vec<String> {
     if lang == BuiltinLang::Rust {
         static INCLUDE_RE: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"include_(?:str|bytes)!\s*\(\s*"([^"]+)"\s*\)"#).unwrap()
         });
-        for cap in INCLUDE_RE.captures_iter(code) {
-            record_confined_asset_candidate(
-                &norm_ws,
-                &canon_ws,
-                &caller_dir.join(&cap[1]),
-                &mut assets,
-            );
-        }
-        return assets.into_iter().collect();
+        return INCLUDE_RE
+            .captures_iter(code)
+            .map(|cap| cap[1].to_string())
+            .collect();
     }
 
     if matches!(
@@ -5699,12 +6226,12 @@ fn extract_embedded_assets(
         static PATH_LIT_RE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r#"['"]([A-Za-z0-9_./-]{4,160})['"]"#).unwrap());
         let mut seen_lits = BTreeSet::new();
+        let mut out = Vec::new();
         for cap in PATH_LIT_RE.captures_iter(code) {
             if seen_lits.len() >= 64 {
                 break;
             }
             let lit = cap.get(1).map_or("", |m| m.as_str());
-            // Filter non-path words BEFORE inserting into `seen_lits` so ordinary strings never exhaust the cap!
             if lit.starts_with('/')
                 || lit.starts_with("http")
                 || (!lit.contains('/') && !has_data_or_script_ext(lit))
@@ -5712,16 +6239,66 @@ fn extract_embedded_assets(
             {
                 continue;
             }
-            // Probe both workspace-root-relative (`path.join(ROOT, 'worker/index.js')`) and caller-relative
-            for base in [ws_root, caller_dir.as_path()] {
-                if record_confined_asset_candidate(
-                    &norm_ws,
-                    &canon_ws,
-                    &base.join(lit),
-                    &mut assets,
-                ) {
-                    break;
-                }
+            out.push(lit.to_string());
+        }
+        return out;
+    }
+
+    Vec::new()
+}
+
+fn resolve_raw_embedded_assets(
+    ws_root: &Path,
+    caller_rel: &str,
+    lang: BuiltinLang,
+    raw_lits: &[String],
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> Vec<String> {
+    if raw_lits.is_empty() {
+        return Vec::new();
+    }
+    let canon_ws = match fs_idx.and_then(|i| i.canon_ws.clone()) {
+        Some(c) => c,
+        None => {
+            let Ok(c) = fs::canonicalize(ws_root) else {
+                return Vec::new();
+            };
+            c
+        }
+    };
+    let caller_dir = ws_root
+        .join(caller_rel)
+        .parent()
+        .unwrap_or(ws_root)
+        .to_path_buf();
+    let norm_ws = fs_idx
+        .map(|i| i.norm_ws.clone())
+        .unwrap_or_else(|| normalize_lexically(ws_root));
+    let mut assets = BTreeSet::new();
+
+    if lang == BuiltinLang::Rust {
+        for lit in raw_lits {
+            record_confined_asset_candidate_with_fs(
+                &norm_ws,
+                &canon_ws,
+                &caller_dir.join(lit),
+                fs_idx,
+                &mut assets,
+            );
+        }
+        return assets.into_iter().collect();
+    }
+
+    for lit in raw_lits {
+        for base in [ws_root, caller_dir.as_path()] {
+            if record_confined_asset_candidate_with_fs(
+                &norm_ws,
+                &canon_ws,
+                &base.join(lit),
+                fs_idx,
+                &mut assets,
+            ) {
+                break;
             }
         }
     }
@@ -5736,10 +6313,11 @@ fn has_data_or_script_ext(lit: &str) -> bool {
     )
 }
 
-fn record_confined_asset_candidate(
+fn record_confined_asset_candidate_with_fs(
     norm_ws: &Path,
     canon_ws: &Path,
     raw_cand: &Path,
+    fs_idx: Option<&WorkspaceFsIndex>,
     assets: &mut BTreeSet<String>,
 ) -> bool {
     let cand = normalize_lexically(raw_cand);
@@ -5747,9 +6325,37 @@ fn record_confined_asset_candidate(
         return false;
     };
     let rel = rel_path.to_string_lossy().replace('\\', "/");
-    if rel.is_empty() || rel.split('/').any(|seg| IGNORED_DIRS.contains(&seg)) {
+    if rel.is_empty() || rel.split('/').any(is_ignored_workspace_dir) {
         return false;
     }
+
+    if let Some(idx) = fs_idx {
+        if idx.files_set.contains(&rel) {
+            assets.insert(rel);
+            return true;
+        }
+        if !idx.has_symlinks {
+            if idx.dirs_set.contains(&rel) && rel.contains('/') {
+                let mut files = Vec::new();
+                for sub_rel in idx.files_under_prefix(&rel) {
+                    let rest = &sub_rel[rel.len() + 1..];
+                    if !rest.contains('/') {
+                        if files.len() > 24 {
+                            return false;
+                        }
+                        files.push(sub_rel.clone());
+                    }
+                }
+                if !files.is_empty() {
+                    assets.insert(format!("dir:{rel}"));
+                    assets.extend(files);
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
     let Ok(meta) = fs::symlink_metadata(&cand) else {
         return false;
     };
@@ -5797,20 +6403,91 @@ fn record_confined_asset_candidate(
     false
 }
 
-fn resolve_all_file_imports(
-    ws_root: &Path,
-    caller_rel: &str,
+fn extract_rs_idents_before_colon2(code: &str) -> Vec<String> {
+    let bytes = code.as_bytes();
+    let mut out = BTreeSet::new();
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1] == b':' {
+            let end = i;
+            let mut start = end;
+            while start > 0 {
+                let b = bytes[start - 1];
+                if b.is_ascii_alphanumeric() || b == b'_' {
+                    start -= 1;
+                } else {
+                    break;
+                }
+            }
+            if start < end {
+                if let Ok(ident) = std::str::from_utf8(&bytes[start..end]) {
+                    if !matches!(ident, "crate" | "super" | "self" | "Self" | "std" | "core") {
+                        out.insert(ident.to_string());
+                    }
+                }
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn extract_raw_rebind_data(
     lang: BuiltinLang,
-    code: &str,
-    report: &PolyglotScanReport,
-    ts_aliases: &HashMap<String, TsPathAliases>,
-    rust_packages: &[RustPackageMeta],
-) -> Vec<ResolvedImportEdge> {
-    let mut edges = BTreeSet::new();
+    comment_masked_code: &str,
+    effective_code: &str,
+    raw_source: &str,
+    tree_present: bool,
+) -> RawCausalRebind {
+    let mut r = RawCausalRebind {
+        lang_tag: builtin_lang_to_tag(lang),
+        has_caller_targets: tree_present && lang != BuiltinLang::WebSfc,
+        has_dynamic_dir_load: code_has_dynamic_dir_load(raw_source),
+        raw_asset_lits: extract_raw_asset_literals(lang, effective_code),
+        raw_caller_imports: if tree_present && lang != BuiltinLang::WebSfc {
+            extract_raw_caller_imports(lang, comment_masked_code)
+        } else {
+            Vec::new()
+        },
+        ..Default::default()
+    };
 
     match lang {
         BuiltinLang::Rust => {
-            resolve_rust_imports_and_mods(ws_root, caller_rel, code, rust_packages, &mut edges);
+            static MOD_DECL_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;").unwrap()
+            });
+            for cap in MOD_DECL_RE.captures_iter(comment_masked_code) {
+                r.rs_mods.push(cap[1].to_string());
+            }
+            static USE_STMT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);").unwrap()
+            });
+            for cap in USE_STMT_RE.captures_iter(comment_masked_code) {
+                for expanded in expand_rust_use_tree(cap[1].trim()) {
+                    let parts: Vec<&str> = expanded
+                        .split("::")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if parts.len() < 2 {
+                        continue;
+                    }
+                    let (last_raw, module_segs) = parts.split_last().unwrap();
+                    let (exported_sym, local_sym) = last_raw
+                        .split_once(" as ")
+                        .map_or((*last_raw, *last_raw), |(o, l)| (o.trim(), l.trim()));
+                    r.rs_uses.push(RawRsUseSpec {
+                        module_segs: module_segs.iter().map(|s| (*s).to_string()).collect(),
+                        exported_sym: exported_sym.to_string(),
+                        local_sym: local_sym.to_string(),
+                    });
+                }
+            }
+            r.rs_colon_idents = extract_rs_idents_before_colon2(comment_masked_code);
+            r.rs_has_cargo_bin_exe = comment_masked_code.contains("CARGO_BIN_EXE_");
         }
         BuiltinLang::TypeScript
         | BuiltinLang::Tsx
@@ -5822,21 +6499,11 @@ fn resolve_all_file_imports(
                 )
                 .unwrap()
             });
-            for cap in TS_IMPORT_RE.captures_iter(code) {
-                let spec = &cap[5];
-                let Some(target_file) =
-                    resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases)
-                else {
-                    continue;
-                };
-                if let Some(lead_def) = cap.get(1) {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: lead_def.as_str().to_string(),
-                        exported_name: "default".to_string(),
-                        target_file: target_file.clone(),
-                    });
-                }
-                if let Some(named) = cap.get(2) {
+            for cap in TS_IMPORT_RE.captures_iter(comment_masked_code) {
+                let spec = cap[5].to_string();
+                let lead_default = cap.get(1).map(|m| m.as_str().to_string());
+                let kind = if let Some(named) = cap.get(2) {
+                    let mut items = Vec::new();
                     for part in named.as_str().split(',') {
                         let clean = part.trim().trim_start_matches("type ").trim();
                         if clean.is_empty() {
@@ -5845,55 +6512,192 @@ fn resolve_all_file_imports(
                         let (orig, local) = clean
                             .split_once(" as ")
                             .map_or((clean, clean), |(o, l)| (o.trim(), l.trim()));
-                        edges.insert(ResolvedImportEdge {
-                            local_name: local.to_string(),
-                            exported_name: orig.to_string(),
-                            target_file: target_file.clone(),
-                        });
+                        items.push((orig.to_string(), local.to_string()));
                     }
+                    RawTsBindingKind::Named(items)
                 } else if let Some(ns) = cap.get(3) {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: ns.as_str().to_string(),
-                        exported_name: "*".to_string(),
-                        target_file,
-                    });
+                    RawTsBindingKind::Namespace(ns.as_str().to_string())
                 } else if let Some(def) = cap.get(4) {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: def.as_str().to_string(),
-                        exported_name: "default".to_string(),
-                        target_file,
-                    });
+                    RawTsBindingKind::Default(def.as_str().to_string())
                 } else {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: "*".to_string(),
-                        exported_name: "*".to_string(),
-                        target_file,
-                    });
-                }
+                    RawTsBindingKind::SideEffect
+                };
+                r.ts_imports.push(RawTsImportSpec {
+                    spec,
+                    lead_default,
+                    kind,
+                });
             }
-            // Also extract CommonJS `require('...')` and dynamic `import('...')` string literals!
             static TS_CJS_DYN_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r#"\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"#).unwrap()
             });
-            for cap in TS_CJS_DYN_RE.captures_iter(code) {
-                if let Some(target_file) =
-                    resolve_import_target(ws_root, caller_rel, lang, &cap[1], report, ts_aliases)
-                {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: "*".to_string(),
-                        exported_name: "*".to_string(),
-                        target_file,
-                    });
-                }
+            for cap in TS_CJS_DYN_RE.captures_iter(comment_masked_code) {
+                r.ts_cjs_specs.push(cap[1].to_string());
             }
-            // Implicit Next.js / Workers `/api/...` route edges (`fetch('/api/checkout')` -> `src/app/api/checkout/route.ts`)!
             static API_FETCH_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r#"\b(?:fetch|axios(?:\.[a-z]+)?)\s*\(\s*[`'"](/api/[A-Za-z0-9_./-]+)"#)
                     .unwrap()
             });
-            for cap in API_FETCH_RE.captures_iter(code) {
-                let api_path = cap[1].trim_end_matches('/');
-                if let Some(route_rel) = resolve_implicit_api_route_file(ws_root, api_path) {
+            for cap in API_FETCH_RE.captures_iter(comment_masked_code) {
+                r.ts_api_paths
+                    .push(cap[1].trim_end_matches('/').to_string());
+            }
+        }
+        BuiltinLang::Python => {
+            static PY_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(
+                    r"(?ms)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n#]+))",
+                )
+                .unwrap()
+            });
+            for cap in PY_FROM_RE.captures_iter(comment_masked_code) {
+                let spec = cap[1].to_string();
+                let raw_list = cap
+                    .get(2)
+                    .or_else(|| cap.get(3))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                let cleaned_list: String = raw_list
+                    .lines()
+                    .map(|l| l.split('#').next().unwrap_or(""))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut items = Vec::new();
+                for part in cleaned_list.split(',') {
+                    let clean = part.trim().trim_matches(['(', ')', '\\']);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let (orig, local) = clean
+                        .split_once(" as ")
+                        .map_or((clean, clean), |(o, l)| (o.trim(), l.trim()));
+                    items.push((orig.to_string(), local.to_string()));
+                }
+                r.py_froms.push(RawPyFromSpec { spec, items });
+            }
+            static PY_PLAIN_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)").unwrap()
+            });
+            for cap in PY_PLAIN_IMPORT_RE.captures_iter(comment_masked_code) {
+                for part in cap[1].split(',') {
+                    let clean = part.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    let (mod_spec, local) = clean
+                        .split_once(" as ")
+                        .map_or((clean, clean), |(m, l)| (m.trim(), l.trim()));
+                    r.py_plains.push((mod_spec.to_string(), local.to_string()));
+                }
+            }
+        }
+        BuiltinLang::Go => {
+            static GO_IMP_RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"(?m)^[ \t]*(?:import[ \t]+)?(?:([A-Za-z0-9_]+)[ \t]+)?"([^"]+)""#)
+                    .unwrap()
+            });
+            for cap in GO_IMP_RE.captures_iter(comment_masked_code) {
+                let spec = &cap[2];
+                let alias = cap
+                    .get(1)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_else(|| spec.rsplit('/').next().unwrap_or(spec).to_string());
+                r.go_imports.push((spec.to_string(), alias));
+            }
+        }
+    }
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_raw_file_imports(
+    ws_root: &Path,
+    caller_rel: &str,
+    lang: BuiltinLang,
+    rebind: &RawCausalRebind,
+    report: &PolyglotScanReport,
+    ts_aliases: &HashMap<String, TsPathAliases>,
+    rust_packages: &[RustPackageMeta],
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> Vec<ResolvedImportEdge> {
+    let mut edges = BTreeSet::new();
+
+    match lang {
+        BuiltinLang::Rust => {
+            resolve_raw_rust_imports_and_mods(
+                ws_root,
+                caller_rel,
+                rebind,
+                rust_packages,
+                fs_idx,
+                &mut edges,
+            );
+        }
+        BuiltinLang::TypeScript
+        | BuiltinLang::Tsx
+        | BuiltinLang::JavaScript
+        | BuiltinLang::WebSfc => {
+            for imp in &rebind.ts_imports {
+                let Some(target_file) = resolve_import_target_with_fs(
+                    ws_root, caller_rel, lang, &imp.spec, report, ts_aliases, fs_idx,
+                ) else {
+                    continue;
+                };
+                if let Some(lead_def) = &imp.lead_default {
+                    edges.insert(ResolvedImportEdge {
+                        local_name: lead_def.clone(),
+                        exported_name: "default".to_string(),
+                        target_file: target_file.clone(),
+                    });
+                }
+                match &imp.kind {
+                    RawTsBindingKind::Named(items) => {
+                        for (orig, local) in items {
+                            edges.insert(ResolvedImportEdge {
+                                local_name: local.clone(),
+                                exported_name: orig.clone(),
+                                target_file: target_file.clone(),
+                            });
+                        }
+                    }
+                    RawTsBindingKind::Namespace(ns) => {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: ns.clone(),
+                            exported_name: "*".to_string(),
+                            target_file,
+                        });
+                    }
+                    RawTsBindingKind::Default(def) => {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: def.clone(),
+                            exported_name: "default".to_string(),
+                            target_file,
+                        });
+                    }
+                    RawTsBindingKind::SideEffect => {
+                        edges.insert(ResolvedImportEdge {
+                            local_name: "*".to_string(),
+                            exported_name: "*".to_string(),
+                            target_file,
+                        });
+                    }
+                }
+            }
+            for cjs_spec in &rebind.ts_cjs_specs {
+                if let Some(target_file) = resolve_import_target_with_fs(
+                    ws_root, caller_rel, lang, cjs_spec, report, ts_aliases, fs_idx,
+                ) {
+                    edges.insert(ResolvedImportEdge {
+                        local_name: "*".to_string(),
+                        exported_name: "*".to_string(),
+                        target_file,
+                    });
+                }
+            }
+            for api_path in &rebind.ts_api_paths {
+                if let Some(route_rel) =
+                    resolve_implicit_api_route_file_with_fs(ws_root, api_path, fs_idx)
+                {
                     if route_rel != caller_rel {
                         edges.insert(ResolvedImportEdge {
                             local_name: "fetch".to_string(),
@@ -5905,99 +6709,53 @@ fn resolve_all_file_imports(
             }
         }
         BuiltinLang::Python => {
-            static PY_FROM_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(
-                    r"(?ms)^[ \t]*from[ \t]+([A-Za-z0-9_.]+)[ \t]+import[ \t]+(?:\(([^)]*)\)|([^\r\n#]+))",
-                )
-                .unwrap()
-            });
-            for cap in PY_FROM_RE.captures_iter(code) {
-                let spec = &cap[1];
-                let pkg_target =
-                    resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases);
-                let raw_list = cap
-                    .get(2)
-                    .or_else(|| cap.get(3))
-                    .map(|m| m.as_str())
-                    .unwrap_or("");
-                let cleaned_list: String = raw_list
-                    .lines()
-                    .map(|l| l.split('#').next().unwrap_or(""))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                for part in cleaned_list.split(',') {
-                    let clean = part.trim().trim_matches(['(', ')', '\\']);
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    let (orig, local) = clean
-                        .split_once(" as ")
-                        .map_or((clean, clean), |(o, l)| (o.trim(), l.trim()));
-                    // Check `from pkg import submodule` -> `pkg/submodule.py` first!
-                    let sub_spec = if spec.ends_with('.') {
-                        format!("{spec}{orig}")
+            for pf in &rebind.py_froms {
+                let pkg_target = resolve_import_target_with_fs(
+                    ws_root, caller_rel, lang, &pf.spec, report, ts_aliases, fs_idx,
+                );
+                for (orig, local) in &pf.items {
+                    let sub_spec = if pf.spec.ends_with('.') {
+                        format!("{}{orig}", pf.spec)
                     } else {
-                        format!("{spec}.{orig}")
+                        format!("{}.{orig}", pf.spec)
                     };
-                    if let Some(sub_file) = resolve_import_target(
-                        ws_root, caller_rel, lang, &sub_spec, report, ts_aliases,
+                    if let Some(sub_file) = resolve_import_target_with_fs(
+                        ws_root, caller_rel, lang, &sub_spec, report, ts_aliases, fs_idx,
                     ) {
                         edges.insert(ResolvedImportEdge {
-                            local_name: local.to_string(),
+                            local_name: local.clone(),
                             exported_name: "*".to_string(),
                             target_file: sub_file,
                         });
                     }
                     if let Some(target_file) = &pkg_target {
                         edges.insert(ResolvedImportEdge {
-                            local_name: local.to_string(),
-                            exported_name: orig.to_string(),
+                            local_name: local.clone(),
+                            exported_name: orig.clone(),
                             target_file: target_file.clone(),
                         });
                     }
                 }
             }
-            // Also resolve plain `import foo` / `import pkg.sub as s` (including inside lazy branches)!
-            static PY_PLAIN_IMPORT_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"(?m)^[ \t]*import[ \t]+([A-Za-z0-9_., \t]+)").unwrap()
-            });
-            for cap in PY_PLAIN_IMPORT_RE.captures_iter(code) {
-                for part in cap[1].split(',') {
-                    let clean = part.trim();
-                    if clean.is_empty() {
-                        continue;
-                    }
-                    let (mod_spec, local) = clean
-                        .split_once(" as ")
-                        .map_or((clean, clean), |(m, l)| (m.trim(), l.trim()));
-                    if let Some(target_file) = resolve_import_target(
-                        ws_root, caller_rel, lang, mod_spec, report, ts_aliases,
-                    ) {
-                        edges.insert(ResolvedImportEdge {
-                            local_name: local.to_string(),
-                            exported_name: "*".to_string(),
-                            target_file,
-                        });
-                    }
+            for (mod_spec, local) in &rebind.py_plains {
+                if let Some(target_file) = resolve_import_target_with_fs(
+                    ws_root, caller_rel, lang, mod_spec, report, ts_aliases, fs_idx,
+                ) {
+                    edges.insert(ResolvedImportEdge {
+                        local_name: local.clone(),
+                        exported_name: "*".to_string(),
+                        target_file,
+                    });
                 }
             }
         }
         BuiltinLang::Go => {
-            static GO_IMP_RE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r#"(?m)^[ \t]*(?:import[ \t]+)?(?:([A-Za-z0-9_]+)[ \t]+)?"([^"]+)""#)
-                    .unwrap()
-            });
-            for cap in GO_IMP_RE.captures_iter(code) {
-                let spec = &cap[2];
-                let alias = cap
-                    .get(1)
-                    .map(|m| m.as_str().to_string())
-                    .unwrap_or_else(|| spec.rsplit('/').next().unwrap_or(spec).to_string());
-                if let Some(target_dir) =
-                    resolve_import_target(ws_root, caller_rel, lang, spec, report, ts_aliases)
-                {
+            for (spec, alias) in &rebind.go_imports {
+                if let Some(target_dir) = resolve_import_target_with_fs(
+                    ws_root, caller_rel, lang, spec, report, ts_aliases, fs_idx,
+                ) {
                     edges.insert(ResolvedImportEdge {
-                        local_name: alias,
+                        local_name: alias.clone(),
                         exported_name: "*".to_string(),
                         target_file: target_dir,
                     });
@@ -6009,14 +6767,17 @@ fn resolve_all_file_imports(
     edges.into_iter().collect()
 }
 
-fn resolve_rust_imports_and_mods(
+fn resolve_raw_rust_imports_and_mods(
     ws_root: &Path,
     caller_rel: &str,
-    code: &str,
+    rebind: &RawCausalRebind,
     rust_packages: &[RustPackageMeta],
+    fs_idx: Option<&WorkspaceFsIndex>,
     edges: &mut BTreeSet<ResolvedImportEdge>,
 ) {
-    let norm_ws = normalize_lexically(ws_root);
+    let norm_ws = fs_idx
+        .map(|i| i.norm_ws.clone())
+        .unwrap_or_else(|| normalize_lexically(ws_root));
     let caller_full = ws_root.join(caller_rel);
     let caller_dir = caller_full.parent().unwrap_or(ws_root);
     let caller_stem = caller_full
@@ -6045,66 +6806,56 @@ fn resolve_rust_imports_and_mods(
         .unwrap_or_else(|| caller_dir.to_path_buf());
 
     // 1. Submodule declarations: `(pub )?mod foo;`
-    static MOD_DECL_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;").unwrap()
-    });
     let mod_base_dir = if matches!(caller_stem, "lib" | "main" | "mod") {
         caller_dir.to_path_buf()
     } else {
         caller_dir.join(caller_stem)
     };
-    for cap in MOD_DECL_RE.captures_iter(code) {
-        let mname = &cap[1];
+    for mname in &rebind.rs_mods {
         for cand in [
             mod_base_dir.join(format!("{mname}.rs")),
             mod_base_dir.join(mname).join("mod.rs"),
         ] {
-            if cand.is_file() {
-                if let Ok(rel) = normalize_lexically(&cand).strip_prefix(&norm_ws) {
-                    edges.insert(ResolvedImportEdge {
-                        local_name: mname.to_string(),
-                        exported_name: "*".to_string(),
-                        target_file: rel.to_string_lossy().replace('\\', "/"),
-                    });
-                    break;
-                }
+            let Ok(rel_p) = normalize_lexically(&cand)
+                .strip_prefix(&norm_ws)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+            else {
+                continue;
+            };
+            let exists = match fs_idx {
+                Some(idx) => idx.contains_file(ws_root, &rel_p),
+                None => cand.is_file(),
+            };
+            if exists {
+                edges.insert(ResolvedImportEdge {
+                    local_name: mname.clone(),
+                    exported_name: "*".to_string(),
+                    target_file: rel_p,
+                });
+                break;
             }
         }
     }
 
-    // 2. `use ...;` statements (including multi-line and braced `{a, b as c}`)
-    static USE_STMT_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);").unwrap());
-    for cap in USE_STMT_RE.captures_iter(code) {
-        for expanded in expand_rust_use_tree(cap[1].trim()) {
-            let parts: Vec<&str> = expanded
-                .split("::")
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.len() < 2 {
-                continue;
-            }
-            let (last_raw, module_segs) = parts.split_last().unwrap();
-            let (exported_sym, local_sym) = last_raw
-                .split_once(" as ")
-                .map_or((*last_raw, *last_raw), |(o, l)| (o.trim(), l.trim()));
-
-            if let Some(target_file) = resolve_rust_module_segments(
-                &norm_ws,
-                caller_dir,
-                caller_stem,
-                &own_src_dir,
-                rust_packages,
-                module_segs,
-                exported_sym,
-            ) {
-                edges.insert(ResolvedImportEdge {
-                    local_name: local_sym.to_string(),
-                    exported_name: exported_sym.to_string(),
-                    target_file,
-                });
-            }
+    // 2. `use ...;` statements
+    for u in &rebind.rs_uses {
+        let seg_refs: Vec<&str> = u.module_segs.iter().map(String::as_str).collect();
+        if let Some(target_file) = resolve_rust_module_segments(
+            ws_root,
+            &norm_ws,
+            caller_dir,
+            caller_stem,
+            &own_src_dir,
+            rust_packages,
+            &seg_refs,
+            &u.exported_sym,
+            fs_idx,
+        ) {
+            edges.insert(ResolvedImportEdge {
+                local_name: u.local_sym.clone(),
+                exported_name: u.exported_sym.clone(),
+                target_file,
+            });
         }
     }
 
@@ -6113,7 +6864,11 @@ fn resolve_rust_imports_and_mods(
         if owning_pkg.is_some_and(|own| own.name == pkg.name) {
             continue;
         }
-        if code.contains(&format!("{}::", pkg.norm_name)) {
+        if rebind
+            .rs_colon_idents
+            .iter()
+            .any(|id| id.ends_with(&pkg.norm_name))
+        {
             if let Some(lib_rel) = &pkg.lib_entry {
                 edges.insert(ResolvedImportEdge {
                     local_name: pkg.norm_name.clone(),
@@ -6125,7 +6880,11 @@ fn resolve_rust_imports_and_mods(
     }
     if (caller_rel.contains("/tests/") || caller_rel.starts_with("tests/"))
         && owning_pkg.is_some_and(|pkg| {
-            code.contains(&format!("{}::", pkg.norm_name)) || code.contains("CARGO_BIN_EXE_")
+            rebind.rs_has_cargo_bin_exe
+                || rebind
+                    .rs_colon_idents
+                    .iter()
+                    .any(|id| id.ends_with(&pkg.norm_name))
         })
     {
         if let Some(pkg) = owning_pkg {
@@ -6193,7 +6952,9 @@ fn expand_rust_use_tree(tree: &str) -> Vec<String> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_rust_module_segments(
+    ws_root: &Path,
     norm_ws: &Path,
     caller_dir: &Path,
     caller_stem: &str,
@@ -6201,6 +6962,7 @@ fn resolve_rust_module_segments(
     rust_packages: &[RustPackageMeta],
     module_segs: &[&str],
     exported_sym: &str,
+    fs_idx: Option<&WorkspaceFsIndex>,
 ) -> Option<String> {
     let first = *module_segs.first()?;
     let (base_dir, rem_segs, pkg_entry_fallback): (PathBuf, &[&str], Option<PathBuf>) = match first
@@ -6245,14 +7007,15 @@ fn resolve_rust_module_segments(
     };
 
     let to_rel = |cand: &Path| -> Option<String> {
-        if cand.is_file() {
-            normalize_lexically(cand)
-                .strip_prefix(norm_ws)
-                .ok()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        } else {
-            None
-        }
+        let rel = normalize_lexically(cand)
+            .strip_prefix(norm_ws)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))?;
+        let exists = match fs_idx {
+            Some(idx) => idx.contains_file(ws_root, &rel),
+            None => cand.is_file(),
+        };
+        exists.then_some(rel)
     };
 
     // Also handle `use super::Foo;` where `rem_segs` is empty (`super` file itself is `caller_dir.rs` or `caller_dir/mod.rs`)
@@ -6406,6 +7169,191 @@ mod tests {
         assert!(
             !ids.contains(&"rust.test:demo-app:unrelated"),
             "unrelated integration test must NOT be woken up: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn commented_out_imports_never_create_false_causal_edges_and_sfc_tsx_parses_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"demo"}"#).unwrap();
+        fs::write(
+            root.join("src/dead_dep.ts"),
+            "export function ghost() { return 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/real_dep.ts"),
+            "export function activeHelper() { return 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/consumer.ts"),
+            "// import { ghost } from './dead_dep';\n/* import './dead_dep'; */\nimport { activeHelper } from './real_dep';\nexport const v = activeHelper();\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/Badge.vue"),
+            "<script lang=\"tsx\">\nimport { activeHelper } from './real_dep';\nexport function renderBadge() {\n  return <div class=\"badge\">{activeHelper()}</div>;\n}\n</script>\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/Hero.astro"),
+            "---\nimport { activeHelper } from './real_dep';\nexport function heroView() {\n  return <section>{activeHelper()}</section>;\n}\n---\n<main />\n",
+        )
+        .unwrap();
+
+        // Also test Rust doc-comment `/// use ...`
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo-rs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/unused.rs"), "pub fn old() {}\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod unused;\n/// Example:\n/// use crate::unused::old;\npub fn live() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        let graph = CausalWorkspaceGraph::build(root);
+
+        let consumer = graph.files.get("src/consumer.ts").unwrap();
+        assert!(
+            !consumer
+                .imports
+                .iter()
+                .any(|imp| imp.target_file == "src/dead_dep.ts"),
+            "commented-out TS imports must not pollute causal edges: {:?}",
+            consumer.imports
+        );
+        assert!(consumer
+            .imports
+            .iter()
+            .any(|imp| imp.target_file == "src/real_dep.ts"));
+
+        let rs_lib = graph.files.get("src/lib.rs").unwrap();
+        assert!(
+            !rs_lib
+                .imports
+                .iter()
+                .any(|imp| imp.target_file == "src/unused.rs" && imp.exported_name == "old"),
+            "Rust doc-comment `/// use ...` must not create fake symbol import edge: {:?}",
+            rs_lib.imports
+        );
+
+        let vue_node = graph.files.get("src/Badge.vue").unwrap();
+        assert!(
+            vue_node.symbols.iter().any(|s| s.name == "renderBadge"),
+            "Vue <script lang=\"tsx\"> must extract TSX function symbol: {:?}",
+            vue_node.symbols
+        );
+        assert!(vue_node
+            .call_sites
+            .iter()
+            .any(|c| c.callee == "activeHelper"));
+
+        let astro_node = graph.files.get("src/Hero.astro").unwrap();
+        assert!(
+            astro_node.symbols.iter().any(|s| s.name == "heroView"),
+            "Astro TSX frontmatter must extract function symbol: {:?}",
+            astro_node.symbols
+        );
+    }
+
+    #[test]
+    fn incremental_refresh_zero_change_and_topology_rebind_match_fresh_build_identically() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+
+        fs::create_dir_all(root.join("src/feature")).unwrap();
+        fs::create_dir_all(root.join("src/app/api/pay")).unwrap();
+        fs::create_dir_all(root.join("worker/migrations")).unwrap();
+        fs::write(root.join("package.json"), r#"{"name":"rebind-demo"}"#).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/feature.ts"),
+            "export function runFeature() { return 'file'; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("worker/migrations/001.sql"),
+            "CREATE TABLE t(id INT);\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/consumer.ts"),
+            "import { runFeature } from '@/feature';\nimport 'react';\nconst sqlDir = 'worker/migrations';\nexport async function go() { await fetch('/api/pay'); return runFeature(); }\n",
+        )
+        .unwrap();
+
+        let mut inc = CausalWorkspaceGraph::build(root);
+        // 1. 0-change fast path returns 0
+        assert_eq!(inc.refresh_incremental(root), 0);
+
+        // 2. +1 file: add Next.js implicit route `src/app/api/pay/route.ts` and new SQL asset `002.sql`
+        // WITHOUT modifying `src/consumer.ts`!
+        fs::write(
+            root.join("src/app/api/pay/route.ts"),
+            "export async function POST() { return new Response('ok'); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("worker/migrations/002.sql"),
+            "ALTER TABLE t ADD COLUMN name TEXT;\n",
+        )
+        .unwrap();
+        assert!(inc.refresh_incremental(root) > 0);
+        let fresh_after_add = CausalWorkspaceGraph::build(root);
+        assert_eq!(inc.reverse_importers, fresh_after_add.reverse_importers);
+        assert_eq!(inc.asset_embedders, fresh_after_add.asset_embedders);
+        for (k, node) in &fresh_after_add.files {
+            let inc_node = &inc.files[k];
+            assert_eq!(inc_node.imports, node.imports, "imports mismatch on {k}");
+            assert_eq!(
+                inc_node.caller_targets, node.caller_targets,
+                "caller_targets mismatch on {k}"
+            );
+            assert_eq!(
+                inc_node.embedded_assets, node.embedded_assets,
+                "embedded_assets mismatch on {k}"
+            );
+        }
+
+        // 3. Remove `src/feature.ts` and add `src/feature/index.ts` (barrel replacement!)
+        // WITHOUT modifying `src/consumer.ts`!
+        fs::remove_file(root.join("src/feature.ts")).unwrap();
+        fs::write(
+            root.join("src/feature/index.ts"),
+            "export function runFeature() { return 'barrel'; }\n",
+        )
+        .unwrap();
+        assert!(inc.refresh_incremental(root) > 0);
+        let fresh_after_barrel = CausalWorkspaceGraph::build(root);
+        assert_eq!(inc.reverse_importers, fresh_after_barrel.reverse_importers);
+        assert_eq!(
+            inc.files["src/consumer.ts"].imports,
+            fresh_after_barrel.files["src/consumer.ts"].imports
+        );
+        assert_eq!(
+            inc.files["src/consumer.ts"].caller_targets,
+            fresh_after_barrel.files["src/consumer.ts"].caller_targets
+        );
+
+        // 4. Delete `src/app/api/pay/route.ts` (-1 file!) WITHOUT modifying `src/consumer.ts`
+        fs::remove_file(root.join("src/app/api/pay/route.ts")).unwrap();
+        assert!(inc.refresh_incremental(root) > 0);
+        let fresh_after_del = CausalWorkspaceGraph::build(root);
+        assert_eq!(inc.reverse_importers, fresh_after_del.reverse_importers);
+        assert_eq!(
+            inc.files["src/consumer.ts"].imports,
+            fresh_after_del.files["src/consumer.ts"].imports
         );
     }
 }

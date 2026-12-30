@@ -1,18 +1,54 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use muninn_protocol::CheckpointEntry;
+use muninn_recorder::git_store::{discover_git_repo, GitRepoPaths};
 use serde::{Deserialize, Serialize};
+
+use crate::merkle::{
+    compute_git_object_sha1, hex_to_sha1, restore_working_tree_merkle, scan_working_tree_pure,
+    write_loose_object_if_missing, BuiltMerkleTree, CurTreeRef, MerkleRestoreOutcome,
+    PureScanOutcome,
+};
 
 const MAX_CHECKPOINTS: usize = 50;
 pub const AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES: u64 = 1_048_576; // 1 MiB
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn next_unique_path(dir: &Path, stem: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!("{stem}.{}.{seq}", std::process::id()))
+}
+
+fn acquire_timeline_lock(git_dir: &Path) -> Result<File> {
+    let state_dir = git_dir.join("muninn");
+    fs::create_dir_all(&state_dir)?;
+    let lock_file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state_dir.join("timeline.lock"))?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TimelineState {
@@ -21,25 +57,21 @@ pub struct TimelineState {
     pub redo_stack: Vec<CheckpointEntry>,
 }
 
-pub fn resolve_git_toplevel_and_gitdir(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
-    let out = Command::new("git")
-        .args([
-            "-C",
-            &cwd.to_string_lossy(),
-            "rev-parse",
-            "--show-toplevel",
-            "--absolute-git-dir",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
+fn discover_repo(cwd: &Path) -> Option<GitRepoPaths> {
+    if !cwd.exists() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let top = PathBuf::from(lines.next()?.trim());
-    let gdir = PathBuf::from(lines.next()?.trim());
-    Some((top, gdir))
+    if cwd.is_absolute() {
+        discover_git_repo(cwd)
+    } else {
+        let abs = fs::canonicalize(cwd).ok()?;
+        discover_git_repo(&abs)
+    }
+}
+
+pub fn resolve_git_toplevel_and_gitdir(cwd: &Path) -> Option<(PathBuf, PathBuf)> {
+    let repo = discover_repo(cwd)?;
+    Some((repo.repo_top, repo.git_dir))
 }
 
 fn timeline_file(git_dir: &Path) -> PathBuf {
@@ -50,6 +82,22 @@ fn legacy_timeline_file(git_dir: &Path) -> PathBuf {
     git_dir.join("cm").join("timeline.json")
 }
 
+fn backup_corrupt_timeline(path: &Path) {
+    let ts = Utc::now().timestamp_millis();
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("timeline.json");
+    let mut backup = path.with_file_name(format!("{fname}.corrupt.{ts}"));
+    if backup.exists() {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        backup = path.with_file_name(format!("{fname}.corrupt.{ts}.{seq}"));
+    }
+    if fs::rename(path, &backup).is_err() {
+        let _ = fs::copy(path, &backup);
+    }
+}
+
 fn load_state(git_dir: &Path) -> TimelineState {
     let primary = timeline_file(git_dir);
     let path = if primary.is_file() {
@@ -57,21 +105,190 @@ fn load_state(git_dir: &Path) -> TimelineState {
     } else {
         legacy_timeline_file(git_dir)
     };
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(bytes) = fs::read(&path) else {
+        return TimelineState::default();
+    };
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return TimelineState::default();
+    }
+    match serde_json::from_slice::<TimelineState>(&bytes) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            backup_corrupt_timeline(&path);
+            TimelineState::default()
+        }
+    }
 }
 
 fn save_state(git_dir: &Path, state: &TimelineState) -> Result<()> {
     let state_dir = git_dir.join("muninn");
     fs::create_dir_all(&state_dir)?;
-    fs::write(timeline_file(git_dir), serde_json::to_string_pretty(state)?)?;
+    let target = timeline_file(git_dir);
+    let bytes = serde_json::to_vec_pretty(state)?;
+    let tmp = next_unique_path(&state_dir, "timeline.json.tmp");
+    fs::write(&tmp, &bytes)?;
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&target);
+        if let Err(err2) = fs::rename(&tmp, &target) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err2).with_context(|| {
+                format!(
+                    "atomic rename failed for {} (initial error: {err})",
+                    target.display()
+                )
+            });
+        }
+    }
     Ok(())
+}
+
+fn packed_refs_contains(common_git_dir: &Path, ref_name: &str) -> bool {
+    let packed = common_git_dir.join("packed-refs");
+    let Ok(text) = fs::read_to_string(&packed) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let l = line.trim();
+        !l.is_empty()
+            && !l.starts_with('#')
+            && !l.starts_with('^')
+            && l.split_once(' ')
+                .is_some_and(|(_, rname)| rname.trim() == ref_name)
+    })
+}
+
+fn delete_checkpoint_ref(repo: &GitRepoPaths, seq: u64) {
+    for prefix in ["refs/muninn/checkpoints", "refs/cm/checkpoints"] {
+        let ref_rel = format!("{prefix}/{seq}");
+        let loose_common = repo.common_git_dir.join(&ref_rel);
+        if loose_common.is_file() {
+            let _ = fs::remove_file(&loose_common);
+        }
+        if repo.git_dir != repo.common_git_dir {
+            let loose_wt = repo.git_dir.join(&ref_rel);
+            if loose_wt.is_file() {
+                let _ = fs::remove_file(&loose_wt);
+            }
+        }
+        if packed_refs_contains(&repo.common_git_dir, &ref_rel) {
+            let _ = Command::new("git")
+                .args([
+                    "-C",
+                    &repo.repo_top.to_string_lossy(),
+                    "update-ref",
+                    "-d",
+                    &ref_rel,
+                ])
+                .output();
+        }
+    }
+}
+
+/// Write a parentless loose Git `commit` object and atomically update
+/// `<common_git_dir>/refs/muninn/checkpoints/<seq>` with 0 subprocesses!
+fn pin_checkpoint_commit_ref(
+    repo: &GitRepoPaths,
+    seq: u64,
+    label: &str,
+    tree_oid: &str,
+) -> Result<()> {
+    if hex_to_sha1(tree_oid).is_none() {
+        // Fallback for non-SHA-1 (e.g. SHA-256) repos
+        let commit_out = Command::new("git")
+            .args([
+                "-C",
+                &repo.repo_top.to_string_lossy(),
+                "commit-tree",
+                tree_oid,
+                "-m",
+                &format!("muninn-checkpoint-{seq}: {label}"),
+            ])
+            .env("GIT_AUTHOR_NAME", "muninn-timeline")
+            .env("GIT_AUTHOR_EMAIL", "muninn@localhost")
+            .env("GIT_COMMITTER_NAME", "muninn-timeline")
+            .env("GIT_COMMITTER_EMAIL", "muninn@localhost")
+            .output()?;
+        if commit_out.status.success() {
+            let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
+                .trim()
+                .to_string();
+            let _ = Command::new("git")
+                .args([
+                    "-C",
+                    &repo.repo_top.to_string_lossy(),
+                    "update-ref",
+                    &format!("refs/muninn/checkpoints/{seq}"),
+                    &commit_oid,
+                ])
+                .output();
+        }
+        return Ok(());
+    }
+
+    let ts = Utc::now().timestamp().max(0);
+    let clean_label = label.replace('\0', "");
+    let commit_body = format!(
+        "tree {tree_oid}\nauthor muninn-timeline <muninn@localhost> {ts} +0000\ncommitter muninn-timeline <muninn@localhost> {ts} +0000\n\nmuninn-checkpoint-{seq}: {clean_label}\n"
+    );
+    let commit_sha = compute_git_object_sha1("commit", commit_body.as_bytes());
+    let commit_oid =
+        write_loose_object_if_missing(repo, "commit", commit_body.as_bytes(), &commit_sha)?;
+
+    let ref_path = repo
+        .common_git_dir
+        .join("refs/muninn/checkpoints")
+        .join(seq.to_string());
+    if let Some(parent) = ref_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stage_dir = repo.common_git_dir.join("muninn");
+    fs::create_dir_all(&stage_dir)?;
+    let tmp_ref = next_unique_path(&stage_dir, "checkpoint_ref.tmp");
+    let payload = format!("{commit_oid}\n");
+    fs::write(&tmp_ref, payload.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp_ref, &ref_path) {
+        let _ = fs::remove_file(&ref_path);
+        if let Err(err2) = fs::rename(&tmp_ref, &ref_path) {
+            let _ = fs::remove_file(&tmp_ref);
+            return Err(err2).with_context(|| {
+                format!(
+                    "failed updating checkpoint ref {} (initial error: {err})",
+                    ref_path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
+fn find_large_untracked_files_via_git(repo_top: &Path, limit: u64) -> Result<Vec<String>> {
+    let out = Command::new("git")
+        .args([
+            "-C",
+            &repo_top.to_string_lossy(),
+            "ls-files",
+            "-z",
+            "-o",
+            "--exclude-standard",
+        ])
+        .output()?;
+    let mut large = Vec::new();
+    for rel in parse_nul_paths(&out.stdout) {
+        let full = repo_top.join(&rel);
+        let is_large_regular_file = fs::symlink_metadata(&full)
+            .map(|m| m.file_type().is_file() && m.len() > limit)
+            .unwrap_or(false);
+        if is_large_regular_file {
+            large.push(rel);
+        }
+    }
+    Ok(large)
 }
 
 struct CaptureResult {
     tree_oid: String,
+    built_tree: Option<BuiltMerkleTree>,
+    attrs: Option<crate::git_index::AttributeEvaluator>,
     changed: Vec<String>,
     untracked: Vec<String>,
     skipped_large_untracked: Vec<String>,
@@ -89,7 +306,6 @@ fn parse_porcelain_z_status(raw: &[u8]) -> (Vec<String>, Vec<String>) {
         let y = entry[1] as char;
         let rel = String::from_utf8_lossy(&entry[3..]).to_string();
         if matches!(x, 'R' | 'C') || matches!(y, 'R' | 'C') {
-            // `-z` outputs a second NUL-terminated original path for renames/copies.
             let _ = parts.next();
         }
         if x == '?' && y == '?' {
@@ -108,24 +324,41 @@ fn parse_nul_paths(raw: &[u8]) -> HashSet<String> {
         .collect()
 }
 
-fn capture_working_tree_commit(
+/// Capture working-tree snapshot tree & blobs (pure-Rust fast path first, falling back to
+/// shadow-index `git` only when filters/CRLF/submodules/conflict-stages/split-index are active).
+fn capture_working_tree_snapshot(
+    repo: &GitRepoPaths,
+    max_untracked_bytes: Option<u64>,
+) -> Result<CaptureResult> {
+    if let PureScanOutcome::Captured(res) =
+        scan_working_tree_pure(repo, max_untracked_bytes, true, true)?
+    {
+        return Ok(CaptureResult {
+            tree_oid: res.tree_oid,
+            built_tree: Some(res.built_tree),
+            attrs: Some(res.attrs),
+            changed: res.changed,
+            untracked: res.untracked,
+            skipped_large_untracked: res.skipped_large_untracked,
+        });
+    }
+    capture_working_tree_via_git(&repo.repo_top, &repo.git_dir, max_untracked_bytes)
+}
+
+fn capture_working_tree_via_git(
     repo_top: &Path,
     git_dir: &Path,
-    seq: u64,
-    label: &str,
     max_untracked_bytes: Option<u64>,
 ) -> Result<CaptureResult> {
     let state_dir = git_dir.join("muninn");
     fs::create_dir_all(&state_dir)?;
-    let temp_index = state_dir.join("temp.index");
+    let temp_index = next_unique_path(&state_dir, "temp.index");
+    let _temp_guard = TempFileGuard(temp_index.clone());
     let real_index = git_dir.join("index");
     if real_index.is_file() {
         let _ = fs::copy(&real_index, &temp_index);
-    } else if temp_index.is_file() {
-        let _ = fs::remove_file(&temp_index);
     }
 
-    // Collect human-readable summary of dirty & untracked files (NUL-delimited for raw UTF-8 paths)
     let status_out = Command::new("git")
         .args([
             "-C",
@@ -136,30 +369,29 @@ fn capture_working_tree_commit(
             "-uall",
         ])
         .output()?;
-    let (changed, all_untracked) = parse_porcelain_z_status(&status_out.stdout);
+    let (mut changed, all_untracked) = parse_porcelain_z_status(&status_out.stdout);
 
-    let (staged_untracked, skipped_large_untracked) = if let Some(limit) = max_untracked_bytes {
-        let mut small = Vec::new();
-        let mut skipped = Vec::new();
-        for rel in all_untracked {
-            let full = repo_top.join(&rel);
-            let is_large = fs::metadata(&full)
-                .map(|m| m.is_file() && m.len() > limit)
-                .unwrap_or(false);
-            if is_large {
-                skipped.push(rel);
-            } else {
-                small.push(rel);
+    let (mut staged_untracked, mut skipped_large_untracked) =
+        if let Some(limit) = max_untracked_bytes {
+            let mut small = Vec::new();
+            let mut skipped = Vec::new();
+            for rel in all_untracked {
+                let full = repo_top.join(&rel);
+                let is_large = fs::symlink_metadata(&full)
+                    .map(|m| m.file_type().is_file() && m.len() > limit)
+                    .unwrap_or(false);
+                if is_large {
+                    skipped.push(rel);
+                } else {
+                    small.push(rel);
+                }
             }
-        }
-        (small, skipped)
-    } else {
-        (all_untracked, Vec::new())
-    };
+            (small, skipped)
+        } else {
+            (all_untracked, Vec::new())
+        };
 
-    // Stage into isolated `temp.index` (respects .gitignore, never touches user's real index!)
     if max_untracked_bytes.is_some() {
-        // 1. Stage all tracked file modifications/deletions regardless of file size
         let upd_out = Command::new("git")
             .args([
                 "-C",
@@ -181,7 +413,6 @@ fn capture_working_tree_commit(
             );
         }
 
-        // 2. Stage only untracked files <= size limit via `--pathspec-from-file=- --pathspec-file-nul`
         if !staged_untracked.is_empty() {
             let mut child = Command::new("git")
                 .args([
@@ -251,39 +482,15 @@ fn capture_working_tree_commit(
     }
     let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
 
-    // Wrap tree in a parentless commit under `refs/muninn/checkpoints/<seq>` so `git fsck` is 100% happy,
-    // `git gc` preserves blobs, and `git log` / `git branch` remain completely untouched!
-    let commit_out = Command::new("git")
-        .args([
-            "-C",
-            &repo_top.to_string_lossy(),
-            "commit-tree",
-            &tree_oid,
-            "-m",
-            &format!("muninn-checkpoint-{seq}: {label}"),
-        ])
-        .env("GIT_AUTHOR_NAME", "muninn-timeline")
-        .env("GIT_AUTHOR_EMAIL", "muninn@localhost")
-        .env("GIT_COMMITTER_NAME", "muninn-timeline")
-        .env("GIT_COMMITTER_EMAIL", "muninn@localhost")
-        .output()?;
-    if commit_out.status.success() {
-        let commit_oid = String::from_utf8_lossy(&commit_out.stdout)
-            .trim()
-            .to_string();
-        let _ = Command::new("git")
-            .args([
-                "-C",
-                &repo_top.to_string_lossy(),
-                "update-ref",
-                &format!("refs/muninn/checkpoints/{seq}"),
-                &commit_oid,
-            ])
-            .output();
-    }
+    changed.sort();
+    changed.dedup();
+    staged_untracked.sort();
+    skipped_large_untracked.sort();
 
     Ok(CaptureResult {
         tree_oid,
+        built_tree: None,
+        attrs: None,
         changed,
         untracked: staged_untracked,
         skipped_large_untracked,
@@ -296,15 +503,13 @@ fn create_checkpoint_internal(
     label: &str,
     max_untracked_bytes: Option<u64>,
 ) -> Result<Option<CheckpointEntry>> {
-    let Some((repo_top, git_dir)) = resolve_git_toplevel_and_gitdir(cwd) else {
+    let Some(repo) = discover_repo(cwd) else {
         return Ok(None);
     };
-    let mut state = load_state(&git_dir);
-    state.next_seq += 1;
-    let seq = state.next_seq;
+    let _lock = acquire_timeline_lock(&repo.git_dir)?;
+    let mut state = load_state(&repo.git_dir);
 
-    let captured =
-        capture_working_tree_commit(&repo_top, &git_dir, seq, label, max_untracked_bytes)?;
+    let captured = capture_working_tree_snapshot(&repo, max_untracked_bytes)?;
 
     if let Some(last) = state.checkpoints.last() {
         if last.tree_oid == captured.tree_oid
@@ -313,6 +518,10 @@ fn create_checkpoint_internal(
             return Ok(Some(last.clone()));
         }
     }
+
+    state.next_seq += 1;
+    let seq = state.next_seq;
+    pin_checkpoint_commit_ref(&repo, seq, label, &captured.tree_oid)?;
 
     let entry = CheckpointEntry {
         id: format!("cp-{seq}"),
@@ -326,27 +535,19 @@ fn create_checkpoint_internal(
         skipped_large_untracked: captured.skipped_large_untracked,
     };
     state.checkpoints.push(entry.clone());
-    // Any new forward checkpoint clears stale redo history
-    state.redo_stack.clear();
+    // Any new forward checkpoint clears stale redo history and its checkpoint refs
+    for stale_redo in state.redo_stack.drain(..) {
+        delete_checkpoint_ref(&repo, stale_redo.seq);
+    }
 
     if state.checkpoints.len() > MAX_CHECKPOINTS {
         let drain_count = state.checkpoints.len() - MAX_CHECKPOINTS;
         for old in state.checkpoints.drain(..drain_count) {
-            for prefix in ["refs/muninn/checkpoints", "refs/cm/checkpoints"] {
-                let _ = Command::new("git")
-                    .args([
-                        "-C",
-                        &repo_top.to_string_lossy(),
-                        "update-ref",
-                        "-d",
-                        &format!("{prefix}/{}", old.seq),
-                    ])
-                    .output();
-            }
+            delete_checkpoint_ref(&repo, old.seq);
         }
     }
 
-    save_state(&git_dir, &state)?;
+    save_state(&repo.git_dir, &state)?;
     Ok(Some(entry))
 }
 
@@ -371,18 +572,17 @@ pub fn create_auto_checkpoint(
 }
 
 pub fn list_checkpoints(cwd: &Path) -> Result<TimelineState> {
-    let (_, git_dir) =
-        resolve_git_toplevel_and_gitdir(cwd).context("Not inside a Git repository")?;
-    Ok(load_state(&git_dir))
+    let repo = discover_repo(cwd).context("Not inside a Git repository")?;
+    let _lock = acquire_timeline_lock(&repo.git_dir)?;
+    Ok(load_state(&repo.git_dir))
 }
 
-fn restore_working_tree_to_oid(
+fn restore_working_tree_via_git(
     repo_top: &Path,
     git_dir: &Path,
     tree_oid: &str,
     preserve_untracked: &HashSet<String>,
 ) -> Result<()> {
-    // 1. List all non-ignored files currently in working tree
     let cur_ls = Command::new("git")
         .args([
             "-C",
@@ -395,7 +595,6 @@ fn restore_working_tree_to_oid(
         .output()?;
     let current_files = parse_nul_paths(&cur_ls.stdout);
 
-    // 2. List all files inside target `tree_oid`
     let tgt_ls = Command::new("git")
         .args([
             "-C",
@@ -415,11 +614,10 @@ fn restore_working_tree_to_oid(
     }
     let target_files = parse_nul_paths(&tgt_ls.stdout);
 
-    // 3. Checkout target tree files into working directory via temporary index (leaves user's real staging index clean!)
     let state_dir = git_dir.join("muninn");
-    let _ = fs::create_dir_all(&state_dir);
-    let temp_restore_idx = state_dir.join("restore.index");
-    let _ = fs::remove_file(&temp_restore_idx);
+    fs::create_dir_all(&state_dir)?;
+    let temp_restore_idx = next_unique_path(&state_dir, "restore.index");
+    let _restore_guard = TempFileGuard(temp_restore_idx.clone());
 
     let read_out = Command::new("git")
         .args(["-C", &repo_top.to_string_lossy(), "read-tree", tree_oid])
@@ -450,16 +648,18 @@ fn restore_working_tree_to_oid(
             String::from_utf8_lossy(&co_out.stderr)
         );
     }
-    let _ = fs::remove_file(&temp_restore_idx);
 
-    // 4. Remove files that were created AFTER the target snapshot, EXCEPT skipped large untracked files
     for extra in current_files.difference(&target_files) {
         if preserve_untracked.contains(extra) {
             continue;
         }
         let p = repo_top.join(extra);
-        if p.is_file() {
-            let _ = fs::remove_file(&p);
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            let ft = meta.file_type();
+            if (ft.is_file() || ft.is_symlink()) && fs::remove_file(&p).is_err() && ft.is_symlink()
+            {
+                let _ = fs::remove_dir(&p);
+            }
         }
     }
 
@@ -468,15 +668,13 @@ fn restore_working_tree_to_oid(
 
 /// Revert working directory to a previous checkpoint while automatically saving current live edits onto `redo_stack`!
 pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEntry> {
-    let (repo_top, git_dir) =
-        resolve_git_toplevel_and_gitdir(cwd).context("Not inside a Git repository")?;
-    let mut state = load_state(&git_dir);
+    let repo = discover_repo(cwd).context("Not inside a Git repository")?;
+    let _lock = acquire_timeline_lock(&repo.git_dir)?;
+    let mut state = load_state(&repo.git_dir);
     if state.checkpoints.is_empty() {
         bail!("No checkpoints recorded yet in this repository.");
     }
 
-    // Decide whether the pre-undo redo snapshot should apply the >1 MB untracked filter:
-    // keep manual `cli` checkpoints full-tree, while auto-checkpoints never bloat `.git/objects` on undo.
     let tentative_idx =
         match target_id_or_steps {
             Some(arg) if arg.starts_with("cp-") => state
@@ -500,18 +698,12 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         Some(AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES)
     };
 
-    // Snapshot current live working tree first so `cm redo` can ALWAYS recover 100% of hand-written code!
+    // Snapshot current live working tree first so `muninn redo` can ALWAYS recover 100% of hand-written code!
     state.next_seq += 1;
     let redo_seq = state.next_seq;
-    let cur = capture_working_tree_commit(
-        &repo_top,
-        &git_dir,
-        redo_seq,
-        "pre-undo-live-state",
-        redo_limit,
-    )?;
+    let mut cur = capture_working_tree_snapshot(&repo, redo_limit)?;
+    pin_checkpoint_commit_ref(&repo, redo_seq, "pre-undo-live-state", &cur.tree_oid)?;
 
-    // Pick target checkpoint: if latest checkpoint equals current tree and no explicit id given, step back one more!
     let target_idx = match target_id_or_steps {
         Some(arg) if arg.starts_with("cp-") => tentative_idx,
         Some(num_str) => {
@@ -541,6 +733,7 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         }
     }
 
+    let cur_tree_oid = cur.tree_oid.clone();
     state.redo_stack.push(CheckpointEntry {
         id: format!("redo-{redo_seq}"),
         seq: redo_seq,
@@ -553,21 +746,78 @@ pub fn undo(cwd: &Path, target_id_or_steps: Option<&str>) -> Result<CheckpointEn
         skipped_large_untracked: cur.skipped_large_untracked,
     });
 
-    restore_working_tree_to_oid(&repo_top, &git_dir, &target.tree_oid, &preserve)?;
-    save_state(&git_dir, &state)?;
+    let cur_ref = match cur.built_tree.as_mut() {
+        Some(built) => Some(CurTreeRef::InMemory(built, 0)),
+        None => hex_to_sha1(&cur_tree_oid).map(CurTreeRef::Odb),
+    };
+    match restore_working_tree_merkle(&repo, cur_ref, &target.tree_oid, &preserve, cur.attrs)? {
+        MerkleRestoreOutcome::Restored => {}
+        MerkleRestoreOutcome::FallbackToGit => {
+            restore_working_tree_via_git(
+                &repo.repo_top,
+                &repo.git_dir,
+                &target.tree_oid,
+                &preserve,
+            )?;
+        }
+    }
+
+    save_state(&repo.git_dir, &state)?;
     Ok(target)
 }
 
 pub fn redo(cwd: &Path) -> Result<CheckpointEntry> {
-    let (repo_top, git_dir) =
-        resolve_git_toplevel_and_gitdir(cwd).context("Not inside a Git repository")?;
-    let mut state = load_state(&git_dir);
+    let repo = discover_repo(cwd).context("Not inside a Git repository")?;
+    let _lock = acquire_timeline_lock(&repo.git_dir)?;
+    let mut state = load_state(&repo.git_dir);
     let entry = state
         .redo_stack
         .pop()
         .context("Nothing to redo (`redo` stack is empty).")?;
-    let preserve: HashSet<String> = entry.skipped_large_untracked.iter().cloned().collect();
-    restore_working_tree_to_oid(&repo_top, &git_dir, &entry.tree_oid, &preserve)?;
-    save_state(&git_dir, &state)?;
+    let mut preserve: HashSet<String> = entry.skipped_large_untracked.iter().cloned().collect();
+
+    // Fast read-only working-tree pre-scan: 0 `.git/objects` writes, 0 `git` subprocesses!
+    let restored_pure = match scan_working_tree_pure(
+        &repo,
+        Some(AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES),
+        false,
+        false,
+    )? {
+        PureScanOutcome::Captured(mut scan) => {
+            for large_rel in scan.skipped_large_untracked {
+                preserve.insert(large_rel);
+            }
+            matches!(
+                restore_working_tree_merkle(
+                    &repo,
+                    Some(CurTreeRef::InMemory(&mut scan.built_tree, 0)),
+                    &entry.tree_oid,
+                    &preserve,
+                    Some(scan.attrs),
+                )?,
+                MerkleRestoreOutcome::Restored
+            )
+        }
+        PureScanOutcome::FallbackToGit => {
+            for large_rel in find_large_untracked_files_via_git(
+                &repo.repo_top,
+                AUTO_CHECKPOINT_MAX_UNTRACKED_BYTES,
+            )? {
+                preserve.insert(large_rel);
+            }
+            false
+        }
+    };
+
+    if !restored_pure {
+        restore_working_tree_via_git(&repo.repo_top, &repo.git_dir, &entry.tree_oid, &preserve)?;
+    }
+
+    save_state(&repo.git_dir, &state)?;
+    if !state.checkpoints.iter().any(|c| c.seq == entry.seq)
+        && !state.redo_stack.iter().any(|c| c.seq == entry.seq)
+    {
+        delete_checkpoint_ref(&repo, entry.seq);
+    }
     Ok(entry)
 }

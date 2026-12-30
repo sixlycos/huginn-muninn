@@ -367,6 +367,90 @@ fn targets(v: &AffectedVerifier, graph: &CausalWorkspaceGraph) -> Vec<String> {
     }
 }
 
+struct IndexedTestVerifier<'a> {
+    verifier: &'a AffectedVerifier,
+    paths: Vec<String>,
+    cone_set: std::collections::HashSet<&'a str>,
+    named_tests_in_cone: Vec<&'a str>,
+}
+
+pub(crate) struct VerifierLinkIndex<'a> {
+    entries: Vec<IndexedTestVerifier<'a>>,
+}
+
+impl<'a> VerifierLinkIndex<'a> {
+    pub(crate) fn build(graph: &CausalWorkspaceGraph, verifiers: &'a [AffectedVerifier]) -> Self {
+        let mut pkg_test_script_cache: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut entries = Vec::new();
+
+        for v in verifiers.iter().filter(|v| test_kind(v)) {
+            let paths = if v.kind == VerifierKind::ZoneCommand {
+                let wd = if v.cwd_rel == "." { "" } else { &v.cwd_rel };
+                let direct_entry =
+                    pkg_test_script_cache
+                        .entry(wd.to_string())
+                        .or_insert_with(|| {
+                            let manifest = Path::new(&graph.report.workspace_root)
+                                .join(wd)
+                                .join("package.json");
+                            let json = fs::read(manifest).ok().and_then(|b| {
+                                serde_json::from_slice::<serde_json::Value>(&b).ok()
+                            })?;
+                            let parts = json["scripts"]["test"]
+                                .as_str()
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .collect::<Vec<_>>();
+                            match parts.as_slice() {
+                                ["node", file]
+                                    if !file.starts_with('-')
+                                        && file
+                                            .chars()
+                                            .all(|c| c.is_alphanumeric() || "./_-".contains(c)) =>
+                                {
+                                    Some(
+                                        Path::new(wd)
+                                            .join(file.trim_start_matches("./"))
+                                            .to_string_lossy()
+                                            .replace('\\', "/"),
+                                    )
+                                }
+                                _ => None,
+                            }
+                        });
+                direct_entry.iter().cloned().collect()
+            } else {
+                targets(v, graph)
+            };
+
+            let mut cone_set = std::collections::HashSet::new();
+            let mut named_tests_in_cone = Vec::new();
+            if paths.is_empty() {
+                if v.kind == VerifierKind::CargoLibUnit {
+                    cone_set = v.cone_files.iter().map(String::as_str).collect();
+                } else if v.kind == VerifierKind::ZoneCommand {
+                    named_tests_in_cone = v
+                        .cone_files
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|f| named_test(f))
+                        .collect();
+                }
+            }
+
+            entries.push(IndexedTestVerifier {
+                verifier: v,
+                paths,
+                cone_set,
+                named_tests_in_cone,
+            });
+        }
+
+        Self { entries }
+    }
+}
+
 impl Evidence {
     pub fn status(&self, failed: bool, fast: bool) -> Status {
         if failed {
@@ -473,31 +557,29 @@ impl Evidence {
         }
     }
 
-    pub fn link(
+    pub(crate) fn link_indexed(
         &mut self,
         graph: &CausalWorkspaceGraph,
         origin: &str,
         traced: Vec<String>,
-        verifiers: &[AffectedVerifier],
+        index: &VerifierLinkIndex<'_>,
         declared: &BTreeSet<String>,
     ) {
         let cone = graph.extend_affected_files(&[origin.to_owned()], traced.into_iter().collect());
         let mut links = BTreeSet::new();
-        for v in verifiers.iter().filter(|v| test_kind(v)) {
-            let paths = targets(v, graph);
-            for p in &paths {
-                if cone.contains(p) || declared.contains(&v.id) {
+        for entry in &index.entries {
+            let v = entry.verifier;
+            let is_declared = declared.contains(&v.id);
+            for p in &entry.paths {
+                if is_declared || cone.contains(p) {
                     links.insert(p.clone());
                 }
             }
-            if paths.is_empty()
-                && (declared.contains(&v.id)
-                    || (v.kind == VerifierKind::CargoLibUnit
-                        && v.cone_files.iter().any(|f| f == origin))
+            if entry.paths.is_empty()
+                && (is_declared
+                    || (v.kind == VerifierKind::CargoLibUnit && entry.cone_set.contains(origin))
                     || (v.kind == VerifierKind::ZoneCommand
-                        && cone
-                            .iter()
-                            .any(|f| named_test(f) && v.cone_files.contains(f))))
+                        && entry.named_tests_in_cone.iter().any(|f| cone.contains(*f))))
             {
                 links.insert(v.id.clone());
             }
@@ -509,6 +591,19 @@ impl Evidence {
         {
             self.unmapped_files.push(origin.to_owned());
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn link(
+        &mut self,
+        graph: &CausalWorkspaceGraph,
+        origin: &str,
+        traced: Vec<String>,
+        verifiers: &[AffectedVerifier],
+        declared: &BTreeSet<String>,
+    ) {
+        let index = VerifierLinkIndex::build(graph, verifiers);
+        self.link_indexed(graph, origin, traced, &index, declared);
     }
 }
 

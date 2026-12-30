@@ -1,16 +1,15 @@
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use anyhow::{bail, ensure, Context, Result};
-use globset::{Glob, GlobSetBuilder};
+use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use muninn_polyglot::causal::{
     resolve_confined_workspace_file, CausalWorkspaceGraph, ExternalAntibodyNote, ExternalTwinNote,
 };
-use muninn_polyglot::languages::{parse_and_mask, BuiltinLang};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -655,11 +654,7 @@ impl PrivateImmunityStore {
                     match sym_opt {
                         None => {
                             // Never retire an antibody while its anchor file currently has a mid-edit syntax error!
-                            let full = ws_root.join(&ab.anchor_file);
-                            let transient_syntax_break = BuiltinLang::from_path(&full).is_some()
-                                && fs::read_to_string(&full)
-                                    .ok()
-                                    .is_some_and(|raw| !parse_and_mask(&full, &raw).syntax_ok);
+                            let transient_syntax_break = !fnode.syntax_ok;
                             if !transient_syntax_break && !ab.retired {
                                 ab.retired = true;
                                 changed = true;
@@ -991,7 +986,13 @@ fn clean_rel_norm(s: &str) -> String {
 
 pub fn anchor_matches_any_path(anchor: &str, paths: &[String]) -> bool {
     let clean_anchor = clean_rel_norm(anchor);
-    let Some(matcher) = build_single_glob(&clean_anchor) else {
+    if clean_anchor.is_empty() {
+        return false;
+    }
+    if is_literal_glob_pattern(&clean_anchor) {
+        return paths.iter().any(|p| clean_rel_norm(p) == clean_anchor);
+    }
+    let Some(matcher) = cached_glob_matcher(&clean_anchor) else {
         return false;
     };
     paths
@@ -1027,24 +1028,38 @@ impl TwinContract {
         inspected: &'a BTreeSet<String>,
         dirty: &BTreeSet<String>,
     ) -> Option<(&'a str, Vec<&'a str>)> {
-        let matcher = build_single_glob(&self.anchor)?;
+        let anchor_is_lit = is_literal_glob_pattern(&self.anchor);
+        let anchor_matcher = if anchor_is_lit {
+            None
+        } else {
+            Some(cached_glob_matcher(&self.anchor)?)
+        };
+        let matches_anchor = |p: &str| -> bool {
+            if anchor_is_lit {
+                p == self.anchor
+            } else {
+                anchor_matcher.as_ref().is_some_and(|m| m.is_match(p))
+            }
+        };
+
         if let Some(file) = inspected
             .iter()
-            .find(|f| dirty.contains(*f) && matcher.is_match(f))
+            .find(|f| dirty.contains(*f) && matches_anchor(f))
         {
             let missing: Vec<_> = self
                 .sync
                 .iter()
                 .filter(|s| {
                     !dirty.contains(*s)
-                        && !build_single_glob(s)
-                            .is_some_and(|g| dirty.iter().any(|p| g.is_match(p)))
+                        && (is_literal_glob_pattern(s)
+                            || !cached_glob_matcher(s)
+                                .is_some_and(|g| dirty.iter().any(|p| g.is_match(p))))
                 })
                 .map(String::as_str)
                 .collect();
             return (!missing.is_empty()).then_some((file, missing));
         }
-        if self.anchor.contains(['*', '?']) || dirty.iter().any(|p| matcher.is_match(p)) {
+        if self.anchor.contains(['*', '?']) || dirty.iter().any(|p| matches_anchor(p)) {
             return None;
         }
         self.sync
@@ -1086,8 +1101,18 @@ pub fn evaluate_edit_contracts(
         .filter(|s| !s.is_empty())
         .collect();
     // 1. Evaluate shared [[twins]] (require ALL sync partners + bidirectional check for exact paths!)
+    let mut reported_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut reported_globs: Vec<(String, Arc<GlobMatcher>)> = Vec::new();
     for tw in &shared.twins {
         if let Some((file, missing)) = tw.missing(&inspected_set, &dirty_set) {
+            for &m in &missing {
+                reported_pairs.insert((file.to_owned(), m.to_owned()));
+                if m.contains(['*', '?']) {
+                    if let Some(gm) = cached_glob_matcher(m) {
+                        reported_globs.push((file.to_owned(), gm));
+                    }
+                }
+            }
             findings.push(ContractFinding {
                 kind: "twin_missing".to_string(),
                 severity: if tw.severity.trim().is_empty() {
@@ -1106,7 +1131,7 @@ pub fn evaluate_edit_contracts(
         }
     }
 
-    // 2. Evaluate local active ForgottenTwin antibodies (bidirectional)
+    // 2. Evaluate local active ForgottenTwin antibodies (bidirectional, scoped to `inspected_set`)
     for ab in &private.antibodies {
         if !ab.is_reminder() || ab.category != AntibodyCategory::ForgottenTwin {
             continue;
@@ -1122,81 +1147,116 @@ pub fn evaluate_edit_contracts(
             } else {
                 continue;
             };
-        let dup = findings
-            .iter()
-            .any(|f| &f.file == touched && f.message.contains(missing.as_str()));
-        if !dup {
-            findings.push(ContractFinding {
-                kind: "twin_missing".to_string(),
-                severity: "warning".to_string(),
-                id: format!("antibody:{}", ab.id),
-                file: touched.clone(),
-                message: format!(
-                    "Modified `{touched}` without `{missing}` [{}] — {}",
-                    ab.context_label(),
-                    ab.context_summary()
-                ),
-            });
+        if !inspected_set.contains(touched) {
+            continue;
         }
+        let covered_by_glob = reported_globs
+            .iter()
+            .any(|(f, gm)| f == touched && gm.is_match(missing));
+        if covered_by_glob || !reported_pairs.insert((touched.clone(), missing.clone())) {
+            continue;
+        }
+        findings.push(ContractFinding {
+            kind: "twin_missing".to_string(),
+            severity: "warning".to_string(),
+            id: format!("antibody:{}", ab.id),
+            file: touched.clone(),
+            message: format!(
+                "Modified `{touched}` without `{missing}` [{}] — {}",
+                ab.context_label(),
+                ab.context_summary()
+            ),
+        });
     }
 
-    if shared.invariants.is_empty() {
+    if shared.invariants.is_empty() || inspected_set.is_empty() {
         return findings;
     }
-    // 3. Evaluate shared [[invariants]] purely in-memory
-    for inv in &shared.invariants {
-        let Some(matcher) = build_single_glob(&inv.anchor) else {
+
+    // 3. Evaluate precompiled shared [[invariants]]: resolve & read each inspected file AT MOST ONCE,
+    //    then emit findings in the exact deterministic `(inv_idx, file_idx)` order!
+    let compiled = CompiledSharedContracts::cached(shared);
+    let mut inv_findings: Vec<(usize, usize, usize, ContractFinding)> = Vec::new();
+    let mut matched_inv_indices: Vec<usize> = Vec::new();
+
+    for (df_idx, df) in inspected_set.iter().enumerate() {
+        compiled.collect_matching_invariants(df, &mut matched_inv_indices);
+        if matched_inv_indices.is_empty() {
+            continue;
+        }
+        let Some((_, safe_full)) = resolve_confined_workspace_file(ws_root, df) else {
             continue;
         };
-        let compiled_rx = inv.forbid_regex.as_ref().and_then(|r| Regex::new(r).ok());
-        for df in &inspected_set {
-            if !matcher.is_match(df) {
-                continue;
-            }
-            let Some((_, safe_full)) = resolve_confined_workspace_file(ws_root, df) else {
-                continue;
-            };
-            let Ok(src) = fs::read_to_string(&safe_full) else {
-                continue;
-            };
+        let Ok(src) = fs::read_to_string(&safe_full) else {
+            continue;
+        };
+        for &inv_idx in &matched_inv_indices {
+            let cinv = &compiled.invariants[inv_idx];
+            let inv = &cinv.spec;
+            let mut sub_seq = 0usize;
             for req in &inv.must_contain {
                 if !src.contains(req) {
-                    findings.push(ContractFinding {
-                        kind: "invariant_violation".to_string(),
-                        severity: inv.severity.clone(),
-                        id: inv.id.clone(),
-                        file: df.clone(),
-                        message: format!(
-                            "Invariant `{}` requires `{req}` — {}",
-                            inv.id, inv.reason
-                        ),
-                    });
+                    inv_findings.push((
+                        inv_idx,
+                        df_idx,
+                        sub_seq,
+                        ContractFinding {
+                            kind: "invariant_violation".to_string(),
+                            severity: inv.severity.clone(),
+                            id: inv.id.clone(),
+                            file: df.clone(),
+                            message: format!(
+                                "Invariant `{}` requires `{req}` — {}",
+                                inv.id, inv.reason
+                            ),
+                        },
+                    ));
+                    sub_seq += 1;
                 }
             }
             for bad in &inv.must_not_contain {
                 if src.contains(bad) {
-                    findings.push(ContractFinding {
-                        kind: "invariant_violation".to_string(),
-                        severity: inv.severity.clone(),
-                        id: inv.id.clone(),
-                        file: df.clone(),
-                        message: format!("Invariant `{}` forbids `{bad}` — {}", inv.id, inv.reason),
-                    });
+                    inv_findings.push((
+                        inv_idx,
+                        df_idx,
+                        sub_seq,
+                        ContractFinding {
+                            kind: "invariant_violation".to_string(),
+                            severity: inv.severity.clone(),
+                            id: inv.id.clone(),
+                            file: df.clone(),
+                            message: format!(
+                                "Invariant `{}` forbids `{bad}` — {}",
+                                inv.id, inv.reason
+                            ),
+                        },
+                    ));
+                    sub_seq += 1;
                 }
             }
-            if let Some(rx) = &compiled_rx {
+            if let Some(rx) = &cinv.compiled_forbid_regex {
                 if rx.is_match(&src) {
-                    findings.push(ContractFinding {
-                        kind: "invariant_violation".to_string(),
-                        severity: inv.severity.clone(),
-                        id: inv.id.clone(),
-                        file: df.clone(),
-                        message: format!("Invariant `{}` violated — {}", inv.id, inv.reason),
-                    });
+                    inv_findings.push((
+                        inv_idx,
+                        df_idx,
+                        sub_seq,
+                        ContractFinding {
+                            kind: "invariant_violation".to_string(),
+                            severity: inv.severity.clone(),
+                            id: inv.id.clone(),
+                            file: df.clone(),
+                            message: format!("Invariant `{}` violated — {}", inv.id, inv.reason),
+                        },
+                    ));
                 }
             }
         }
     }
+
+    if inv_findings.len() > 1 {
+        inv_findings.sort_by_key(|(inv_idx, df_idx, sub_seq, _)| (*inv_idx, *df_idx, *sub_seq));
+    }
+    findings.extend(inv_findings.into_iter().map(|(_, _, _, f)| f));
 
     findings
 }
@@ -1214,8 +1274,11 @@ pub fn slice_context_for_files(
 
     // 1. Explicit shared contracts FIRST so they are never crowded out by heuristic co-change!
     for tw in &shared.twins {
-        let anchor_matches =
-            build_single_glob(&tw.anchor).is_some_and(|gm| tset.iter().any(|f| gm.is_match(f)));
+        let anchor_matches = if is_literal_glob_pattern(&tw.anchor) {
+            tset.contains(&tw.anchor)
+        } else {
+            cached_glob_matcher(&tw.anchor).is_some_and(|gm| tset.iter().any(|f| gm.is_match(f)))
+        };
         if anchor_matches {
             for s in &tw.sync {
                 if !tset.contains(s) && !twins.iter().any(|x| &x.partner == s) {
@@ -1241,15 +1304,18 @@ pub fn slice_context_for_files(
     }
 
     for inv in &shared.invariants {
-        if let Some(gm) = build_single_glob(&inv.anchor) {
-            if tset.iter().any(|f| gm.is_match(f)) {
-                antibodies.push(ExternalAntibodyNote {
-                    id: inv.id.clone(),
-                    category: "invariant".to_string(),
-                    anchor: inv.anchor.clone(),
-                    summary: inv.reason.clone(),
-                });
-            }
+        let matched = if is_literal_glob_pattern(&inv.anchor) {
+            tset.contains(&inv.anchor)
+        } else {
+            cached_glob_matcher(&inv.anchor).is_some_and(|gm| tset.iter().any(|f| gm.is_match(f)))
+        };
+        if matched {
+            antibodies.push(ExternalAntibodyNote {
+                id: inv.id.clone(),
+                category: "invariant".to_string(),
+                anchor: inv.anchor.clone(),
+                summary: inv.reason.clone(),
+            });
         }
     }
 
@@ -1326,10 +1392,156 @@ pub fn slice_context_for_files(
     (twins, antibodies)
 }
 
-fn build_single_glob(pattern: &str) -> Option<globset::GlobSet> {
-    let mut b = GlobSetBuilder::new();
-    b.add(Glob::new(pattern).ok()?);
-    b.build().ok()
+const GLOB_MATCHER_CACHE_CAP: usize = 2048;
+const COMPILED_CONTRACTS_CACHE_CAP: usize = 64;
+
+static GLOB_MATCHER_CACHE: LazyLock<Mutex<HashMap<String, Option<Arc<GlobMatcher>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static COMPILED_CONTRACTS_CACHE: LazyLock<Mutex<HashMap<[u8; 32], Arc<CompiledSharedContracts>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[inline]
+fn is_literal_glob_pattern(pattern: &str) -> bool {
+    !pattern.contains(['*', '?', '[', ']', '{', '}', '\\'])
+}
+
+fn cached_glob_matcher(pattern: &str) -> Option<Arc<GlobMatcher>> {
+    if let Ok(guard) = GLOB_MATCHER_CACHE.lock() {
+        if let Some(hit) = guard.get(pattern) {
+            return hit.clone();
+        }
+    }
+    let compiled = Glob::new(pattern)
+        .ok()
+        .map(|g| Arc::new(g.compile_matcher()));
+    if let Ok(mut guard) = GLOB_MATCHER_CACHE.lock() {
+        if guard.len() >= GLOB_MATCHER_CACHE_CAP {
+            guard.clear();
+        }
+        guard.insert(pattern.to_string(), compiled.clone());
+    }
+    compiled
+}
+
+struct CompiledInvariant {
+    spec: InvariantContract,
+    compiled_forbid_regex: Option<Regex>,
+}
+
+/// Precompiled invariants engine for [`SharedContractManifest`].
+pub struct CompiledSharedContracts {
+    invariants: Vec<CompiledInvariant>,
+    literal_anchors: HashMap<String, Vec<usize>>,
+    has_wildcard_anchors: bool,
+    wildcard_glob_set: GlobSet,
+    wildcard_to_inv: Vec<usize>,
+}
+
+impl CompiledSharedContracts {
+    pub fn compile(manifest: &SharedContractManifest) -> Self {
+        let mut invariants = Vec::with_capacity(manifest.invariants.len());
+        let mut literal_anchors: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut glob_builder = GlobSetBuilder::new();
+        let mut wildcard_to_inv = Vec::new();
+
+        for (inv_idx, inv) in manifest.invariants.iter().enumerate() {
+            if is_literal_glob_pattern(&inv.anchor) {
+                literal_anchors
+                    .entry(inv.anchor.clone())
+                    .or_default()
+                    .push(inv_idx);
+            } else if let Ok(glob) = Glob::new(&inv.anchor) {
+                glob_builder.add(glob);
+                wildcard_to_inv.push(inv_idx);
+            }
+            let compiled_forbid_regex = inv.forbid_regex.as_ref().and_then(|r| Regex::new(r).ok());
+            invariants.push(CompiledInvariant {
+                spec: inv.clone(),
+                compiled_forbid_regex,
+            });
+        }
+
+        let has_wildcard_anchors = !wildcard_to_inv.is_empty();
+        let wildcard_glob_set = glob_builder
+            .build()
+            .unwrap_or_else(|_| GlobSetBuilder::new().build().expect("empty GlobSet"));
+
+        Self {
+            invariants,
+            literal_anchors,
+            has_wildcard_anchors,
+            wildcard_glob_set,
+            wildcard_to_inv,
+        }
+    }
+
+    pub fn cached(manifest: &SharedContractManifest) -> Arc<Self> {
+        let key = hash_shared_manifest_invariants(&manifest.invariants);
+        if let Ok(guard) = COMPILED_CONTRACTS_CACHE.lock() {
+            if let Some(hit) = guard.get(&key) {
+                return Arc::clone(hit);
+            }
+        }
+        let compiled = Arc::new(Self::compile(manifest));
+        if let Ok(mut guard) = COMPILED_CONTRACTS_CACHE.lock() {
+            if guard.len() >= COMPILED_CONTRACTS_CACHE_CAP {
+                guard.clear();
+            }
+            guard.insert(key, Arc::clone(&compiled));
+        }
+        compiled
+    }
+
+    fn collect_matching_invariants(&self, clean_rel: &str, out: &mut Vec<usize>) {
+        out.clear();
+        if let Some(lit_indices) = self.literal_anchors.get(clean_rel) {
+            out.extend_from_slice(lit_indices);
+        }
+        if self.has_wildcard_anchors {
+            for gidx in self.wildcard_glob_set.matches(clean_rel) {
+                out.push(self.wildcard_to_inv[gidx]);
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}
+
+fn hash_str_framed(hasher: &mut blake3::Hasher, s: &str) {
+    hasher.update(&(s.len() as u64).to_le_bytes());
+    hasher.update(s.as_bytes());
+}
+
+fn hash_shared_manifest_invariants(invariants: &[InvariantContract]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(invariants.len() as u64).to_le_bytes());
+    for inv in invariants {
+        hash_str_framed(&mut hasher, &inv.id);
+        hash_str_framed(&mut hasher, &inv.anchor);
+        hasher.update(&(inv.must_contain.len() as u64).to_le_bytes());
+        for s in &inv.must_contain {
+            hash_str_framed(&mut hasher, s);
+        }
+        hasher.update(&(inv.must_not_contain.len() as u64).to_le_bytes());
+        for s in &inv.must_not_contain {
+            hash_str_framed(&mut hasher, s);
+        }
+        match &inv.forbid_regex {
+            Some(rx) => {
+                hasher.update(&[1]);
+                hash_str_framed(&mut hasher, rx);
+            }
+            None => {
+                hasher.update(&[0]);
+            }
+        }
+        hash_str_framed(&mut hasher, &inv.severity);
+        hash_str_framed(&mut hasher, &inv.reason);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 fn truncate_one_line(s: &str, max_chars: usize) -> String {
@@ -1540,5 +1752,145 @@ reason = "bad"
         let candidates = store.learning_candidates(&shared);
         assert!(candidates[0].confirmation_required);
         assert!(!candidates[1].confirmation_required);
+    }
+
+    #[test]
+    fn non_isolated_multi_file_recovery_never_inserts_ghost_antibodies_and_edit_contracts_respect_inspected_and_exact_partner_dedup(
+    ) {
+        let ws = TempDir::new().unwrap();
+        let root = ws.path();
+        for f in ["main.rs", "a.rs", "extra.rs", "unrelated.rs"] {
+            write_edit(root, f, "fn x() {}\n");
+        }
+        let mut store = PrivateImmunityStore::default();
+        let mut shared = SharedContractManifest::default();
+
+        // 1. 1-file failure followed by 3-file pass (`!isolated_transition`) records evictable 0-support observations without falsely promoting support_passes!
+        learn(&mut store, root, "rust.check", &["main.rs"], false);
+        learn(
+            &mut store,
+            root,
+            "rust.check",
+            &["main.rs", "a.rs", "extra.rs"],
+            true,
+        );
+        assert!(
+            store
+                .antibodies
+                .iter()
+                .all(|ab| ab.support_passes.is_empty() && !ab.is_reminder()),
+            "non-isolated multi-file recovery must keep 0 supporting_checks: {:?}",
+            store.antibodies
+        );
+
+        // 2. Shared twin requires `extra.rs` when `main.rs` is edited, while local manual twin ALSO requires `a.rs`.
+        //    `extra.rs` contains `"a.rs"` as a substring — must NOT swallow `a.rs`!
+        shared
+            .upsert_twin("main.rs", "extra.rs", "sync extra")
+            .unwrap();
+        store
+            .record_manual_twin("main.rs", "a.rs", "sync a")
+            .unwrap();
+
+        let both_findings = evaluate_edit_contracts(
+            root,
+            &shared,
+            &store,
+            &["main.rs".to_string()],
+            &["main.rs".to_string()],
+        );
+        assert_eq!(
+            both_findings.len(),
+            2,
+            "`extra.rs` finding must NOT swallow `a.rs` antibody finding: {both_findings:?}"
+        );
+        assert!(both_findings.iter().any(|f| f.message.contains("`a.rs`")));
+
+        // 3. When `main.rs` is already dirty in the worktree, editing `unrelated.rs` (`inspected = ["unrelated.rs"]`)
+        //    must NOT emit antibody findings for `main.rs`!
+        let unrelated_findings = evaluate_edit_contracts(
+            root,
+            &shared,
+            &store,
+            &["unrelated.rs".to_string()],
+            &["main.rs".to_string(), "unrelated.rs".to_string()],
+        );
+        assert!(
+            unrelated_findings.is_empty(),
+            "uninspected dirty file must not trigger Step 2 antibody warning: {unrelated_findings:?}"
+        );
+    }
+
+    #[test]
+    fn compiled_shared_contracts_preserves_exact_invariant_order_and_reconcile_uses_graph_syntax_ok(
+    ) {
+        let ws = TempDir::new().unwrap();
+        let root = ws.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        write_edit(root, "src/a.rs", "fn bad_alpha() { dbg!(1); }\n");
+        write_edit(root, "src/b.rs", "fn bad_beta() { dbg!(2); }\n");
+
+        let raw_toml = r##"
+[[invariants]]
+id = "alpha-header"
+anchor = "src/*.rs"
+must_contain = ["#![forbid(unsafe_code)]"]
+reason = "forbid unsafe in every crate file"
+
+[[invariants]]
+id = "beta-exact-a"
+anchor = "src/a.rs"
+must_not_contain = ["bad_alpha"]
+reason = "no bad_alpha in a.rs"
+
+[[invariants]]
+id = "gamma-no-dbg"
+anchor = "src/**/*.rs"
+forbid_regex = '\bdbg!\s*\('
+reason = "strip debug macros"
+"##;
+        let shared = SharedContractManifest::parse_and_validate(raw_toml).unwrap();
+        let store = PrivateImmunityStore::default();
+        let inspected = vec!["src/b.rs".to_string(), "src/a.rs".to_string()];
+
+        let findings = evaluate_edit_contracts(root, &shared, &store, &inspected, &inspected);
+        let pairs: Vec<(&str, &str)> = findings
+            .iter()
+            .map(|f| (f.id.as_str(), f.file.as_str()))
+            .collect();
+        // Exact deterministic `(inv_idx, sorted_file_idx)` order:
+        assert_eq!(
+            pairs,
+            vec![
+                ("alpha-header", "src/a.rs"),
+                ("alpha-header", "src/b.rs"),
+                ("beta-exact-a", "src/a.rs"),
+                ("gamma-no-dbg", "src/a.rs"),
+                ("gamma-no-dbg", "src/b.rs"),
+            ]
+        );
+
+        // Verify `reconcile_with_graph` honors `fnode.syntax_ok = false` directly from `CausalWorkspaceGraph`
+        // (even without re-reading disk) and does NOT retire symbol antibodies during mid-edit syntax errors!
+        write_edit(root, "src/broken.rs", "pub fn target_fn() {}\n");
+        let mut graph = CausalWorkspaceGraph::build(root);
+        let mut imm = PrivateImmunityStore::default();
+        let ab = imm.record_human_correction("src/broken.rs", "keep check", &graph);
+        assert_eq!(ab.anchor_symbol.as_deref(), Some("target_fn"));
+
+        // Simulate mid-edit syntax break in `graph` where symbol disappeared and `syntax_ok == false`:
+        let fnode = graph.files.get_mut("src/broken.rs").unwrap();
+        fnode.symbols.clear();
+        fnode.syntax_ok = false;
+        imm.reconcile_with_graph(&graph, root, Some("h2"));
+        assert!(
+            !imm.antibodies[0].retired,
+            "mid-edit syntax error (fnode.syntax_ok == false) must NOT retire symbol antibody"
+        );
+
+        // Once syntax is clean (`syntax_ok == true`) and symbol is genuinely gone, antibody retires:
+        graph.files.get_mut("src/broken.rs").unwrap().syntax_ok = true;
+        imm.reconcile_with_graph(&graph, root, Some("h3"));
+        assert!(imm.antibodies[0].retired);
     }
 }

@@ -10,12 +10,12 @@ use chrono::Utc;
 use regex::Regex;
 
 use crate::drift::{
-    bytes_equal_exact_or_lf, classify_content, classify_drift, format_hunk_range,
-    hunk_survives_in_source, normalize_lf, Drift, Hunk,
+    bytes_equal_exact_or_lf, classify_content, classify_drift, format_hunk_range, normalize_lf,
+    Drift, Hunk, NormalizedSourceLines,
 };
 use crate::git_store::{
-    compute_blob_oid, discover_sibling_worktrees, read_head_and_branch, read_loose_head_blob_oid,
-    BlobReader, GitRepoPaths,
+    compute_blob_oid, discover_sibling_worktrees, read_head_and_branch, read_head_blob_oid,
+    read_head_file_blob, BlobReader, GitRepoPaths,
 };
 use crate::ledger::{
     repo_relative_path, DeliveredLedger, FailureKind, FailureLocation, FailureRecord,
@@ -82,6 +82,11 @@ pub fn evaluate_pre_edit_guard(
         let Some(entry) = writes.entries.get(&rel) else {
             continue;
         };
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if entry.matches_disk_stat(&meta) {
+                continue;
+            }
+        }
         let Ok(disk) = fs::read(path) else {
             continue;
         };
@@ -182,12 +187,13 @@ pub fn detect_post_edit_overwrites(
     if pre_external_hunks.is_empty() {
         return Vec::new();
     }
+    let norm_source = NormalizedSourceLines::new(new_source);
     let now = Utc::now().timestamp();
     let mut warnings = Vec::new();
     let mut reverts: Option<RevertsLedger> = None;
 
     for hunk in pre_external_hunks {
-        if !hunk_survives_in_source(hunk, new_source) {
+        if !norm_source.hunk_survives(hunk) {
             let range = format_hunk_range(hunk);
             warnings.push(format!(
                 "You just removed externally-written lines {range}; restore them unless intentional (undo: muninn undo)."
@@ -241,8 +247,8 @@ pub fn scrub_secrets(input: &str) -> String {
                 "$1=[REDACTED]",
             ),
             (
-                Regex::new(r#"(?i)\b(admin|root)/[^\s,\)\]"';]{4,}"#).unwrap(),
-                "$1/[REDACTED]",
+                Regex::new(r#"(?i)://(admin|root):[^\s/@,\)\]"';]{4,}@"#).unwrap(),
+                "://$1:[REDACTED]@",
             ),
         ]
     });
@@ -289,13 +295,184 @@ pub fn is_incomplete_verify(program: &str, subcommand: &str, exit: i32) -> bool 
         )
 }
 
+fn has_unquoted_compound_operator(cmd: &str) -> bool {
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    let _ = chars.next();
+                } else if ch == '`' {
+                    return true;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    let _ = chars.next();
+                }
+                ';' | '|' | '&' | '\n' | '\r' | '`' | '>' | '<' => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
 pub fn classify_check(command: &str) -> FailureKind {
-    match command.trim() {
-        "cargo check" => FailureKind::CargoCheck,
-        "cargo build" => FailureKind::CargoBuild,
-        "cargo test" => FailureKind::CargoTest,
-        "npm run build" => FailureKind::JavaScriptBuild,
-        "npm test" => FailureKind::JavaScriptTest,
+    let trimmed = command.trim();
+    if trimmed.is_empty() || has_unquoted_compound_operator(trimmed) {
+        return FailureKind::Shell;
+    }
+    let words = muninn_protocol::cortex::shell_words_split(trimmed);
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let tok = words[idx].as_str();
+        if matches!(tok, "env" | "corepack") {
+            idx += 1;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            if !k.is_empty()
+                && !k.starts_with('-')
+                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                idx += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    let Some(raw_prog) = words.get(idx) else {
+        return FailureKind::Shell;
+    };
+    let base = raw_prog
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(raw_prog.as_str());
+    let base_no_ver = base.split('@').next().unwrap_or(base);
+    let prog = base_no_ver
+        .strip_suffix(".exe")
+        .or_else(|| base_no_ver.strip_suffix(".cmd"))
+        .unwrap_or(base_no_ver)
+        .to_ascii_lowercase();
+
+    let rest = &words[idx + 1..];
+    match prog.as_str() {
+        "cargo" => {
+            let mut sub_idx = 0usize;
+            while sub_idx < rest.len() {
+                let w = rest[sub_idx].as_str();
+                if w.starts_with('+') {
+                    sub_idx += 1;
+                    continue;
+                }
+                if matches!(w, "--color" | "--config" | "-Z" | "-C") {
+                    sub_idx += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    sub_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            match rest.get(sub_idx).map(String::as_str) {
+                Some("check" | "c" | "clippy") => FailureKind::CargoCheck,
+                Some("build" | "b") => FailureKind::CargoBuild,
+                Some("test" | "t" | "nextest") => {
+                    let tail = &rest[sub_idx + 1..];
+                    let mut i = 0usize;
+                    let mut after_sep = false;
+                    while i < tail.len() {
+                        let a = tail[i].as_str();
+                        if a == "--" {
+                            after_sep = true;
+                            i += 1;
+                            continue;
+                        }
+                        if !after_sep
+                            && matches!(
+                                a,
+                                "-p" | "--package"
+                                    | "--manifest-path"
+                                    | "--target"
+                                    | "--target-dir"
+                                    | "--color"
+                                    | "--features"
+                                    | "-F"
+                                    | "--profile"
+                                    | "--jobs"
+                                    | "-j"
+                            )
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        if !after_sep && matches!(a, "--test" | "--bin" | "--example" | "--bench") {
+                            return FailureKind::Shell;
+                        }
+                        if after_sep
+                            && matches!(a, "--skip" | "--test-threads" | "--color" | "--format")
+                        {
+                            i += 2;
+                            continue;
+                        }
+                        if a == "--exact" || !a.starts_with('-') {
+                            // Positional test-name filter narrows execution; never treat as full suite.
+                            return FailureKind::Shell;
+                        }
+                        i += 1;
+                    }
+                    FailureKind::CargoTest
+                }
+                _ => FailureKind::Shell,
+            }
+        }
+        "npm" | "pnpm" | "yarn" => {
+            let mut sub_idx = 0usize;
+            while sub_idx < rest.len() {
+                let w = rest[sub_idx].as_str();
+                if matches!(w, "--prefix" | "-C" | "--dir" | "--cwd" | "--filter" | "-F") {
+                    sub_idx += 2;
+                    continue;
+                }
+                if w.starts_with('-') {
+                    sub_idx += 1;
+                    continue;
+                }
+                break;
+            }
+            match rest.get(sub_idx).map(String::as_str) {
+                Some("test" | "t" | "tst") => FailureKind::JavaScriptTest,
+                Some("build") => FailureKind::JavaScriptBuild,
+                Some("run" | "run-script") => {
+                    let mut script_idx = sub_idx + 1;
+                    while script_idx < rest.len() && rest[script_idx].starts_with('-') {
+                        script_idx += 1;
+                    }
+                    match rest.get(script_idx).map(String::as_str) {
+                        Some(s) if s == "build" || s.starts_with("build:") => {
+                            FailureKind::JavaScriptBuild
+                        }
+                        Some(s) if s == "test" || s.starts_with("test:") => {
+                            FailureKind::JavaScriptTest
+                        }
+                        _ => FailureKind::Shell,
+                    }
+                }
+                _ => FailureKind::Shell,
+            }
+        }
         _ => FailureKind::Shell,
     }
 }
@@ -352,9 +529,9 @@ fn tracked_source_location(
     {
         return None;
     }
-    // Only retain locations proven by the existing process-free HEAD lookup.
-    // Packed histories and staged-only paths may still contribute a code/count.
-    read_loose_head_blob_oid(repo, path)?;
+    // Only retain locations proven by the process-free HEAD lookup.
+    // Staged-only paths may still contribute a code/count.
+    read_head_blob_oid(repo, path)?;
     Some((
         FailureLocation {
             path: path.to_owned(),
@@ -456,9 +633,10 @@ pub fn record_shell_failure(
             session_hash: String::new(),
             at: now_ts,
         });
-        rec.harness = match harness {
-            "claude" => "claude",
-            "antigravity" => "antigravity",
+        rec.harness = match harness.trim().to_ascii_lowercase().as_str() {
+            "claude" | "claude-code" => "claude",
+            "antigravity" | "agy" => "antigravity",
+            "codex" => "codex",
             _ => "unknown",
         }
         .into();
@@ -519,43 +697,40 @@ fn is_sibling_write_still_uncommitted(
     entry: &crate::ledger::WriteEntry,
 ) -> bool {
     let full = sibling_repo.repo_top.join(rel_path);
-    let disk_opt = fs::read(&full).ok();
-
-    if let Some(head_blob_oid) = read_loose_head_blob_oid(sibling_repo, rel_path) {
-        if head_blob_oid == entry.agent_blob_oid {
-            return false;
-        }
-        if let Some(disk) = disk_opt.as_ref() {
-            let disk_oid = compute_blob_oid(disk);
-            if disk_oid == head_blob_oid {
-                return false;
-            }
-            let lf_oid = compute_blob_oid(&normalize_lf(disk));
-            if lf_oid == head_blob_oid {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // If loose object lookup couldn't inspect HEAD (e.g. packed objects or new untracked file),
-    // check whether the file still exists in the sibling worktree and HEAD didn't replace it.
-    let Some(disk) = disk_opt else {
+    let Ok(meta) = fs::symlink_metadata(&full) else {
         return false;
     };
-    let (cur_head, _) = read_head_and_branch(sibling_repo);
-    if let Some(ch) = cur_head.as_deref() {
-        if !entry.head_oid.is_empty() && ch != entry.head_oid {
-            // HEAD moved and objects are packed: treat as committed only if disk matches agent blob
-            // isn't possible to confirm without git; conservatively assume committed if HEAD moved
-            // and loose lookup couldn't prove dirty, unless disk still matches recorded agent blob.
-            let disk_oid = compute_blob_oid(&disk);
-            if disk_oid != entry.agent_blob_oid {
-                return false;
-            }
-        }
+    if !meta.is_file() {
+        return false;
     }
-    true
+
+    let head_blob_oid_opt = read_head_blob_oid(sibling_repo, rel_path)
+        .or_else(|| read_head_file_blob(sibling_repo, rel_path).map(|b| compute_blob_oid(&b)));
+
+    let Some(head_blob_oid) = head_blob_oid_opt else {
+        // File does not exist in sibling's HEAD (new untracked file still present on disk).
+        return true;
+    };
+    if head_blob_oid == entry.agent_blob_oid {
+        return false;
+    }
+    if entry.matches_disk_stat(&meta) {
+        let lf_oid = entry
+            .disk_lf_blob_oid
+            .as_deref()
+            .unwrap_or(&entry.agent_blob_oid);
+        return lf_oid != head_blob_oid;
+    }
+
+    let Ok(disk) = fs::read(&full) else {
+        return false;
+    };
+    let disk_oid = compute_blob_oid(&disk);
+    if disk_oid == head_blob_oid {
+        return false;
+    }
+    let lf_oid = compute_blob_oid(&normalize_lf(&disk));
+    lf_oid != head_blob_oid
 }
 
 /// Read-only list of all uncommitted AI writes (<24 h) in sibling worktrees sharing `common_git_dir`.
@@ -735,7 +910,39 @@ fn inspect_write(
     entry: &WriteEntry,
     session_id: Option<&str>,
 ) -> Option<Drift> {
-    let disk = fs::read(repo.repo_top.join(rel)).ok()?;
+    let full = repo.repo_top.join(rel);
+    if let Ok(meta) = fs::symlink_metadata(&full) {
+        if !meta.is_file() {
+            return None;
+        }
+        if entry.matches_disk_stat(&meta) {
+            // Disk bytes are guaranteed identical to `entry.agent_blob_oid` via single stat!
+            if let Some(head_oid) = read_head_blob_oid(repo, rel) {
+                let disk_lf_oid = entry
+                    .disk_lf_blob_oid
+                    .as_deref()
+                    .unwrap_or(&entry.agent_blob_oid);
+                if head_oid == entry.agent_blob_oid || head_oid == disk_lf_oid {
+                    return None;
+                }
+                // Check rare case where HEAD itself was committed with CRLF while disk has LF
+                if let Some(head_bytes) = blobs.head(rel) {
+                    if memchr::memchr(b'\r', &head_bytes).is_some()
+                        && compute_blob_oid(&normalize_lf(&head_bytes)) == disk_lf_oid
+                    {
+                        return None;
+                    }
+                }
+                return Some(Drift::None);
+            }
+            // If local ODB knows HEAD has no such file, return `Drift::None` without reading disk!
+            if blobs.head(rel).is_none() {
+                return Some(Drift::None);
+            }
+        }
+    }
+
+    let disk = fs::read(full).ok()?;
     if blobs
         .head(rel)
         .is_some_and(|head| bytes_equal_exact_or_lf(&disk, &head))
@@ -1094,8 +1301,8 @@ pub fn collect_worktree_status(
     recent_denials.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.path.cmp(&b.path)));
     recent_denials.truncate(10);
 
-    let tracked_pairs = crate::cochange::CochangeCache::load(repo)
-        .map(|c| c.partners.values().map(Vec::len).sum::<usize>() / 2)
+    let tracked_pairs = crate::cochange::CochangeCache::load_hot_section(repo)
+        .map(|(_, partners)| partners.values().map(Vec::len).sum::<usize>() / 2)
         .unwrap_or(0);
     let cochange_stats = CochangeStatsStatus {
         tracked_pairs,
@@ -1145,14 +1352,17 @@ mod tests {
     use super::scrub_secrets;
 
     #[test]
-    fn scrub_secrets_redacts_inline_credentials_and_passwords() {
-        let raw = "Router (admin/MySecretPass99), pwd=SuperSecret123, api_key:TopSecret456";
+    fn scrub_secrets_redacts_inline_credentials_and_passwords_without_mangling_paths() {
+        let raw = "DB https://admin:MySecretPass99@internal.local/api, pwd=SuperSecret123, api_key:TopSecret456, path=src/admin/dashboard.tsx, route=/api/admin/users, doc=docs/root/index.md";
         let scrubbed = scrub_secrets(raw);
         assert!(!scrubbed.contains("MySecretPass99"));
         assert!(!scrubbed.contains("SuperSecret123"));
         assert!(!scrubbed.contains("TopSecret456"));
-        assert!(scrubbed.contains("admin/[REDACTED]"));
+        assert!(scrubbed.contains("://admin:[REDACTED]@"));
         assert!(scrubbed.contains("pwd=[REDACTED]"));
         assert!(scrubbed.contains("api_key=[REDACTED]"));
+        assert!(scrubbed.contains("src/admin/dashboard.tsx"));
+        assert!(scrubbed.contains("/api/admin/users"));
+        assert!(scrubbed.contains("docs/root/index.md"));
     }
 }

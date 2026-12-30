@@ -12,7 +12,9 @@ export type ExecRunner = (
   timeoutMs: number
 ) => Promise<{ code: number; stdout: string; stderr: string; enoent?: boolean }>
 
-export function resolveCmExe(opts?: {
+let cachedCmExe: { key: string; value: string | null; expiresAt: number } | null = null
+
+function resolveCmExeUncached(opts?: {
   env?: NodeJS.ProcessEnv
   homeDir?: string
   platform?: NodeJS.Platform
@@ -46,6 +48,109 @@ export function resolveCmExe(opts?: {
   }
 
   return null
+}
+
+export function resolveCmExe(opts?: {
+  env?: NodeJS.ProcessEnv
+  homeDir?: string
+  platform?: NodeJS.Platform
+  existsSync?: (p: string) => boolean
+}): string | null {
+  if (opts !== undefined) {
+    return resolveCmExeUncached(opts)
+  }
+  const now = Date.now()
+  const key = `${process.env.MUNINN_EXE ?? ''}|${process.env.CM_EXE ?? ''}|${process.env.PATH ?? process.env.Path ?? ''}`
+  if (
+    cachedCmExe &&
+    cachedCmExe.key === key &&
+    now < cachedCmExe.expiresAt &&
+    (cachedCmExe.value === null || fs.existsSync(cachedCmExe.value))
+  ) {
+    return cachedCmExe.value
+  }
+  const resolved = resolveCmExeUncached()
+  cachedCmExe = {
+    key,
+    value: resolved,
+    expiresAt: now + (resolved ? 60_000 : 15_000)
+  }
+  return resolved
+}
+
+function statStamp(p: string): string {
+  try {
+    const st = fs.statSync(p)
+    return `${st.mtimeMs}:${st.size}`
+  } catch {
+    return '-'
+  }
+}
+
+function resolveGitDirsForWatch(
+  workspacePath: string
+): { gitDir: string; commonGitDir: string } | null {
+  const ws = workspacePath.trim()
+  if (!ws) return null
+  const dotGit = path.join(ws, '.git')
+  try {
+    const st = fs.statSync(dotGit)
+    if (st.isDirectory()) {
+      return { gitDir: dotGit, commonGitDir: dotGit }
+    }
+    if (st.isFile()) {
+      const raw = fs.readFileSync(dotGit, 'utf8').trim()
+      const prefix = 'gitdir:'
+      if (!raw.startsWith(prefix)) return null
+      const gitDirRaw = raw.slice(prefix.length).trim()
+      const gitDir = path.isAbsolute(gitDirRaw) ? gitDirRaw : path.resolve(ws, gitDirRaw)
+      let commonGitDir = gitDir
+      try {
+        const cdir = fs.readFileSync(path.join(gitDir, 'commondir'), 'utf8').trim()
+        if (cdir) {
+          commonGitDir = path.isAbsolute(cdir) ? cdir : path.resolve(gitDir, cdir)
+        }
+      } catch {
+        // regular git dir without commondir
+      }
+      return { gitDir, commonGitDir }
+    }
+  } catch {
+    // not a git worktree
+  }
+  return null
+}
+
+export function computeWorktreeIdleFingerprint(
+  workspacePath: string,
+  trackedRelPaths: string[] = []
+): string | null {
+  const dirs = resolveGitDirsForWatch(workspacePath)
+  if (!dirs) return null
+  const { gitDir, commonGitDir } = dirs
+  const headPath = path.join(gitDir, 'HEAD')
+  const parts = [
+    statStamp(headPath),
+    statStamp(path.join(gitDir, 'index')),
+    statStamp(path.join(gitDir, 'muninn')),
+    statStamp(path.join(commonGitDir, 'muninn')),
+    statStamp(path.join(commonGitDir, 'worktrees'))
+  ]
+  try {
+    const headRaw = fs.readFileSync(headPath, 'utf8').trim()
+    if (headRaw.startsWith('ref:')) {
+      const refRel = headRaw.slice(4).trim()
+      parts.push(statStamp(path.join(gitDir, refRel)))
+      parts.push(statStamp(path.join(commonGitDir, refRel)))
+      parts.push(statStamp(path.join(commonGitDir, 'packed-refs')))
+    }
+  } catch {
+    parts.push('-')
+  }
+  for (const rel of trackedRelPaths.slice(0, 16)) {
+    parts.push(statStamp(path.join(workspacePath, rel)))
+  }
+  return parts.join('|')
 }
 
 function defaultExecRunner(
@@ -220,6 +325,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let disposed = false
   let cached: WorktreeStatusPayload | null = null
   let currentWorkspacePath = ''
+  let lastIdleFingerprint: string | null = null
   let wsDebounce: ReturnType<typeof setTimeout> | null = null
   let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -281,6 +387,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     payload.seq = mySeq
     if (mySeq >= seq) {
       cached = payload
+      lastIdleFingerprint = wsPath
+        ? computeWorktreeIdleFingerprint(
+            wsPath,
+            payload.uncommitted_ai_writes.map((w) => w.path)
+          )
+        : null
     }
 
     const bar = formatStatusBarSummary(payload)
@@ -324,7 +436,17 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   void refresh(true)
   pollTimer = setInterval(() => {
-    if (!disposed) void refresh(true)
+    if (disposed) return
+    if (cached?.ok && currentWorkspacePath) {
+      const nextFp = computeWorktreeIdleFingerprint(
+        currentWorkspacePath,
+        cached.uncommitted_ai_writes.map((w) => w.path)
+      )
+      if (nextFp !== null && nextFp === lastIdleFingerprint) {
+        return
+      }
+    }
+    void refresh(true)
   }, 15_000)
   pollTimer.unref?.()
 

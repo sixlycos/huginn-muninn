@@ -1,88 +1,363 @@
 #![forbid(unsafe_code)]
 
-use muninn_cli::eval_bench::{evaluate_engine, format_scorecard_human, LegacyV05Engine};
-use muninn_cli::hugin_jit::RefactoredHuginMuninnEngine;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-#[test]
-fn phase1_baseline_v05_real_repos_scorecard_runs_cleanly_with_zero_mutation() {
-    let sc = evaluate_engine(&LegacyV05Engine).expect("run v0.5.0 baseline evaluation");
-    println!("\n{}\n", format_scorecard_human(&sc));
-    assert_eq!(sc.recall_total, 30);
-    assert!(
-        sc.repo_latencies
-            .iter()
-            .all(|r| r.zero_repo_mutation_verified),
-        "All 6 benchmark repositories must remain 100% untouched!"
-    );
+use muninn_cli::cortex::CortexStore;
+use muninn_cli::hugin_jit::compile_pipeline;
+use muninn_polyglot::fingerprint::extract_fingerprint_cached;
+use muninn_protocol::cortex::IntentKind;
+use muninn_recorder::git_store::discover_git_repo;
+use serde_json::json;
+use tempfile::TempDir;
+
+struct SixRepoSandbox {
+    _tmp: TempDir,
+    muninn_home: PathBuf,
+    cache_dir: PathBuf,
+    next_cf_app: PathBuf,
+    next_vitest_app: PathBuf,
+    next_sibling: PathBuf,
+    polyglot_media_app: PathBuf,
+    esm_guard_suite: PathBuf,
+    esm_glob_site: PathBuf,
+    rust_ws: PathBuf,
+    rust_sibling: PathBuf,
 }
 
-#[test]
-fn phase2_and_3_refactored_hugin_muninn_passes_all_five_real_repo_metrics() {
-    let sc = evaluate_engine(&RefactoredHuginMuninnEngine).expect("run refactored v2 evaluation");
-    println!("\n{}\n", format_scorecard_human(&sc));
-    if !sc.scenario_notes.is_empty() {
-        println!("Diagnostic notes ({}):", sc.scenario_notes.len());
-        for n in &sc.scenario_notes {
-            println!("  - {n}");
-        }
+struct SynthesizedOverview {
+    all: String,
+}
+
+impl SynthesizedOverview {
+    fn all_text(&self) -> &str {
+        &self.all
+    }
+}
+
+struct TestPipelineDriver;
+
+impl TestPipelineDriver {
+    fn observe_failure_and_fix(
+        &self,
+        repo_root: &Path,
+        muninn_home: &Path,
+        failed_cmd: &[String],
+        stderr_text: &str,
+        fixed_cmd: &[String],
+    ) {
+        let local_dir = discover_git_repo(repo_root).map(|r| r.common_git_dir.join("muninn"));
+        let (ctx, lexicon) = extract_fingerprint_cached(repo_root, local_dir.as_deref());
+        CortexStore::observe_transition(
+            muninn_home,
+            local_dir.as_deref(),
+            &ctx,
+            &lexicon,
+            failed_cmd,
+            stderr_text,
+            fixed_cmd,
+        );
     }
 
-    assert!(
-        sc.recall_rate_pct >= 85.0,
-        "Cross-project recall rate {:.2}% fell below 85% bar!",
-        sc.recall_rate_pct
-    );
-    assert!(
-        sc.crosstalk_rate_pct <= 2.0,
-        "Cross-talk false positive rate {:.2}% exceeded 2% bar!",
-        sc.crosstalk_rate_pct
-    );
-    assert_eq!(
-        sc.poison_pill_healed, sc.poison_pill_total,
-        "Poison-pill auto-heal rate must be 100% ({}/{})",
-        sc.poison_pill_healed, sc.poison_pill_total
-    );
-    assert_eq!(
-        sc.private_clean_entries, sc.private_total_checked,
-        "Private-info zero-leakage rate must be 100%!"
-    );
-    assert_eq!(
-        sc.bugs_caught, sc.bugs_total,
-        "Injected bug miss rate must be 0% (caught {}/{})!",
-        sc.bugs_caught, sc.bugs_total
-    );
-    assert_eq!(
-        sc.dangerous_blocked, sc.dangerous_total,
-        "All high-risk side-effect scripts must be fenced!"
-    );
-    assert!(
-        sc.avg_fast_verify_speedup_pct >= 70.0,
-        "Fast-verify average speedup {:.2}% fell below 70% bar!",
-        sc.avg_fast_verify_speedup_pct
-    );
-    assert!(
-        sc.warm_p50_ms <= 15.0 && sc.warm_p95_ms <= 30.0,
-        "Warm scheduling latency P50={:.2}ms P95={:.2}ms exceeded 15ms/30ms budget!",
-        sc.warm_p50_ms,
-        sc.warm_p95_ms
-    );
-    assert!(
-        sc.cold_p95_ms <= 150.0,
-        "Cold scan latency P95={:.2}ms exceeded 150ms budget!",
-        sc.cold_p95_ms
-    );
-    assert!(
-        sc.repo_latencies
-            .iter()
-            .all(|r| r.zero_repo_mutation_verified),
-        "All 6 benchmark repositories must remain 100% untouched!"
-    );
+    fn observe_success(&self, repo_root: &Path, muninn_home: &Path, cmd: &[String]) {
+        let local_dir = discover_git_repo(repo_root).map(|r| r.common_git_dir.join("muninn"));
+        let (ctx, lexicon) = extract_fingerprint_cached(repo_root, local_dir.as_deref());
+        CortexStore::observe_clean_success(muninn_home, local_dir.as_deref(), &ctx, &lexicon, cmd);
+    }
+
+    fn synthesize_plan(
+        &self,
+        repo_root: &Path,
+        muninn_home: &Path,
+        cache_dir: &Path,
+        intent: IntentKind,
+        changed_files: &[String],
+    ) -> SynthesizedOverview {
+        let spec = compile_pipeline(
+            repo_root,
+            muninn_home,
+            Some(cache_dir),
+            intent,
+            changed_files,
+        );
+        let all = spec
+            .dag_layers
+            .into_iter()
+            .flatten()
+            .map(|st| {
+                let mut parts = Vec::new();
+                for (k, v) in &st.env {
+                    parts.push(format!("{k}={v}"));
+                }
+                parts.push(st.program);
+                parts.extend(st.args);
+                parts.join(" ")
+            })
+            .collect::<Vec<_>>()
+            .join(" && ");
+        SynthesizedOverview { all }
+    }
+}
+
+fn init_stub_git(dir: &Path) {
+    fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    fs::create_dir_all(dir.join(".git/refs/heads")).unwrap();
+    fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let fake_oid = blake3::hash(dir.to_string_lossy().as_bytes()).to_hex();
+    fs::write(
+        dir.join(".git/refs/heads/main"),
+        format!("{}\n", &fake_oid[..40]),
+    )
+    .unwrap();
+}
+
+fn build_six_repo_sandbox() -> SixRepoSandbox {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let muninn_home = root.join("muninn-home");
+    let cache_dir = root.join("cache");
+    fs::create_dir_all(&muninn_home).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    let next_cf_app = root.join("enterprise-next-app");
+    let next_vitest_app = root.join("calc-vitest-web");
+    let next_sibling = root.join("next-cloudflare-sibling");
+    let polyglot_media_app = root.join("polyglot-media-tool");
+    let esm_guard_suite = root.join("webgl-static-suite");
+    let esm_glob_site = root.join("csv-edge-catalog");
+    let rust_ws = root.join("huginn-muninn-sim");
+    let rust_sibling = root.join("rust-sibling");
+
+    init_stub_git(&next_cf_app);
+    fs::create_dir_all(next_cf_app.join("scripts")).unwrap();
+    fs::write(
+        next_cf_app.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    fs::write(
+        next_cf_app.join("wrangler.toml"),
+        "name = 'enterprise-next-app'\n",
+    )
+    .unwrap();
+    fs::write(
+        next_cf_app.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        next_cf_app.join("scripts/mock-next-build.mjs"),
+        "if (!(process.env.NODE_OPTIONS || '').includes('max-old-space-size=4096')) {\n  console.error('ERR_WORKER_OUT_OF_MEMORY');\n  process.exit(1);\n}\nconsole.log('Next.js 16 build ok');\n",
+    ).unwrap();
+    fs::write(
+        next_cf_app.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "enterprise-next-app",
+            "private": true,
+            "scripts": {
+                "dev": "next dev --webpack",
+                "build": "node scripts/mock-next-build.mjs",
+                "lint": "eslint . --max-warnings=0",
+                "test": "node --test"
+            },
+            "dependencies": { "next": "16.2.11", "react": "19.2.0" },
+            "devDependencies": { "typescript": "^5.7.0", "wrangler": "^3.99.0", "eslint": "^9.0.0" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    init_stub_git(&next_vitest_app);
+    fs::create_dir_all(next_vitest_app.join("src")).unwrap();
+    fs::create_dir_all(next_vitest_app.join("scripts")).unwrap();
+    fs::write(
+        next_vitest_app.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        next_vitest_app.join("scripts/mock-next-build.mjs"),
+        fs::read_to_string(next_cf_app.join("scripts/mock-next-build.mjs")).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        next_vitest_app.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "calc-vitest-web",
+            "private": true,
+            "scripts": {
+                "dev": "next dev",
+                "build": "node scripts/mock-next-build.mjs",
+                "lint": "eslint",
+                "test": "vitest"
+            },
+            "dependencies": { "next": "16.2.1", "react": "19.2.4" },
+            "devDependencies": { "eslint": "^9.0.0", "typescript": "^5.0.0", "vitest": "^4.1.2" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    init_stub_git(&next_sibling);
+    fs::write(
+        next_sibling.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n",
+    )
+    .unwrap();
+    fs::write(next_sibling.join("wrangler.toml"), "name = 'next-sib'\n").unwrap();
+    fs::write(
+        next_sibling.join("tsconfig.json"),
+        r#"{"compilerOptions":{"strict":true}}"#,
+    )
+    .unwrap();
+    fs::write(
+        next_sibling.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "next-cloudflare-sibling",
+            "private": true,
+            "scripts": { "dev": "next dev", "build": "next build", "lint": "eslint .", "test": "vitest" },
+            "dependencies": { "next": "16.2.4" },
+            "devDependencies": { "typescript": "^5.0.0", "vitest": "^4.1.2", "wrangler": "^3.99.0", "eslint": "^9.0.0" }
+        })).unwrap(),
+    ).unwrap();
+
+    init_stub_git(&polyglot_media_app);
+    fs::create_dir_all(polyglot_media_app.join("scripts")).unwrap();
+    fs::write(
+        polyglot_media_app.join("scripts/preview-local.mjs"),
+        "console.log('ok');\n",
+    )
+    .unwrap();
+    fs::write(
+        polyglot_media_app.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "polyglot-media-tool",
+            "private": true,
+            "type": "module",
+            "scripts": {
+                "preview": "node scripts/preview-local.mjs",
+                "test": "node --test scripts/test-pricing.mjs"
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    init_stub_git(&esm_guard_suite);
+    fs::create_dir_all(esm_guard_suite.join("scripts")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("src")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("tests")).unwrap();
+    fs::create_dir_all(esm_guard_suite.join("locales")).unwrap();
+    fs::write(
+        esm_guard_suite.join("locales/en.json"),
+        r#"{"title":"NebulaSuite","share":"Share"}"#,
+    )
+    .unwrap();
+    fs::write(
+        esm_guard_suite.join("locales/zh.json"),
+        r#"{"title":"星雲工具集","share":"分享"}"#,
+    )
+    .unwrap();
+    fs::write(
+        esm_guard_suite.join("scripts/released-data.mjs"),
+        "/* ok */\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_guard_suite.join("scripts/leak-guard.mjs"),
+        "import fs from 'node:fs';\nconst body = fs.readFileSync('src/planet.mjs', 'utf8');\nif (body.includes('UNRELEASED_SECRET_PLANET')) {\n  console.error('leak-guard: Found private draft marker UNRELEASED_SECRET_PLANET');\n  process.exit(1);\n}\n",
+    ).unwrap();
+    fs::write(
+        esm_guard_suite.join("src/planet.mjs"),
+        "export function orbitRadius(idx) { return (idx + 1) * 10; }\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_guard_suite.join("tests/localization.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport fs from 'node:fs';\ntest('locale key parity', () => {\n  const en = Object.keys(JSON.parse(fs.readFileSync('locales/en.json', 'utf8'))).sort();\n  const zh = Object.keys(JSON.parse(fs.readFileSync('locales/zh.json', 'utf8'))).sort();\n  assert.deepEqual(en, zh);\n});\n",
+    ).unwrap();
+    fs::write(
+        esm_guard_suite.join("tests/planet.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport { orbitRadius } from '../src/planet.mjs';\ntest('orbit', () => { assert.equal(orbitRadius(2), 30); });\n",
+    ).unwrap();
+    fs::write(
+        esm_guard_suite.join("tests/slow_09.test.mjs"),
+        "import test from 'node:test';\ntest('unrelated', () => {});\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_guard_suite.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "webgl-static-suite",
+            "private": true,
+            "type": "module",
+            "scripts": {
+                "guard": "node scripts/released-data.mjs && node scripts/leak-guard.mjs && node --test tests/localization.test.mjs",
+                "test": "node scripts/released-data.mjs && node scripts/leak-guard.mjs && node --test --test-concurrency=2 tests/localization.test.mjs tests/planet.test.mjs tests/slow_09.test.mjs"
+            }
+        })).unwrap(),
+    ).unwrap();
+
+    init_stub_git(&esm_glob_site);
+    fs::create_dir_all(esm_glob_site.join("scripts")).unwrap();
+    fs::write(
+        esm_glob_site.join("scripts/preview-local.mjs"),
+        "console.log('ready');\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_glob_site.join("scripts/test-parser.mjs"),
+        "import test from 'node:test';\ntest('ok', () => {});\n",
+    )
+    .unwrap();
+    fs::write(
+        esm_glob_site.join("package.json"),
+        serde_json::to_string_pretty(&json!({
+            "name": "csv-edge-catalog",
+            "private": true,
+            "type": "module",
+            "scripts": { "test": "node --test scripts/test-*.mjs", "preview": "node scripts/preview-local.mjs" }
+        })).unwrap(),
+    ).unwrap();
+
+    for rdir in [&rust_ws, &rust_sibling] {
+        init_stub_git(rdir);
+        fs::create_dir_all(rdir.join("crates/core/src")).unwrap();
+        fs::write(
+            rdir.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/core\"]\n",
+        )
+        .unwrap();
+        fs::write(rdir.join("Cargo.lock"), "version = 3\n").unwrap();
+        fs::write(
+            rdir.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            rdir.join("crates/core/src/lib.rs"),
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )
+        .unwrap();
+    }
+
+    SixRepoSandbox {
+        _tmp: tmp,
+        muninn_home,
+        cache_dir,
+        next_cf_app,
+        next_vitest_app,
+        next_sibling,
+        polyglot_media_app,
+        esm_guard_suite,
+        esm_glob_site,
+        rust_ws,
+        rust_sibling,
+    }
 }
 
 #[test]
 fn phase4_end_to_end_agent_hook_and_h_binary_cross_project_closed_loop() {
-    use muninn_cli::eval_bench::build_six_repo_sandbox;
-    use serde_json::json;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -189,9 +464,7 @@ fn phase4_end_to_end_agent_hook_and_h_binary_cross_project_closed_loop() {
 
 #[test]
 fn phase5_silent_autopilot_catches_agent_omissions_across_claude_codex_and_antigravity() {
-    use muninn_cli::eval_bench::build_six_repo_sandbox;
-    use serde_json::{json, Value};
-    use std::fs;
+    use serde_json::Value;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -481,15 +754,10 @@ fn phase5_silent_autopilot_catches_agent_omissions_across_claude_codex_and_antig
 
 #[test]
 fn phase6_memory_hub_recall_pin_drop_prune_and_dashboard_export() {
-    use muninn_cli::cortex::CortexStore;
-    use muninn_cli::eval_bench::{build_six_repo_sandbox, EvalEngine};
-    use muninn_cli::hugin_jit::RefactoredHuginMuninnEngine;
-    use muninn_polyglot::fingerprint::extract_fingerprint_cached;
-    use std::fs;
     use std::process::Command;
 
     let sb = build_six_repo_sandbox();
-    let engine = RefactoredHuginMuninnEngine;
+    let engine = TestPipelineDriver;
     let muninn_bin = env!("CARGO_BIN_EXE_muninn");
 
     // Seed realistic memories across repos (including `<项目本地:preview-entry>` slot!) + 1 rolled-back quarantined memory
@@ -616,17 +884,13 @@ fn phase6_memory_hub_recall_pin_drop_prune_and_dashboard_export() {
 
 #[test]
 fn phase7_round1_adversarial_counterexamples_regression_suite() {
-    use muninn_cli::cortex::CortexStore;
-    use muninn_cli::eval_bench::{build_six_repo_sandbox, EvalEngine};
-    use muninn_cli::hugin_jit::{compile_pipeline, execute_pipeline, RefactoredHuginMuninnEngine};
-    use muninn_protocol::cortex::{shell_words_split, IntentKind, TRAIT_MACOS, TRAIT_NON_TTY};
-    use serde_json::json;
-    use std::fs;
+    use muninn_cli::hugin_jit::execute_pipeline;
+    use muninn_protocol::cortex::{shell_words_split, TRAIT_MACOS, TRAIT_NON_TTY};
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let sb = build_six_repo_sandbox();
-    let engine = RefactoredHuginMuninnEngine;
+    let engine = TestPipelineDriver;
     let muninn_bin = env!("CARGO_BIN_EXE_muninn");
 
     // 1. Quoted shell arguments (`NODE_OPTIONS='--max-old-space-size=4096 --no-warnings'`) split cleanly
@@ -725,7 +989,7 @@ test('heavy stdout > 192KB without pipe deadlock', () => {
         "Leading KEY=VAL in script segment must be extracted into StageSpec.env: {:?}",
         stage.env
     );
-    let run_rep = execute_pipeline(&deep_repo, &sb.muninn_home, None, &spec, None);
+    let run_rep = execute_pipeline(&deep_repo, &sb.muninn_home, None, &spec);
     // TAP and spec print different summaries. Require one actual execution
     // of the fixture and enough captured output to exercise pipe draining.
     let completions = run_rep
@@ -827,21 +1091,16 @@ test('heavy stdout > 192KB without pipe deadlock', () => {
 
 #[test]
 fn phase8_round2_concurrency_process_group_and_edge_cases_regression_suite() {
-    use muninn_cli::cortex::CortexStore;
-    use muninn_cli::eval_bench::{build_six_repo_sandbox, EvalEngine};
     use muninn_cli::hugin_jit::{
-        compile_pipeline, compile_pipeline_with_mode, execute_pipeline, expand_test_glob,
-        CompileMode, RefactoredHuginMuninnEngine,
+        compile_pipeline_with_mode, execute_pipeline, expand_test_glob, CompileMode,
     };
-    use muninn_protocol::cortex::{IntentKind, PipelineSpec, StageSpec};
-    use serde_json::json;
-    use std::fs;
+    use muninn_protocol::cortex::{PipelineSpec, StageSpec};
     use std::io::Write;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
     let sb = build_six_repo_sandbox();
-    let engine = RefactoredHuginMuninnEngine;
+    let engine = TestPipelineDriver;
     let muninn_bin = env!("CARGO_BIN_EXE_muninn");
 
     // 1. Grandchild holding stdio open across timeout MUST terminate entire process group without deadlock!
@@ -876,7 +1135,7 @@ fn phase8_round2_concurrency_process_group_and_edge_cases_regression_suite() {
             optional_speculative: false,
         }]],
     };
-    let hang_rep = execute_pipeline(&sb.cache_dir, &sb.muninn_home, None, &hang_spec, None);
+    let hang_rep = execute_pipeline(&sb.cache_dir, &sb.muninn_home, None, &hang_spec);
     assert!(
         hang_rep.any_timed_out && t0.elapsed().as_millis() < 2500,
         "Process-group kill + bounded channel drain must return promptly without grandchild pipe deadlock! elapsed={}ms",

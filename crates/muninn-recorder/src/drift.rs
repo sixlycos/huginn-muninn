@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::Path;
 
 use muninn_polyglot::languages::{extract_sfc_script_preserving_lines, BuiltinLang};
@@ -36,28 +38,120 @@ pub fn format_hunk_range(h: &Hunk) -> String {
     }
 }
 
+fn normalize_ws_line(line: &str) -> Option<Cow<'_, str>> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut prev_space = false;
+    let mut already_canonical = true;
+    for &b in bytes {
+        if b >= 0x80 || (b <= b' ' && b != b' ') {
+            already_canonical = false;
+            break;
+        }
+        if b == b' ' {
+            if prev_space {
+                already_canonical = false;
+                break;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    if already_canonical {
+        return Some(Cow::Borrowed(trimmed));
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    for word in trimmed.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    (!out.is_empty()).then_some(Cow::Owned(out))
+}
+
+fn hex_to_blake3_bytes(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let decode_nibble = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = decode_nibble(bytes[i * 2])?;
+        let lo = decode_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+/// Pre-normalized source lines reused across multiple hunks without redundant allocations.
+pub(crate) struct NormalizedSourceLines<'a> {
+    lines: Vec<Cow<'a, str>>,
+}
+
+impl<'a> NormalizedSourceLines<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        let lines = source.lines().filter_map(normalize_ws_line).collect();
+        Self { lines }
+    }
+
+    pub(crate) fn hunk_survives(&self, hunk: &Hunk) -> bool {
+        if hunk.first_line.starts_with("- ") || hunk.line_count == 0 {
+            return true;
+        }
+        if self.lines.len() < hunk.line_count {
+            return false;
+        }
+        let Some(expected_hash) = hex_to_blake3_bytes(&hunk.anchor) else {
+            return false;
+        };
+
+        // Prefilter window start by normalized first-line equality whenever `first_line` was not truncated (`…`).
+        let exact_first = (!hunk.first_line.is_empty() && !hunk.first_line.ends_with('…'))
+            .then(|| normalize_ws_line(&hunk.first_line))
+            .flatten();
+
+        for win in self.lines.windows(hunk.line_count) {
+            if let Some(ref first_norm) = exact_first {
+                if win[0].as_ref() != first_norm.as_ref() {
+                    continue;
+                }
+            }
+            let mut hasher = blake3::Hasher::new();
+            for (idx, line) in win.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b"\n");
+                }
+                hasher.update(line.as_bytes());
+            }
+            if hasher.finalize().as_bytes() == &expected_hash {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Check whether an external hunk's normalized content anchor still survives anywhere in `new_source`
 /// (resilient to line number shifts and indentation changes).
 pub fn hunk_survives_in_source(hunk: &Hunk, new_source: &str) -> bool {
     if hunk.first_line.starts_with("- ") || hunk.line_count == 0 {
         return true;
     }
-    let norm_lines: Vec<String> = new_source
-        .lines()
-        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|l| !l.is_empty())
-        .collect();
-    if norm_lines.len() < hunk.line_count {
-        return false;
-    }
-    for win in norm_lines.windows(hunk.line_count) {
-        let candidate = win.join("\n");
-        let h = blake3::hash(candidate.as_bytes()).to_hex().to_string();
-        if h == hunk.anchor {
-            return true;
-        }
-    }
-    false
+    NormalizedSourceLines::new(new_source).hunk_survives(hunk)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,20 +328,104 @@ fn parse_tree(lang: BuiltinLang, code: &str) -> Option<tree_sitter::Tree> {
 enum AstToken {
     Comment(String),
     Code(String),
+    Open(String),
+    Close(String),
+    Elision,
 }
 
 fn collect_tokens(root: Node, src: &[u8], lang: BuiltinLang) -> Vec<AstToken> {
-    let mut raw_tokens: Vec<(String, AstToken)> = Vec::new();
-    collect_leaf_tokens(root, src, lang, &mut raw_tokens);
-    normalize_formatting_tokens(raw_tokens, lang)
+    let mut out = Vec::new();
+    collect_ast_tokens(root, src, lang, &mut out);
+    out
 }
 
-fn collect_leaf_tokens(
-    node: Node,
-    src: &[u8],
-    lang: BuiltinLang,
-    out: &mut Vec<(String, AstToken)>,
-) {
+fn is_structural_boundary_kind(_lang: BuiltinLang, kind: &str) -> bool {
+    matches!(
+        kind,
+        "block"
+            | "suite"
+            | "statement_block"
+            | "class_static_block"
+            | "return_statement"
+            | "return_expression"
+            | "break_statement"
+            | "continue_statement"
+            | "throw_statement"
+            | "yield_expression"
+            | "yield"
+            | "if_statement"
+            | "elif_clause"
+            | "else_clause"
+            | "for_statement"
+            | "for_in_statement"
+            | "while_statement"
+            | "try_statement"
+            | "except_clause"
+            | "catch_clause"
+            | "finally_clause"
+            | "with_statement"
+            | "function_definition"
+            | "class_definition"
+            | "tuple"
+            | "tuple_pattern"
+            | "tuple_expression"
+            | "tuple_type"
+            | "elision"
+            | "call_expression"
+            | "call"
+            | "subscript_expression"
+            | "subscript"
+    )
+}
+
+fn collect_js_array_tokens(node: Node, src: &[u8], lang: BuiltinLang, out: &mut Vec<AstToken>) {
+    let kind = node.kind();
+    out.push(AstToken::Open(kind.to_string()));
+    let mut cursor = node.walk();
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let mut expect_elem = false;
+    for (i, child) in children.iter().enumerate() {
+        let ckind = child.kind();
+        if ckind.contains("comment") {
+            collect_ast_tokens(*child, src, lang, out);
+            continue;
+        }
+        if !child.is_named() && ckind == "[" {
+            out.push(AstToken::Code("[".to_string()));
+            expect_elem = true;
+            continue;
+        }
+        if !child.is_named() && ckind == "]" {
+            out.push(AstToken::Code("]".to_string()));
+            expect_elem = false;
+            continue;
+        }
+        if !child.is_named() && ckind == "," {
+            if expect_elem {
+                // Sparse array / destructuring elision (`[,]`, `[1,,]`, `[1, , 2]`, `[, b]`)
+                out.push(AstToken::Elision);
+                out.push(AstToken::Code(",".to_string()));
+                expect_elem = true;
+            } else {
+                let next_nc = children[i + 1..]
+                    .iter()
+                    .find(|n| !n.kind().contains("comment"));
+                if next_nc.is_some_and(|n| !n.is_named() && n.kind() == "]") {
+                    // Semantically inert trailing comma after a real element (`[1,]` == `[1]`)
+                    continue;
+                }
+                out.push(AstToken::Code(",".to_string()));
+                expect_elem = true;
+            }
+            continue;
+        }
+        collect_ast_tokens(*child, src, lang, out);
+        expect_elem = false;
+    }
+    out.push(AstToken::Close(kind.to_string()));
+}
+
+fn collect_ast_tokens(node: Node, src: &[u8], lang: BuiltinLang, out: &mut Vec<AstToken>) {
     let kind = node.kind();
 
     // Preserve comments as a dedicated token class (never discarded as whitespace!)
@@ -255,7 +433,7 @@ fn collect_leaf_tokens(
         if let Ok(txt) = node.utf8_text(src) {
             let norm = txt.lines().map(str::trim).collect::<Vec<_>>().join("\n");
             if !norm.is_empty() {
-                out.push((kind.to_string(), AstToken::Comment(norm)));
+                out.push(AstToken::Comment(norm));
             }
         }
         return;
@@ -274,25 +452,78 @@ fn collect_leaf_tokens(
     {
         if let Ok(txt) = node.utf8_text(src) {
             if let Some(norm) = normalize_simple_quotes(txt) {
-                out.push(("string".to_string(), AstToken::Code(norm)));
+                out.push(AstToken::Code(norm));
                 return;
             }
         }
+    }
+
+    if matches!(
+        lang,
+        BuiltinLang::TypeScript | BuiltinLang::Tsx | BuiltinLang::JavaScript | BuiltinLang::WebSfc
+    ) && matches!(kind, "array" | "array_pattern")
+    {
+        collect_js_array_tokens(node, src, lang, out);
+        return;
     }
 
     if node.child_count() == 0 {
         if let Ok(txt) = node.utf8_text(src) {
             let trimmed = txt.trim();
             if !trimmed.is_empty() {
-                out.push((kind.to_string(), AstToken::Code(trimmed.to_string())));
+                out.push(AstToken::Code(trimmed.to_string()));
             }
         }
         return;
     }
 
+    let wrap = is_structural_boundary_kind(lang, kind);
+    if wrap {
+        out.push(AstToken::Open(kind.to_string()));
+    }
+
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_leaf_tokens(child, src, lang, out);
+    let children: Vec<Node> = node.children(&mut cursor).collect();
+    let is_tuple_like = matches!(
+        kind,
+        "tuple" | "tuple_pattern" | "tuple_expression" | "tuple_type"
+    );
+    let named_non_comment_count = if is_tuple_like {
+        children
+            .iter()
+            .filter(|c| c.is_named() && !c.kind().contains("comment"))
+            .count()
+    } else {
+        0
+    };
+
+    for (i, child) in children.iter().enumerate() {
+        // Safely strip trailing commas at the AST container level (never stripping singleton tuple commas!).
+        if !child.is_named() && child.kind() == "," {
+            let allow_trailing_strip = !is_tuple_like || named_non_comment_count >= 2;
+            if allow_trailing_strip {
+                let prev_nc = children[..i]
+                    .iter()
+                    .rev()
+                    .find(|n| !n.kind().contains("comment"));
+                let next_nc = children[i + 1..]
+                    .iter()
+                    .find(|n| !n.kind().contains("comment"));
+                let has_elem_before = prev_nc.is_some_and(|p| {
+                    p.is_named() || !matches!(p.kind(), "(" | "[" | "{" | "<" | ",")
+                });
+                let closes_after = next_nc
+                    .is_some_and(|n| !n.is_named() && matches!(n.kind(), ")" | "]" | "}" | ">"));
+                if has_elem_before && closes_after {
+                    continue;
+                }
+            }
+        }
+        collect_ast_tokens(*child, src, lang, out);
+    }
+
+    if wrap {
+        out.push(AstToken::Close(kind.to_string()));
     }
 }
 
@@ -317,31 +548,6 @@ fn normalize_simple_quotes(txt: &str) -> Option<String> {
     None
 }
 
-/// Remove semantically inert formatting-only tokens (specifically trailing commas before `)`/`]`/`}`,
-/// preserving single-element Python tuples like `(x,)`).
-fn normalize_formatting_tokens(raw: Vec<(String, AstToken)>, lang: BuiltinLang) -> Vec<AstToken> {
-    let mut out = Vec::with_capacity(raw.len());
-    for i in 0..raw.len() {
-        let (_, ref tok) = raw[i];
-        if matches!(tok, AstToken::Code(s) if s == ",") {
-            if let Some((_, AstToken::Code(next))) = raw.get(i + 1) {
-                if matches!(next.as_str(), ")" | "]" | "}") {
-                    // Guard Python 1-element tuple `(x,)`: keep comma if preceded by `( <expr> , )`
-                    let is_python_singleton_tuple = lang == BuiltinLang::Python
-                        && next == ")"
-                        && i >= 2
-                        && matches!(&raw[i - 2].1, AstToken::Code(prev2) if prev2 == "(");
-                    if !is_python_singleton_tuple {
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(tok.clone());
-    }
-    out
-}
-
 fn hash_tokens(tokens: &[AstToken]) -> blake3::Hash {
     let mut hasher = blake3::Hasher::new();
     for t in tokens {
@@ -355,6 +561,19 @@ fn hash_tokens(tokens: &[AstToken]) -> blake3::Hash {
                 hasher.update(b"K:");
                 hasher.update(s.as_bytes());
                 hasher.update(&[0]);
+            }
+            AstToken::Open(k) => {
+                hasher.update(b"O:");
+                hasher.update(k.as_bytes());
+                hasher.update(&[0]);
+            }
+            AstToken::Close(k) => {
+                hasher.update(b"X:");
+                hasher.update(k.as_bytes());
+                hasher.update(&[0]);
+            }
+            AstToken::Elision => {
+                hasher.update(b"E:\0");
             }
         }
     }
@@ -408,17 +627,16 @@ fn partition_imports_and_rest(
     lang: BuiltinLang,
 ) -> (Vec<String>, Vec<AstToken>) {
     let mut imports = Vec::new();
-    let mut rest_raw: Vec<(String, AstToken)> = Vec::new();
+    let mut rest = Vec::new();
 
     let mut cursor = root.walk();
     for child in root.children(&mut cursor) {
         if is_import_node_kind(lang, child.kind()) {
             extract_canonical_import_items(child, src, lang, &mut imports);
         } else {
-            collect_leaf_tokens(child, src, lang, &mut rest_raw);
+            collect_ast_tokens(child, src, lang, &mut rest);
         }
     }
-    let rest = normalize_formatting_tokens(rest_raw, lang);
     (imports, rest)
 }
 
@@ -450,7 +668,7 @@ fn extract_canonical_import_items(
                     .iter()
                     .filter_map(|t| match t {
                         AstToken::Code(s) => Some(s.as_str()),
-                        AstToken::Comment(_) => None,
+                        _ => None,
                     })
                     .collect();
                 if let Some(imp_pos) = code_strs.iter().position(|&s| s == "import") {
@@ -468,7 +686,7 @@ fn extract_canonical_import_items(
                     .iter()
                     .filter_map(|t| match t {
                         AstToken::Code(s) => Some(s.as_str()),
-                        AstToken::Comment(_) => None,
+                        _ => None,
                     })
                     .collect();
                 if code_strs.first() == Some(&"import") {
@@ -490,7 +708,7 @@ fn extract_canonical_import_items(
                 .iter()
                 .filter_map(|t| match t {
                     AstToken::Code(s) => Some(s.as_str()),
-                    AstToken::Comment(_) => None,
+                    _ => None,
                 })
                 .collect();
             if code_strs.last() == Some(&";") {
@@ -529,7 +747,7 @@ fn extract_canonical_import_items(
                 .iter()
                 .filter_map(|t| match t {
                     AstToken::Code(s) => Some(s.as_str()),
-                    AstToken::Comment(_) => None,
+                    _ => None,
                 })
                 .collect();
             if code_strs.last() == Some(&";") {
@@ -591,9 +809,10 @@ fn split_comma_items(tokens: &[&str], open_wrap: &str, close_wrap: &str) -> Vec<
 fn render_token_list(tokens: &[AstToken]) -> String {
     tokens
         .iter()
-        .map(|t| match t {
-            AstToken::Comment(s) => format!("/*{s}*/"),
-            AstToken::Code(s) => s.clone(),
+        .filter_map(|t| match t {
+            AstToken::Comment(s) => Some(format!("/*{s}*/")),
+            AstToken::Code(s) => Some(s.clone()),
+            AstToken::Open(_) | AstToken::Close(_) | AstToken::Elision => None,
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -742,7 +961,10 @@ fn truncate_line(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// LCS line diff with common prefix/suffix trimming and bounded DP fallback for huge edits.
+const MAX_MYERS_EDIT_DISTANCE: usize = 4096;
+
+/// Myers O((M+N)D) shortest-edit-script line diff with common prefix/suffix trimming,
+/// `u32` line interning, and bounded fallback for gigantic completely disjoint files.
 fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
     let mut prefix = 0;
     while prefix < old_lines.len()
@@ -778,43 +1000,9 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
         for i in 0..m {
             ops.push(DiffOp::Delete(prefix + i));
         }
-    } else if m * n <= 2_000_000 {
-        // Exact LCS DP table on the trimmed middle slice
-        let cols = n + 1;
-        let mut dp = vec![0u32; (m + 1) * cols];
-        for i in (0..m).rev() {
-            for j in (0..n).rev() {
-                dp[i * cols + j] = if old_mid[i] == new_mid[j] {
-                    dp[(i + 1) * cols + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < m && j < n {
-            if old_mid[i] == new_mid[j] {
-                ops.push(DiffOp::Equal(prefix + i, prefix + j));
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                ops.push(DiffOp::Delete(prefix + i));
-                i += 1;
-            } else {
-                ops.push(DiffOp::Insert(prefix + j));
-                j += 1;
-            }
-        }
-        while i < m {
-            ops.push(DiffOp::Delete(prefix + i));
-            i += 1;
-        }
-        while j < n {
-            ops.push(DiffOp::Insert(prefix + j));
-            j += 1;
-        }
+    } else if let Some(mid_ops) = myers_diff_interned(old_mid, new_mid, prefix) {
+        ops.extend(mid_ops);
     } else {
-        // Bounded fallback for gigantic diffs (>1400 x 1400 differing middle lines)
         for i in 0..m {
             ops.push(DiffOp::Delete(prefix + i));
         }
@@ -830,4 +1018,113 @@ fn diff_lines(old_lines: &[&str], new_lines: &[&str]) -> Vec<DiffOp> {
     }
 
     ops
+}
+
+fn myers_diff_interned(old_mid: &[&str], new_mid: &[&str], prefix: usize) -> Option<Vec<DiffOp>> {
+    let m = old_mid.len();
+    let n = new_mid.len();
+    let max_d = (m + n).min(MAX_MYERS_EDIT_DISTANCE);
+
+    // Intern unique middle lines into dense `u32` IDs so inner snake loops do 1-cycle integer comparisons.
+    let mut interner: HashMap<&str, u32> = HashMap::with_capacity(m + n);
+    let mut next_id = 0u32;
+    let mut old_ids = Vec::with_capacity(m);
+    for &line in old_mid {
+        let id = *interner.entry(line).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        old_ids.push(id);
+    }
+    let mut new_ids = Vec::with_capacity(n);
+    for &line in new_mid {
+        let id = *interner.entry(line).or_insert_with(|| {
+            let cur = next_id;
+            next_id += 1;
+            cur
+        });
+        new_ids.push(id);
+    }
+
+    let m_isize = m as isize;
+    let n_isize = n as isize;
+    let offset = (max_d + 1) as isize;
+    let mut v = vec![0isize; 2 * (max_d + 2) + 1];
+
+    // Compact forward trace: at step `d`, store only the `d + 1` active diagonals `k = -d, -d + 2, ..., +d`.
+    let mut trace: Vec<Vec<isize>> = Vec::with_capacity(max_d.min(64) + 1);
+    let mut found_d: Option<usize> = None;
+
+    for d in 0..=max_d {
+        let d_isize = d as isize;
+        let mut snap = Vec::with_capacity(d + 1);
+        let mut k = -d_isize;
+        while k <= d_isize {
+            let mut x = if k == -d_isize
+                || (k != d_isize && v[(offset + k - 1) as usize] < v[(offset + k + 1) as usize])
+            {
+                v[(offset + k + 1) as usize]
+            } else {
+                v[(offset + k - 1) as usize] + 1
+            };
+            let mut y = x - k;
+            while x < m_isize && y < n_isize && old_ids[x as usize] == new_ids[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[(offset + k) as usize] = x;
+            snap.push(x);
+            if x >= m_isize && y >= n_isize {
+                found_d = Some(d);
+            }
+            k += 2;
+        }
+        trace.push(snap);
+        if found_d.is_some() {
+            break;
+        }
+    }
+
+    let end_d = found_d?;
+    let mut rev_ops = Vec::with_capacity(m + n);
+    let mut x = m_isize;
+    let mut y = n_isize;
+
+    for d in (1..=end_d).rev() {
+        let d_isize = d as isize;
+        let prev_step = d - 1;
+        let prev_d = prev_step as isize;
+        let v_prev = &trace[prev_step];
+        let get_v_prev = |diag: isize| -> isize { v_prev[((diag + prev_d) / 2) as usize] };
+
+        let k = x - y;
+        let down = k == -d_isize || (k != d_isize && get_v_prev(k - 1) < get_v_prev(k + 1));
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = get_v_prev(prev_k);
+        let prev_y = prev_x - prev_k;
+
+        while x > prev_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+            rev_ops.push(DiffOp::Equal(prefix + x as usize, prefix + y as usize));
+        }
+
+        if down {
+            y -= 1;
+            rev_ops.push(DiffOp::Insert(prefix + y as usize));
+        } else {
+            x -= 1;
+            rev_ops.push(DiffOp::Delete(prefix + x as usize));
+        }
+    }
+
+    while x > 0 && y > 0 {
+        x -= 1;
+        y -= 1;
+        rev_ops.push(DiffOp::Equal(prefix + x as usize, prefix + y as usize));
+    }
+
+    rev_ops.reverse();
+    Some(rev_ops)
 }

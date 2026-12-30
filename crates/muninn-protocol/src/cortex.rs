@@ -116,31 +116,176 @@ pub fn shell_words_split(input: &str) -> Vec<String> {
     words
 }
 
-/// Returns true if a script segment relies on shell operators, redirections, subshells, or `cd`
-/// that cannot be directly executed via `execve` without `sh -c`.
+fn is_valid_posix_env_name(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_shell_builtin_requiring_subshell(cmd: &str) -> bool {
+    matches!(
+        cmd,
+        "cd" | "export"
+            | "source"
+            | "."
+            | "eval"
+            | "exec"
+            | "unset"
+            | "set"
+            | "umask"
+            | "ulimit"
+            | "alias"
+            | "unalias"
+            | "trap"
+            | "wait"
+            | "shift"
+            | "exit"
+            | "return"
+    )
+}
+
+/// Returns true if a script segment relies on shell operators, redirections, expansions, globs,
+/// subshells, multiline commands, comments, bare variable assignments, or shell builtins (`cd`,
+/// `export`, `source`, `.`, `eval`, `exec`, ...) that cannot be directly executed via `execve`
+/// (after leading `KEY=VAL` extraction) without `sh -c`.
 pub fn has_complex_shell_syntax(seg: &str) -> bool {
     let trimmed = seg.trim();
-    if trimmed.starts_with("cd ") || trimmed.contains("||") {
-        return true;
+    if trimmed.is_empty() {
+        return false;
     }
+
     let mut quote: Option<char> = None;
     let mut chars = trimmed.chars().peekable();
+    let mut tokens: Vec<(String, Option<usize>)> = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut had_quote_in_word = false;
+    let mut first_unquoted_eq: Option<usize> = None;
+
     while let Some(ch) = chars.next() {
         match quote {
-            Some(q) if ch == q => quote = None,
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return true;
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                    } else if next == '\n' {
+                        // Escaped newline inside double quotes is line continuation.
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                }
+                '$' | '`' => return true,
+                c => cur.push(c),
+            },
             Some(_) => {}
             None => match ch {
-                '\'' | '"' => quote = Some(ch),
-                '\\' => {
-                    let _ = chars.next();
+                '\n' | '\r' => return true,
+                '&' | '|' | ';' | '>' | '<' | '`' | '$' | '*' | '?' | '[' | '(' | ')' => {
+                    return true;
                 }
-                '|' | ';' | '>' | '<' | '`' => return true,
-                '$' if chars.peek().is_some_and(|&n| n == '(' || n == '{') => return true,
-                _ => {}
+                '#' if !in_token => return true,
+                '~' if !in_token => return true,
+                '~' if in_token && first_unquoted_eq.is_some() && cur.ends_with(['=', ':']) => {
+                    return true;
+                }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                    had_quote_in_word = true;
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return true;
+                    };
+                    if next == '\n' {
+                        continue;
+                    }
+                    if next == '\r' {
+                        if chars.peek() == Some(&'\n') {
+                            let _ = chars.next();
+                        }
+                        continue;
+                    }
+                    in_token = true;
+                    cur.push(next);
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push((std::mem::take(&mut cur), first_unquoted_eq.take()));
+                        in_token = false;
+                        had_quote_in_word = false;
+                    }
+                }
+                '=' => {
+                    if !in_token || (!had_quote_in_word && first_unquoted_eq.is_none()) {
+                        first_unquoted_eq = Some(cur.len());
+                    }
+                    in_token = true;
+                    cur.push('=');
+                }
+                c => {
+                    in_token = true;
+                    cur.push(c);
+                }
             },
         }
     }
-    false
+
+    if quote.is_some() {
+        return true;
+    }
+    if in_token {
+        tokens.push((cur, first_unquoted_eq));
+    }
+    if tokens.is_empty() {
+        return false;
+    }
+
+    // Skip leading `env` and valid `KEY=VAL` assignments that `hugin_jit` extracts into `StageSpec.env`.
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let (word, eq_pos) = &tokens[idx];
+        if word == "env" && eq_pos.is_none() {
+            idx += 1;
+            continue;
+        }
+        if let Some(pos) = *eq_pos {
+            let key = &word[..pos];
+            if is_valid_posix_env_name(key) {
+                idx += 1;
+                continue;
+            }
+        }
+        // Guard against quoted `"FOO=bar"` or digit-prefixed `123=bar` in command position
+        // being misparsed as an environment assignment by downstream word splitters.
+        if let Some((k, _)) = word.split_once('=') {
+            if !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return true;
+            }
+        }
+        break;
+    }
+
+    // Bare `KEY=VAL` assignment with no command after it requires a real shell.
+    if idx >= tokens.len() {
+        return tokens.iter().any(|(_, eq)| eq.is_some());
+    }
+
+    is_shell_builtin_requiring_subshell(tokens[idx].0.as_str())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,40 +484,85 @@ pub struct PipelineSpec {
     pub dag_layers: Vec<Vec<StageSpec>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RepoLatencySample {
-    pub repo_name: String,
-    pub cold_p50_ms: f64,
-    pub cold_p95_ms: f64,
-    pub warm_p50_ms: f64,
-    pub warm_p95_ms: f64,
-    pub zero_repo_mutation_verified: bool,
-}
+#[cfg(test)]
+mod tests {
+    use super::{has_complex_shell_syntax, shell_words_split};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvalScorecard {
-    pub engine_label: String,
-    pub recall_hits: usize,
-    pub recall_total: usize,
-    pub recall_rate_pct: f64,
-    pub crosstalk_false_positives: usize,
-    pub crosstalk_total: usize,
-    pub crosstalk_rate_pct: f64,
-    pub poison_pill_healed: usize,
-    pub poison_pill_total: usize,
-    pub poison_pill_heal_rate_pct: f64,
-    pub private_clean_entries: usize,
-    pub private_total_checked: usize,
-    pub private_zero_leak_rate_pct: f64,
-    pub bugs_caught: usize,
-    pub bugs_total: usize,
-    pub bug_miss_rate_pct: f64,
-    pub dangerous_blocked: usize,
-    pub dangerous_total: usize,
-    pub avg_fast_verify_speedup_pct: f64,
-    pub warm_p50_ms: f64,
-    pub warm_p95_ms: f64,
-    pub cold_p95_ms: f64,
-    pub repo_latencies: Vec<RepoLatencySample>,
-    pub scenario_notes: Vec<String>,
+    #[test]
+    fn complex_shell_syntax_detects_operators_expansions_globs_builtins_and_respects_quotes() {
+        // Must detect unquoted operators, backgrounding, globs, expansions, subshells, comments, tilde, newlines
+        for complex in [
+            "cargo test && cargo build",
+            "node server.js &",
+            "npm test || true",
+            "cat a | grep b",
+            "echo a; echo b",
+            "echo hi > out.txt",
+            "cat < in.txt",
+            "echo `uname`",
+            "echo $HOME",
+            "echo $1",
+            "echo $(pwd)",
+            "echo ${USER}",
+            "ls src/*.rs",
+            "ls src/?.rs",
+            "ls src/[a-z].rs",
+            "(cd sub && make)",
+            "echo first\necho second",
+            "echo first\recho second",
+            "# full line comment",
+            "echo ok # trailing comment",
+            "~/bin/run.sh",
+            "node ~/script.js",
+            "PATH=~/bin next dev",
+            "FOO=bar",
+            "A=1 B=2",
+            "cd packages/app",
+            "cd",
+            "FOO=1 cd packages/app",
+            "export NODE_ENV=production",
+            "source ./env.sh",
+            ". ./env.sh",
+            "eval 'echo 1'",
+            "exec node server.js",
+            "echo \"hello $USER\"",
+            "echo \"hello ${USER}\"",
+            "echo \"hello $(id)\"",
+            "echo \"hello `id`\"",
+            "echo \"unterminated",
+            "echo 'unterminated",
+            "echo \"escapedbs\\\\\" || true",
+        ] {
+            assert!(
+                has_complex_shell_syntax(complex),
+                "expected complex shell syntax for: {complex:?}"
+            );
+        }
+
+        // Must NOT false-positive on single-quoted operators, escaped quotes/dollars in double quotes,
+        // positional `.` arg, mid-word `#`, or leading `KEY=VAL` followed by an executable command
+        for simple in [
+            "cargo test --workspace",
+            "eslint . --max-warnings=0",
+            "PORT=3001 next dev",
+            "NODE_OPTIONS='--no-warnings' node --test 'src/**/*.test.mjs'",
+            "env RUST_BACKTRACE=1 cargo test",
+            "node -e 'console.log(\"foo||bar && baz | $HOME `id` * ? [a]\")'",
+            "echo 'foo||bar'",
+            "echo \"foo||bar\"",
+            "echo \"foo\\\"||bar\"",
+            "echo \"literal \\$HOME and \\`ok\\`\"",
+            "node scripts/run.mjs --tag=v1#anchor",
+        ] {
+            assert!(
+                !has_complex_shell_syntax(simple),
+                "expected simple execve-compatible command for: {simple:?}"
+            );
+        }
+
+        assert_eq!(
+            shell_words_split("PORT=3001 next dev"),
+            vec!["PORT=3001", "next", "dev"]
+        );
+    }
 }

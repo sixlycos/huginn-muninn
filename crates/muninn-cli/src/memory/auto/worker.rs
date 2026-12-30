@@ -139,7 +139,7 @@ fn snapshot(repo: &GitRepoPaths, rules: &Rules, command: &str) -> Option<String>
     hash.update(read_head_and_branch(repo).0?.as_bytes());
     for (source, rule) in rules {
         if rule.command == command && !matches!(rule.state, State::Trial | State::Paused) {
-            if !learned::source_path(source) {
+            if !source_path(source) {
                 return None;
             }
             let bytes = digest(&repo.repo_top, source).ok()?;
@@ -395,7 +395,7 @@ pub(super) fn next_warning(
     let rules = load(&directory(repo, home).ok()?).ok()?.rules;
     let mut stale = stale_results(repo, &rules);
     rules.iter().find_map(|(path, rule)| {
-        if !learned::source_path(path) || !learned::source_path(&rule.test) {
+        if !source_path(path) || !source_path(&rule.test) {
             return None;
         }
         let hint = match rule.state {
@@ -426,7 +426,7 @@ mod tests {
         let path = dir.join("tests.json");
         let writer = lockfile(dir, "writer.lock").unwrap();
         writer.lock().unwrap();
-        store::publish(
+        publish(
             &path,
             br#"{"a.rs":{"command":"a","test":"a","inputs":"","source_hash":"","state":"queued"}}"#,
         )
@@ -435,7 +435,7 @@ mod tests {
             let (send, recv) = mpsc::channel();
             scope.spawn(move || send.send(load(dir).unwrap().rules.len()).unwrap());
             let early = recv.recv_timeout(Duration::from_millis(100));
-            store::publish(&path, &serde_json::to_vec(&Ledger::default()).unwrap()).unwrap();
+            publish(&path, &serde_json::to_vec(&Ledger::default()).unwrap()).unwrap();
             writer.unlock().unwrap();
             assert_eq!(early, Err(mpsc::RecvTimeoutError::Timeout));
             assert_eq!(recv.recv().unwrap(), 0);

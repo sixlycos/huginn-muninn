@@ -48,6 +48,17 @@ pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
     if raw.is_empty() {
         return json!({});
     }
+    if !raw.starts_with(&[0xFF, 0xFE]) && !raw.starts_with(&[0xFE, 0xFF]) {
+        let without_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+        if let Ok(utf8_str) = std::str::from_utf8(without_bom) {
+            let trimmed = utf8_str.trim_matches('\u{feff}').trim();
+            if trimmed.is_empty() {
+                return json!({});
+            }
+            return serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}));
+        }
+    }
+
     let decoded = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         String::from_utf8_lossy(&raw[3..]).into_owned()
     } else if raw.starts_with(&[0xFF, 0xFE]) || raw.starts_with(&[0xFE, 0xFF]) {
@@ -68,6 +79,230 @@ pub fn parse_hook_stdin_bytes(raw: &[u8]) -> Value {
         return json!({});
     }
     serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
+}
+
+#[derive(Default, Deserialize)]
+struct QuickToolCallHeader {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct QuickHookHeader {
+    #[serde(default, rename = "hookEventName")]
+    hook_event_name_camel: Option<String>,
+    #[serde(default)]
+    hook_event_name: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    tool_name: Option<String>,
+    #[serde(default, rename = "toolName")]
+    tool_name_camel: Option<String>,
+    #[serde(default, rename = "toolCall")]
+    tool_call: Option<QuickToolCallHeader>,
+    #[serde(default, rename = "conversationId")]
+    conversation_id: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "workspacePaths")]
+    workspace_paths: Option<serde::de::IgnoredAny>,
+}
+
+struct SlimToolResponse(Value);
+
+impl<'de> Deserialize<'de> for SlimToolResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct SlimVisitor;
+        impl<'de> serde::de::Visitor<'de> for SlimVisitor {
+            type Value = SlimToolResponse;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON tool response value")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(Value::Bool(v)))
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(Value::Null))
+            }
+
+            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(Value::Null))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.len() <= 256 {
+                    Ok(SlimToolResponse(Value::String(v.to_string())))
+                } else {
+                    let first_line = v.lines().next().unwrap_or("");
+                    let end = first_line.floor_char_boundary(first_line.len().min(256));
+                    Ok(SlimToolResponse(Value::String(
+                        first_line[..end].to_string(),
+                    )))
+                }
+            }
+
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                self.visit_str(&v)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(SlimToolResponse(Value::Array(Vec::new())))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut slim = serde_json::Map::new();
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "success" | "is_error" | "exit_code" => {
+                            let val = map.next_value::<Value>()?;
+                            slim.insert(key.into_owned(), val);
+                        }
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(SlimToolResponse(Value::Object(slim)))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(json!(v)))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(json!(v)))
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(SlimToolResponse(json!(v)))
+            }
+        }
+
+        deserializer.deserialize_any(SlimVisitor)
+    }
+}
+
+struct SlimPostToolPayload(Value);
+
+impl<'de> Deserialize<'de> for SlimPostToolPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TopMapVisitor;
+        impl<'de> serde::de::Visitor<'de> for TopMapVisitor {
+            type Value = SlimPostToolPayload;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON hook object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut out = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if matches!(key.as_str(), "tool_response" | "tool_output" | "result") {
+                        let slim = map.next_value::<SlimToolResponse>()?;
+                        out.insert(key, slim.0);
+                    } else {
+                        let val = map.next_value::<Value>()?;
+                        out.insert(key, val);
+                    }
+                }
+                Ok(SlimPostToolPayload(Value::Object(out)))
+            }
+        }
+
+        deserializer.deserialize_map(TopMapVisitor)
+    }
+}
+
+enum FastHookStdinParse {
+    ShortCircuitNoopPostTool(HarnessKind),
+    Payload(Value),
+}
+
+fn parse_hook_stdin_for_dispatch(
+    harness_hint: HarnessKind,
+    explicit_event: &str,
+    raw: &[u8],
+) -> FastHookStdinParse {
+    if raw.len() > 8192 && !raw.starts_with(&[0xFF, 0xFE]) && !raw.starts_with(&[0xFE, 0xFF]) {
+        let without_bom = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+        if let Ok(utf8_str) = std::str::from_utf8(without_bom) {
+            let trimmed = utf8_str.trim_matches('\u{feff}').trim();
+            if trimmed.starts_with('{') {
+                if let Ok(hdr) = serde_json::from_str::<QuickHookHeader>(trimmed) {
+                    let is_agy = hdr.tool_call.is_some()
+                        || hdr.conversation_id.is_some()
+                        || hdr.workspace_paths.is_some();
+                    let harness = if is_agy {
+                        HarnessKind::Antigravity
+                    } else {
+                        harness_hint
+                    };
+                    let raw_ev = if !explicit_event.trim().is_empty() {
+                        explicit_event.trim()
+                    } else {
+                        hdr.hook_event_name_camel
+                            .as_deref()
+                            .or(hdr.hook_event_name.as_deref())
+                            .or(hdr.event.as_deref())
+                            .unwrap_or("")
+                    };
+                    let norm_ev: String = raw_ev
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    let is_post_tool =
+                        norm_ev.contains("posttooluse") && !norm_ev.contains("posttoolusefailure");
+                    if is_post_tool {
+                        let tool_name = if is_agy {
+                            hdr.tool_call
+                                .as_ref()
+                                .and_then(|tc| tc.name.as_deref())
+                                .or(hdr.tool_name.as_deref())
+                                .or(hdr.tool_name_camel.as_deref())
+                                .unwrap_or("")
+                        } else {
+                            hdr.tool_name
+                                .as_deref()
+                                .or(hdr.tool_name_camel.as_deref())
+                                .unwrap_or("")
+                        }
+                        .trim();
+                        if !is_shell_tool(tool_name) {
+                            if !is_file_mutation_tool(tool_name) {
+                                return FastHookStdinParse::ShortCircuitNoopPostTool(harness);
+                            }
+                            if let Ok(slim) = serde_json::from_str::<SlimPostToolPayload>(trimmed) {
+                                return FastHookStdinParse::Payload(slim.0);
+                            }
+                        }
+                    }
+                    return FastHookStdinParse::Payload(
+                        serde_json::from_str(trimmed).unwrap_or_else(|_| json!({})),
+                    );
+                }
+            }
+        }
+    }
+    FastHookStdinParse::Payload(parse_hook_stdin_bytes(raw))
 }
 
 fn push_unique_path(
@@ -192,14 +427,48 @@ fn resolve_session_key(ev: &NormalizedEvent) -> String {
     format!("{}:ppid:{ppid}", ev.harness.as_str())
 }
 
-fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
-    if let Some(repo) = discover_git_repo(dir) {
+/// Fast zero-`realpath` probe (`~6 µs`): returns `false` immediately when the enclosing Git worktree
+/// has no `.git/muninn` state directory yet, avoiding unnecessary `canonicalize()` syscalls on clean startups.
+fn may_have_git_muninn_state(start: &Path) -> bool {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            return dot_git.join("muninn").is_dir();
+        }
+        if dot_git.is_file() {
+            if let Ok(raw) = fs::read_to_string(&dot_git) {
+                if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
+                    let p = PathBuf::from(rest.trim());
+                    let gdir = if p.is_absolute() { p } else { dir.join(p) };
+                    return gdir.join("muninn").is_dir();
+                }
+            }
+            return false;
+        }
+        cur = dir.parent();
+    }
+    // Non-git directory: fall back to checking `cm_home/state` feedback files
+    true
+}
+
+fn agy_feedback_path_with_repo(
+    dir: &Path,
+    repo_opt: Option<&GitRepoPaths>,
+    cm_home: &Path,
+) -> PathBuf {
+    if let Some(repo) = repo_opt {
         return repo.git_dir.join("muninn").join("agy_feedback-v1.txt");
     }
     let tag = &blake3::hash(canon_path(dir).as_bytes()).to_hex()[..16];
     cm_home
         .join("state")
         .join(format!("agy_feedback-v1_{tag}.txt"))
+}
+
+fn agy_feedback_path(dir: &Path, cm_home: &Path) -> PathBuf {
+    let repo = discover_git_repo(dir);
+    agy_feedback_path_with_repo(dir, repo.as_ref(), cm_home)
 }
 
 fn should_deliver(state_path: &Path, session_key: &str, content_hash: &str) -> bool {
@@ -380,9 +649,35 @@ pub fn handle_hook_command_full(
     cm_home: &Path,
 ) -> HookResponse {
     let harness_hint = HarnessKind::parse(harness_str).unwrap_or(HarnessKind::Claude);
-    let payload = parse_hook_stdin_bytes(raw_stdin);
+    let payload = match parse_hook_stdin_for_dispatch(harness_hint, explicit_event, raw_stdin) {
+        FastHookStdinParse::ShortCircuitNoopPostTool(harness) => {
+            return HookResponse::ok(format_post_tool_context(harness, None));
+        }
+        FastHookStdinParse::Payload(p) => p,
+    };
     let ev = normalize(harness_hint, explicit_event, &payload);
     let caps = ev.harness.capabilities();
+
+    let cwd = ev
+        .cwd
+        .clone()
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| fallback_cwd.to_path_buf());
+    let vault_root = muninn_vault::resolve_vault_root();
+
+    if ev.event == HookLifecycle::PreToolUse {
+        let raw_targets = edit_paths(&ev, &cwd);
+        if let Some(verdict) = muninn_vault::hooks::evaluate_pre_tool_use(
+            vault_root.as_deref(),
+            &cwd,
+            &ev,
+            &raw_targets,
+        ) {
+            if verdict.action == GateAction::Deny {
+                return verdict.into_hook_response(ev.harness);
+            }
+        }
+    }
 
     if ev.harness == HarnessKind::Codex
         && is_file_mutation_tool(&ev.tool_name)
@@ -390,12 +685,6 @@ pub fn handle_hook_command_full(
     {
         return HookResponse::ok(json!({}));
     }
-
-    let cwd = ev
-        .cwd
-        .clone()
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| fallback_cwd.to_path_buf());
 
     match ev.event {
         HookLifecycle::PreToolUse => {
@@ -416,9 +705,6 @@ pub fn handle_hook_command_full(
                     discover_git_repo(&cwd).filter(|r| r.repo_top == cwd),
                     extract_shell_command(&ev.tool_args),
                 ) {
-                    if caps.can_capture_shell_failure {
-                        memory::observe_shell(&repo, cm_home, &ev, &cmd);
-                    }
                     if matches!(ev.harness, HarnessKind::Claude | HarnessKind::Codex)
                         && ev.tool_name == "Bash"
                         && ev.cwd.as_deref() == Some(cwd.as_path())
@@ -428,16 +714,11 @@ pub fn handle_hook_command_full(
                         && eligibility::local_edit(&payload, &ev)
                         && advice::main_agent(&payload)
                     {
-                        let turn = codex::full_turn(&payload, ev.harness);
-                        let scope = turn.clone().unwrap_or_else(|| resolve_session_key(&ev));
-                        if let Some(note) = advice::diff_hint(
-                            &repo, cm_home, &ev, &scope, &cmd, true,
-                        )
-                        .or_else(|| {
-                            let turn = turn.as_deref()?;
-                            advice::regression::questions::inspect(&repo, cm_home, turn, &cmd)?
-                                .deliver(&repo, cm_home, turn, false)
-                        }) {
+                        let scope = codex::full_turn(&payload, ev.harness)
+                            .unwrap_or_else(|| resolve_session_key(&ev));
+                        if let Some(note) =
+                            advice::diff_hint(&repo, cm_home, &ev, &scope, &cmd, true)
+                        {
                             // Never override a harness permission decision for a read.
                             return HookResponse::ok(json!({"hookSpecificOutput":{
                                "hookEventName":"PreToolUse","additionalContext":note
@@ -536,15 +817,8 @@ pub fn handle_hook_command_full(
                     extract_shell_command(&ev.tool_args),
                 ) {
                     let session_key = resolve_session_key(&ev);
-                    let remembered = (cwd == repo.repo_top)
-                        .then(|| memory::observe_shell(&repo, cm_home, &ev, &cmd))
-                        .flatten()
-                        .filter(|hint| fresh_hint(&repo, &session_key, hint));
                     if !caps.can_capture_shell_failure {
-                        return HookResponse::ok(format_post_tool_context(
-                            ev.harness,
-                            remembered.as_deref(),
-                        ));
+                        return HookResponse::ok(format_post_tool_context(ev.harness, None));
                     }
                     let at_worktree_root = shell_command_in_worktree_root(&ev, &cwd, &repo);
                     match ev.harness {
@@ -604,7 +878,6 @@ pub fn handle_hook_command_full(
                                         exit_code,
                                         output,
                                     )
-                                    .or(remembered)
                                     .or(cortex_hint)
                                     {
                                         let fb_path = agy_feedback_path(&repo.repo_top, cm_home);
@@ -712,6 +985,13 @@ pub fn handle_hook_command_full(
                 active_files.push((path, cwd.clone(), rel, None));
             }
 
+            struct WsPostEditCtx {
+                rules: Vec<muninn_rules::config::RuleSpec>,
+                manifest_err: Option<muninn_rules::contract::ContractFinding>,
+                private_immunity: PrivateImmunityStore,
+                contract_findings: Vec<muninn_rules::contract::ContractFinding>,
+            }
+
             let mut all_diags = Vec::new();
             let mut all_breaks = Vec::new();
             let mut contract_notes = Vec::new();
@@ -720,7 +1000,7 @@ pub fn handle_hook_command_full(
             let mut history = HashMap::new();
             let mut checked_rels = Vec::new();
             let mut primary_ws_root = cwd.clone();
-            let mut changed_by_root = HashMap::<_, Vec<String>>::new();
+            let mut ws_contexts: HashMap<&Path, WsPostEditCtx> = HashMap::new();
             let mut graphs: HashMap<PathBuf, EditCallerGraph> = HashMap::new();
 
             for (file_path, ws_root, rel_path, repo_opt) in &active_files {
@@ -752,25 +1032,20 @@ pub fn handle_hook_command_full(
                     edits.push(rel_path.as_str());
                 }
 
-                let rules = load_effective_rules(cm_home, Some(ws_root));
-                let file_diags = check_file(file_path, rel_path, &content, &rules);
-
-                // Evaluate declarative `.muninn/contracts.toml` + shared worktree counterfactual antibodies!
-                let (shared_contracts, manifest_err) =
-                    muninn_rules::contract::load_shared_contracts_checked(ws_root);
-                let private_immunity = repo_opt
-                    .as_ref()
-                    .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
-                    .unwrap_or_default();
-                let batch_dirty: Vec<String> = active_files
-                    .iter()
-                    .filter(|(_, root, _, _)| root == ws_root)
-                    .map(|(_, _, rel, _)| rel.clone())
-                    .collect();
-                let mut file_contract_notes = Vec::new();
-                // A partner may have been saved in another tool or already staged.
-                let all_touched = changed_by_root.entry(ws_root).or_insert_with(|| {
-                    let mut touched = batch_dirty.clone();
+                let ws_ctx = ws_contexts.entry(ws_root.as_path()).or_insert_with(|| {
+                    let rules = load_effective_rules(cm_home, Some(ws_root));
+                    let (shared_contracts, manifest_err) =
+                        muninn_rules::contract::load_shared_contracts_checked(ws_root);
+                    let private_immunity = repo_opt
+                        .as_ref()
+                        .map(|r| PrivateImmunityStore::load_shared(&r.common_git_dir, &r.git_dir))
+                        .unwrap_or_default();
+                    let batch_dirty: Vec<String> = active_files
+                        .iter()
+                        .filter(|(_, root, _, _)| root == ws_root)
+                        .map(|(_, _, rel, _)| rel.clone())
+                        .collect();
+                    let mut all_touched = batch_dirty.clone();
                     if repo_opt.is_some() {
                         if let Some(others) = advice::partners(
                             ws_root,
@@ -778,24 +1053,34 @@ pub fn handle_hook_command_full(
                             &private_immunity,
                             &batch_dirty,
                         ) {
-                            touched.extend(others);
+                            all_touched.extend(others);
                         }
                     }
-                    touched
+                    let contract_findings = evaluate_edit_contracts(
+                        ws_root,
+                        &shared_contracts,
+                        &private_immunity,
+                        &batch_dirty,
+                        &all_touched,
+                    );
+                    WsPostEditCtx {
+                        rules,
+                        manifest_err,
+                        private_immunity,
+                        contract_findings,
+                    }
                 });
-                if let Some(merr) = manifest_err {
+
+                let file_diags = check_file(file_path, rel_path, &content, &ws_ctx.rules);
+
+                let mut file_contract_notes = Vec::new();
+                if let Some(merr) = &ws_ctx.manifest_err {
                     let line = format!("  • Contract [ERROR · {}]: {}", merr.id, merr.message);
                     if !contract_notes.contains(&line) {
                         file_contract_notes.push(line);
                     }
                 }
-                for cf in evaluate_edit_contracts(
-                    ws_root,
-                    &shared_contracts,
-                    &private_immunity,
-                    &batch_dirty,
-                    all_touched,
-                ) {
+                for cf in &ws_ctx.contract_findings {
                     if &cf.file == rel_path {
                         let line = format!(
                             "  • Contract [{} · {}]: {}",
@@ -808,7 +1093,7 @@ pub fn handle_hook_command_full(
                         }
                     }
                 }
-                for ab in &private_immunity.antibodies {
+                for ab in &ws_ctx.private_immunity.antibodies {
                     if !ab.retired
                         && &ab.anchor_file == rel_path
                         && ab.category != AntibodyCategory::ForgottenTwin
@@ -862,7 +1147,7 @@ pub fn handle_hook_command_full(
                 all_breaks.extend(file_breaks);
                 contract_notes.extend(file_contract_notes);
             }
-            for (cache, repo, mut paths) in history.into_values() {
+            for (cache, repo, paths) in history.into_values() {
                 let handled = if !ev.is_interrupt
                     && ev.error.is_none()
                     && ev.tool_response["success"] != false
@@ -880,20 +1165,9 @@ pub fn handle_hook_command_full(
                 if cochange_notes.is_empty() && eligibility::local_edit(&payload, &ev) {
                     let turn = codex::full_turn(&payload, ev.harness);
                     let scope = turn.as_deref().unwrap_or(&session_key);
-                    let track = turn.is_some()
-                        && advice::main_agent(&payload)
-                        && cwd == repo.repo_top
-                        && ev.tool_use_id.is_some()
-                        && matches!(ev.harness, HarnessKind::Codex | HarnessKind::Claude);
-                    if let Some(note) = advice::edit_hint(
-                        repo,
-                        cm_home,
-                        &ev,
-                        scope,
-                        &paths,
-                        Some(&old_sources),
-                        track,
-                    ) {
+                    if let Some(note) =
+                        advice::edit_hint(repo, cm_home, &ev, scope, &paths, Some(&old_sources))
+                    {
                         cochange_notes.push(note);
                     }
                 }
@@ -908,8 +1182,20 @@ pub fn handle_hook_command_full(
                         }
                     }
                 }
-                paths.retain(|p| cache.file_commits.contains_key(*p));
-                memory::observe_edits(repo, &cache, &paths);
+            }
+
+            let mut module_vault_note: Option<String> = None;
+            if let Some(root) = vault_root.as_deref() {
+                let touched_rels: Vec<String> = active_files
+                    .iter()
+                    .map(|(_, _, rel, _)| rel.clone())
+                    .collect();
+                module_vault_note = muninn_vault::hooks::match_module_card_hint(
+                    root,
+                    &cwd,
+                    &session_key,
+                    &touched_rels,
+                );
             }
 
             if all_diags.is_empty()
@@ -917,11 +1203,15 @@ pub fn handle_hook_command_full(
                 && contract_notes.is_empty()
                 && overwrite_warnings.is_empty()
                 && cochange_notes.is_empty()
+                && module_vault_note.is_none()
             {
                 return HookResponse::ok(format_post_tool_context(ev.harness, None));
             }
 
             let mut lines = Vec::new();
+            if let Some(mod_note) = module_vault_note {
+                lines.push(mod_note);
+            }
             if !all_diags.is_empty() || !all_breaks.is_empty() || !contract_notes.is_empty() {
                 let header_target = if checked_rels.len() == 1 {
                     checked_rels[0].clone()
@@ -1006,14 +1296,7 @@ pub fn handle_hook_command_full(
             }
             let remembered = at_worktree_root
                 .then(|| {
-                    memory::observe_shell(&repo, cm_home, &ev, &cmd).or_else(|| {
-                        crate::shell_hook::recall_cortex_hint(
-                            &repo.repo_top,
-                            cm_home,
-                            &cmd,
-                            err_text,
-                        )
-                    })
+                    crate::shell_hook::recall_cortex_hint(&repo.repo_top, cm_home, &cmd, err_text)
                 })
                 .flatten();
             let warning =
@@ -1032,8 +1315,54 @@ pub fn handle_hook_command_full(
             let mut blocks = Vec::new();
             let session_key = resolve_session_key(&ev);
 
-            if !caps.can_inject_after_edit && caps.can_inject_session {
-                let fb_file = agy_feedback_path(&cwd, cm_home);
+            if ev.event == HookLifecycle::SessionStart && caps.can_inject_session {
+                if let Some(root) = vault_root.as_deref() {
+                    if let Some(capsule) =
+                        muninn_vault::hooks::build_session_start_capsule(root, &cwd, ev.harness)
+                    {
+                        blocks.push(capsule);
+                    }
+                }
+            }
+
+            let mut vault_topic_matched = false;
+            if ev.event == HookLifecycle::PreInvocation && caps.can_inject_session {
+                if let Some(root) = vault_root.as_deref() {
+                    if let Some(topic_hint) = muninn_vault::hooks::match_pre_invocation_topic(
+                        root,
+                        &cwd,
+                        ev.harness,
+                        &session_key,
+                        &payload,
+                    ) {
+                        blocks.push(topic_hint);
+                        vault_topic_matched = true;
+                    }
+                }
+            }
+
+            let cli_vault_root = memory::resolve_cli_vault_root(cm_home);
+            let has_cli_vault_memory = ev.event == HookLifecycle::PreInvocation
+                && !vault_topic_matched
+                && cli_vault_root.join("projects").is_dir();
+            let has_local_state = may_have_git_muninn_state(&cwd)
+                || cm_home.join("auto").is_dir()
+                || has_cli_vault_memory;
+            let repo_opt = if has_local_state {
+                discover_git_repo(&cwd)
+            } else {
+                None
+            };
+            let repo_has_muninn_dir = repo_opt
+                .as_ref()
+                .is_some_and(|r| r.git_dir.join("muninn").is_dir());
+
+            if !caps.can_inject_after_edit
+                && caps.can_inject_session
+                && has_local_state
+                && (repo_opt.is_none() || repo_has_muninn_dir)
+            {
+                let fb_file = agy_feedback_path_with_repo(&cwd, repo_opt.as_ref(), cm_home);
                 if let Ok(fb) = fs::read_to_string(&fb_file) {
                     let t = fb.trim();
                     if !t.is_empty() {
@@ -1043,37 +1372,32 @@ pub fn handle_hook_command_full(
                 }
             }
 
-            let repo_opt = discover_git_repo(&cwd);
             if let Some(repo) = repo_opt.as_ref() {
-                let active_pin = read_active_pin_note(&cwd);
-                let pin_hash = active_pin
-                    .as_deref()
-                    .map(|p| blake3::hash(p.as_bytes()).to_hex().to_string());
+                if repo_has_muninn_dir {
+                    let active_pin = read_active_pin_note(&cwd);
+                    let pin_hash = active_pin
+                        .as_deref()
+                        .map(|p| blake3::hash(p.as_bytes()).to_hex().to_string());
 
-                let mut pin_included_in_blackbox = false;
-                if let Some(bb) = build_session_blackbox(repo, &session_key, Utc::now().timestamp())
-                {
-                    pin_included_in_blackbox = active_pin.is_some();
-                    blocks.push(bb);
-                }
-
-                if let (Some(note), Some(hash)) = (active_pin.as_deref(), pin_hash.as_deref()) {
-                    let path = repo.git_dir.join("muninn/pin_delivered.json");
-                    let should_send = should_deliver(&path, &session_key, hash);
-                    if should_send && !pin_included_in_blackbox {
-                        blocks.push(format!("[Muninn Workspace State]\n- Pin: {note}"));
-                    }
-                }
-
-                if ev.event == HookLifecycle::SessionStart && caps.can_inject_session {
-                    if let Some(hint) = memory::pending(repo, &blocks.join("\n\n"))
-                        .filter(|h| fresh_hint(repo, &session_key, h))
+                    let mut pin_included_in_blackbox = false;
+                    if let Some(bb) =
+                        build_session_blackbox(repo, &session_key, Utc::now().timestamp())
                     {
-                        blocks.push(hint);
+                        pin_included_in_blackbox = active_pin.is_some();
+                        blocks.push(bb);
+                    }
+
+                    if let (Some(note), Some(hash)) = (active_pin.as_deref(), pin_hash.as_deref()) {
+                        let path = repo.git_dir.join("muninn/pin_delivered.json");
+                        let should_send = should_deliver(&path, &session_key, hash);
+                        if should_send && !pin_included_in_blackbox {
+                            blocks.push(format!("[Muninn Workspace State]\n- Pin: {note}"));
+                        }
                     }
                 }
 
-                if caps.can_inject_session {
+                if caps.can_inject_session && (repo_has_muninn_dir || cm_home.join("auto").is_dir())
+                {
                     if let Some(hint) = memory::auto::warning(repo, cm_home) {
                         let used: usize = blocks.iter().map(|b| b.chars().count() + 2).sum();
                         if used + hint.chars().count() <= BLACKBOX_MAX_CHARS
@@ -1083,7 +1407,7 @@ pub fn handle_hook_command_full(
                         }
                     }
                 }
-                if ev.event == HookLifecycle::PreInvocation && caps.can_inject_session {
+                if caps.can_inject_session && has_cli_vault_memory {
                     let hint = payload
                         .get("prompt")
                         .or_else(|| payload.get("lastUserInput"))
@@ -1119,24 +1443,31 @@ pub fn handle_hook_command_full(
         }
 
         HookLifecycle::Stop => {
-            if advice::main_agent(&payload)
-                && eligibility::local_edit(&payload, &ev)
-                && ev.cwd.as_deref() == Some(cwd.as_path())
-            {
-                if let Some(turn) = codex::full_turn(&payload, ev.harness) {
-                    if let Some(repo) = discover_git_repo(&cwd).filter(|r| r.repo_top == cwd) {
-                        advice::regression::questions::finish(&repo, cm_home, &turn);
-                    }
+            if let Some(root) = vault_root.as_deref() {
+                let session_key = resolve_session_key(&ev);
+                if let Some(vault_block) = muninn_vault::hooks::evaluate_stop_gate(
+                    root,
+                    &cwd,
+                    ev.harness,
+                    &session_key,
+                    &payload,
+                ) {
+                    return HookResponse::ok(vault_block);
                 }
             }
-            if let Some(block_json) = crate::autopilot::evaluate_silent_stop_gate(
-                &cwd,
-                cm_home,
-                crate::autopilot::AutopilotStorage::RepoGitDir,
-                ev.harness,
-                &payload,
-            ) {
-                return HookResponse::ok(block_json);
+            let force_autopilot = std::env::var("MUNINN_AUTOPILOT")
+                .ok()
+                .is_some_and(|v| v.eq_ignore_ascii_case("force"));
+            if force_autopilot || may_have_git_muninn_state(&cwd) {
+                if let Some(block_json) = crate::autopilot::evaluate_silent_stop_gate(
+                    &cwd,
+                    cm_home,
+                    crate::autopilot::AutopilotStorage::RepoGitDir,
+                    ev.harness,
+                    &payload,
+                ) {
+                    return HookResponse::ok(block_json);
+                }
             }
             HookResponse::ok(format_stop_allow(ev.harness))
         }
@@ -2990,5 +3321,53 @@ error[E0308]: OUTPUT_SENTINEL
             ctx.contains("Another agent (worktree wt-parallel, branch feat/parallel) has uncommitted edits to this file; expect a merge conflict."),
             "expected sibling worktree reminder in PreToolUse allow context, got: {ctx}"
         );
+    }
+
+    #[test]
+    fn large_post_tool_use_read_and_edit_payloads_skip_materializing_huge_tool_responses() {
+        let cm_home = TempDir::new().unwrap();
+        let ws = TempDir::new().unwrap();
+        init_git_repo(ws.path());
+        fs::write(ws.path().join("note.ts"), "export const x = 1;\n").unwrap();
+
+        let huge_blob = "x".repeat(32_768);
+        let read_payload = json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": ws.path(),
+            "session_id": "s-fast",
+            "tool_name": "Read",
+            "tool_input": { "file_path": "note.ts" },
+            "tool_response": { "file": { "content": huge_blob } }
+        });
+        let read_resp = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            read_payload.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(read_resp, json!({}));
+
+        let edit_payload = json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": ws.path(),
+            "session_id": "s-fast",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": "note.ts" },
+            "tool_response": {
+                "success": true,
+                "is_error": false,
+                "originalFile": "y".repeat(32_768)
+            }
+        });
+        fs::write(ws.path().join("note.ts"), "export const x = 2;\n").unwrap();
+        let edit_resp = handle_hook_command(
+            "claude",
+            "PostToolUse",
+            edit_payload.to_string().as_bytes(),
+            ws.path(),
+            cm_home.path(),
+        );
+        assert_eq!(edit_resp, json!({}));
     }
 }

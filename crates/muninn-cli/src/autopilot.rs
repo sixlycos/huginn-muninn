@@ -278,28 +278,37 @@ pub fn evaluate_silent_stop_gate(
         return None;
     }
 
-    let all_dirty = crate::collect_git_dirty_files_including_deleted(&repo.repo_top);
-    if all_dirty.is_empty() {
-        return None;
-    }
-
     let state_dir = autopilot_state_dir(storage, muninn_home, &repo);
-
-    // Scope verification strictly to files edited in THIS session (unless MUNINN_AUTOPILOT=force)
     let session_id = extract_session_id(payload).unwrap_or("default");
-    let candidate_files: Vec<String> = if mode == "force" {
-        all_dirty
+
+    // Fast O(1) read-only check BEFORE spawning `git status --porcelain`:
+    // if this session never mutated any file in this worktree, return in < 0.02 ms!
+    let session_edited_files: Option<Vec<String>> = if mode == "force" {
+        None
     } else {
         let reg_path = state_dir.join(SESSION_WRITES_FILE);
         let reg: SessionWriteRegistry = fs::read(&reg_path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        let (_, session_files) = reg.sessions.get(session_id)?;
-        all_dirty
+        let (_, files) = reg.sessions.get(session_id)?;
+        if files.is_empty() {
+            return None;
+        }
+        Some(files.clone())
+    };
+
+    let all_dirty = crate::collect_git_dirty_files_including_deleted(&repo.repo_top);
+    if all_dirty.is_empty() {
+        return None;
+    }
+
+    let candidate_files: Vec<String> = match session_edited_files {
+        None => all_dirty,
+        Some(session_files) => all_dirty
             .into_iter()
             .filter(|f| session_files.contains(f))
-            .collect()
+            .collect(),
     };
 
     let verifiable_files: Vec<String> = candidate_files
@@ -344,7 +353,7 @@ pub fn evaluate_silent_stop_gate(
         }
     }
 
-    let report = execute_pipeline(&repo.repo_top, muninn_home, Some(&state_dir), &spec, None);
+    let report = execute_pipeline(&repo.repo_top, muninn_home, Some(&state_dir), &spec);
     if report.ok {
         let _ = write_marker(&state_dir, AUTOPILOT_STAMP_FILE, &stamp);
         return None;

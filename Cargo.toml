@@ -5,6 +5,7 @@ members = [
     "crates/muninn-polyglot",
     "crates/muninn-rules",
     "crates/muninn-timeline",
+    "crates/muninn-vault",
     "crates/muninn-cli",
     "crates/muninn-recorder",
 ]
@@ -13,9 +14,10 @@ members = [
 version = "0.5.0"
 edition = "2021"
 license = "MIT"
-description = "Run up to 16 commands in one tool call, trim output and recall verified fixes across projects. A local Rust CLI for coding agents."
+description = "Offline Rust engine (muninn + h) for AI coding agents: silent verification, Markdown memory vault, polyglot AST slicing, Merkle undo & parallel runner."
 
 [workspace.dependencies]
+aho-corasick = "1.1"
 anyhow = "1.0"
 base64 = "0.22"
 blake3 = "1.5"

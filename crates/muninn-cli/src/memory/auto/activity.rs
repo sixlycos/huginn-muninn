@@ -277,7 +277,7 @@ mod tests {
         fs::write(dir.join("tests.json"), br#"{"rules":{},"history":[]}"#).unwrap();
         assert!(load(dir).is_err(), "never import a 4.x ledger");
         let empty = serde_json::to_vec(&Ledger::default()).unwrap();
-        store::publish(&dir.join("tests.json"), &empty).unwrap();
+        publish(&dir.join("tests.json"), &empty).unwrap();
         update(dir, |ledger| {
             for i in 0..=LIMIT {
                 record(
@@ -301,7 +301,7 @@ mod tests {
         assert!(ledger.rules.is_empty());
         assert_eq!(ledger.history.len(), LIMIT);
         assert_eq!(ledger.history[0].source_changes, 1);
-        store::publish(&dir.join("tests.json"), &empty).unwrap();
+        publish(&dir.join("tests.json"), &empty).unwrap();
         update(dir, |ledger| {
             finish(
                 &mut ledger.history,

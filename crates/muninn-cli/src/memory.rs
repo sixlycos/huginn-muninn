@@ -1,31 +1,103 @@
+#![forbid(unsafe_code)]
+
 pub(crate) mod auto;
-mod book;
 mod discovery;
-mod learned;
 pub(crate) mod patterns;
 mod recipe;
-mod repair;
-mod replay;
-mod store;
 mod target;
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::{bail, ensure, Context, Result};
 use muninn_recorder::{git_store::GitRepoPaths, signals::scrub_secrets};
 use muninn_rules::local_safety::find_live_secret_line;
+use muninn_vault::store::{
+    read_cli_notes, resolve_cli_project_dir, update_cli_note, CliNote, SHARED_GLOBAL_PROJECT_DIR,
+};
 use regex::Regex;
 use serde::Serialize;
+use tempfile::NamedTempFile;
 
-use book::Evidence;
 pub(crate) use discovery::first_check;
-pub(crate) use learned::{observe_batch, observe_edits, observe_shell, pending, start_run, Check};
-use repair::Repair;
-pub(crate) use replay::demo_report;
-pub(crate) use store::publish;
-use store::Note;
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(super) enum Mode {
+    Off,
+    Project,
+    Shared,
+}
+
+pub(super) fn mode() -> Mode {
+    match std::env::var("MUNINN_LEARN").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("shared" | "1") => Mode::Shared,
+        Ok(s) if s.eq_ignore_ascii_case("project") => Mode::Project,
+        _ => Mode::Off,
+    }
+}
+
+pub(super) fn safe_path(path: &str) -> bool {
+    path.len() <= 96
+        && path.split('/').all(|part| {
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.".contains(c))
+        })
+}
+
+pub(super) fn source_path(path: &str) -> bool {
+    safe_path(path)
+        && matches!(
+            path.rsplit('.').next(),
+            Some("rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "py")
+        )
+}
+
+pub(super) fn test_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("test_")
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || path
+            .split('/')
+            .any(|part| matches!(part, "tests" | "__tests__" | "test"))
+}
+
+pub(crate) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(path.parent().context("Missing memory directory")?)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+/// Resolve the unified Markdown memory vault root for CLI commands & hooks:
+/// 1. Explicit `MUNINN_MEMORY_ROOT` / `MEMORY_ROOT` / `MEMORY_SYNC_TARGET_ROOT`.
+/// 2. `<muninn_home>/vault.path` pointer file (single-line path with `~` expansion).
+/// 3. Fallback `<muninn_home>/vault` (initialized lazily only on `muninn remember`).
+pub(crate) fn resolve_cli_vault_root(muninn_home: &Path) -> PathBuf {
+    for var in [
+        "MUNINN_MEMORY_ROOT",
+        "MEMORY_ROOT",
+        "MEMORY_SYNC_TARGET_ROOT",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+    }
+    if let Some(pointed) = muninn_vault::read_vault_path_pointer(muninn_home) {
+        return pointed;
+    }
+    muninn_home.join("vault")
+}
 
 // The exact string will be passed back to the host shell. Accept only a single
 // printable literal, including Cargo integration tests verified in this checkout.
@@ -39,77 +111,23 @@ pub(crate) fn codex_check(cmd: &str, root: &Path) -> bool {
 }
 
 const USAGE: &str = "muninn remember [--global] KEY \"FACT\"  (up to 160 characters)
-muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
-muninn recall --html FILE.html
+muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
 muninn archive [--global] KEY";
 
 pub(crate) struct Memory {
-    root: Option<PathBuf>,
-    project: Option<PathBuf>,
-    global: PathBuf,
+    vault_root: PathBuf,
+    project_dir: Option<String>,
 }
 
 #[derive(Serialize)]
 struct Hit {
     scope: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    evidence: Option<Evidence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    repair: Option<Repair>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    file_state: Option<&'static str>,
     #[serde(flatten)]
-    note: Note,
+    note: CliNote,
 }
 
 impl Hit {
-    fn lesson(&self, code: &str, types: &str, manual: &[Hit]) -> bool {
-        self.note.key == code
-            && !manual.iter().any(|m| m.shadows(self))
-            && self
-                .repair
-                .as_ref()
-                .is_some_and(|r| r.types.as_deref() == Some(types) && r.edit.is_some())
-    }
-
-    fn shadows(&self, automatic: &Self) -> bool {
-        self.note.key == automatic.note.key.to_lowercase()
-            || (self.note.key == "test" && automatic.note.key.starts_with("rust.test."))
-            || automatic
-                .note
-                .key
-                .split_once('.')
-                .is_some_and(|(_, task)| task == self.note.key)
-    }
-
     fn line(&self) -> String {
-        if let Some(proof) = self.evidence {
-            if let Some(repair) = &self.repair {
-                let mut line = format!("[{} {}] {}", self.scope, proof.label(), self.note.key);
-                if let Some(types) = &repair.types {
-                    line.push_str(&format!(" ({types})"));
-                }
-                if let Some(edit) = &repair.edit {
-                    line.push_str(&format!(" {edit}"));
-                }
-                if let Some((path, command)) = self.note.text.split_once(" changed before ") {
-                    let changed = if self.file_state == Some("changed") {
-                        " [changed]"
-                    } else {
-                        ""
-                    };
-                    return format!("{line} | {path}{changed} | {command}");
-                }
-                return format!("{line} | {}", self.note.text);
-            }
-            return format!(
-                "[{} {}] {}: {}",
-                self.scope,
-                proof.label(),
-                self.note.key,
-                self.note.text
-            );
-        }
         format!(
             "[{} #{}] {}: {}",
             self.scope, self.note.revision, self.note.key, self.note.text
@@ -119,35 +137,30 @@ impl Hit {
 
 impl Memory {
     pub(crate) fn new(repo: Option<&GitRepoPaths>, home: &Path) -> Self {
+        let vault_root = resolve_cli_vault_root(home);
+        let project_dir =
+            repo.map(|r| resolve_cli_project_dir(&vault_root, &r.repo_top, &r.common_git_dir));
         Self {
-            root: repo.map(|r| r.repo_top.clone()),
-            project: repo.map(|r| r.common_git_dir.join("muninn/memory")),
-            global: home.join("memory"),
+            vault_root,
+            project_dir,
         }
     }
 
     fn notes(&self, global_only: bool, archived: bool) -> Result<Vec<Hit>> {
         let mut hits = Vec::new();
-        if let Some(dir) = self.project.as_ref().filter(|_| !global_only) {
-            for note in store::notes(dir, archived)? {
+        if let Some(proj_dir) = self.project_dir.as_deref().filter(|_| !global_only) {
+            for note in read_cli_notes(&self.vault_root, proj_dir, archived)? {
                 hits.push(Hit {
                     scope: "project",
-                    evidence: None,
-                    repair: None,
-                    file_state: None,
                     note,
                 });
             }
         }
-        let local_keys: std::collections::HashSet<_> =
-            hits.iter().map(|h| h.note.key.clone()).collect();
-        for note in store::notes(&self.global, archived)? {
+        let local_keys: HashSet<_> = hits.iter().map(|h| h.note.key.clone()).collect();
+        for note in read_cli_notes(&self.vault_root, SHARED_GLOBAL_PROJECT_DIR, archived)? {
             if archived || !local_keys.contains(&note.key) {
                 hits.push(Hit {
                     scope: "global",
-                    evidence: None,
-                    repair: None,
-                    file_state: None,
                     note,
                 });
             }
@@ -156,17 +169,20 @@ impl Memory {
     }
 
     fn change(&self, global: bool, key: &str, text: Option<&str>) -> Result<Option<u64>> {
-        let dir = if global {
-            &self.global
+        let target_project = if global {
+            SHARED_GLOBAL_PROJECT_DIR
         } else {
-            self.project.as_ref().context(
+            self.project_dir.as_deref().context(
                 "Project memory requires a Git repository. Use --global only for shared facts.",
             )?
         };
         let normalized = key.to_lowercase();
         ensure!(
-            normalized.starts_with(char::is_alphanumeric) && normalized.chars().count() <= 48
-                && normalized.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            normalized.starts_with(char::is_alphanumeric)
+                && normalized.chars().count() <= 48
+                && normalized
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || "-_.".contains(c)),
             "Use a short topic key (letters, numbers, dot, dash or underscore, up to 48 characters)"
         );
         let text = text.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -178,61 +194,60 @@ impl Memory {
         }
         let input = format!("{key} {}", text.as_deref().unwrap_or_default());
         static CREDENTIAL: OnceLock<Regex> = OnceLock::new();
-        let credential = CREDENTIAL.get_or_init(|| Regex::new(
-            r#"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|secret[_-]?key)["']?\s*[:=]|://[^/\s]+:[^/\s]+@|-----BEGIN [^-]*PRIVATE KEY-----"#
-        ).unwrap());
+        let credential = CREDENTIAL.get_or_init(|| {
+            Regex::new(concat!(
+                r#"(?i)(?:password|passwd|pwd|secret|token|api[_-]?key|private[_-]?key|secret[_-]?key)["']?\s*[:=]|://[^/\s]+:[^/\s]+@|"#,
+                "-----",
+                "BEGIN [^-]*PRIVATE KEY",
+                "-----"
+            ))
+            .unwrap()
+        });
         ensure!(
             !credential.is_match(&input)
                 && find_live_secret_line(&input).is_none()
                 && scrub_secrets(&input) == input,
             "Possible credential. Remove it before saving a memory."
         );
-        store::update(dir, &normalized, text)
+        update_cli_note(
+            &self.vault_root,
+            target_project,
+            &normalized,
+            text.as_deref(),
+        )
     }
 
     // Free text search is explicit. Hooks only match a named topic, never words in the fact.
     pub(crate) fn prompt_hint(&self, prompt: &str) -> Option<String> {
-        let original = prompt.chars().take(4096).collect::<String>();
-        let prompt = original.to_lowercase();
-        let mut manual = Vec::new();
-        for (scope, dir) in [
-            ("project", self.project.as_ref()),
-            ("global", Some(&self.global)),
+        let prompt = prompt.chars().take(4096).collect::<String>().to_lowercase();
+        for (scope, proj_dir) in [
+            ("project", self.project_dir.as_deref()),
+            ("global", Some(SHARED_GLOBAL_PROJECT_DIR)),
         ] {
-            let Some(dir) = dir else { continue };
-            let notes = store::notes(dir, false).ok()?;
-            manual.extend(notes.into_iter().map(|note| Hit {
-                scope,
-                note,
-                evidence: None,
-                repair: None,
-                file_state: None,
-            }));
-            if let Some(hit) = manual
-                .iter()
-                .filter(|h| topic_matches(&prompt, &h.note.key))
+            let Some(proj_dir) = proj_dir else { continue };
+            let Ok(notes) = read_cli_notes(&self.vault_root, proj_dir, false) else {
+                continue;
+            };
+            if let Some(hit) = notes
+                .into_iter()
+                .filter(|n| n.is_topic_note && topic_matches(&prompt, &n.key))
+                .map(|note| Hit { scope, note })
                 .max_by_key(|h| (h.note.key.chars().count(), h.note.revision))
             {
                 return Some(format!("Memory {}", hit.line()));
             }
         }
-        learned::hint(self, &prompt, &original, &manual)
+        None
     }
 
     fn recall(&self, args: &[String]) -> Result<()> {
-        if let [flag, file] = args {
-            if flag == "--html" {
-                return replay::snapshot(self, Path::new(file));
-            }
-        }
-        let (mut global, mut archived, mut json, mut auto) = (false, false, false, false);
+        let (mut global, mut archived, mut json) = (false, false, false);
         let mut limit = 3usize;
         let mut terms = Vec::new();
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--global" => global = true,
-                "--auto" => auto = true,
                 "--archived" => archived = true,
                 "--json" => json = true,
                 "--limit" => limit = args.next().context(USAGE)?.parse().context(USAGE)?,
@@ -241,28 +256,17 @@ impl Memory {
             }
         }
         ensure!((1..=20).contains(&limit), "--limit must be in 1..=20");
-        let mut hits = if auto {
-            Vec::new()
-        } else {
-            self.notes(global, archived)?
-        };
-        for hit in learned::hits(self, global, archived, None) {
-            if archived || !hits.iter().any(|h| h.evidence.is_none() && h.shadows(&hit)) {
-                hits.push(hit);
-            }
-        }
+        let mut hits = self.notes(global, archived)?;
         hits.retain(|h| {
-            let text = h.note.text.to_lowercase();
-            terms.iter().all(|t| {
-                h.note.key.to_lowercase().contains(t)
-                    || text.contains(t)
-                    || learned::matches_topic(h, t)
-            })
+            let key_low = h.note.key.to_lowercase();
+            let text_low = h.note.text.to_lowercase();
+            terms
+                .iter()
+                .all(|t| key_low.contains(t) || text_low.contains(t))
         });
         hits.sort_by_key(|h| {
             Reverse((
                 terms.contains(&h.note.key),
-                h.evidence.is_none(),
                 terms.iter().filter(|t| h.note.key.contains(*t)).count(),
                 h.scope == "project",
                 h.note.at,
@@ -278,25 +282,6 @@ impl Memory {
             }
         }
         Ok(())
-    }
-
-    pub(crate) fn recall_command_for_eval(&self, prompt: &str) -> Option<String> {
-        let lower = prompt.to_lowercase();
-        learned::hits(self, false, false, Some(&lower))
-            .into_iter()
-            .find(|h| !h.note.text.is_empty())
-            .map(|h| h.note.text)
-    }
-
-    pub(crate) fn recall_auto_first_line_for_eval(&self, term: &str) -> Option<String> {
-        let lower = term.to_lowercase();
-        learned::hits(self, false, false, None)
-            .into_iter()
-            .find(|h| {
-                h.note.key.to_lowercase().contains(&lower)
-                    || h.note.text.to_lowercase().contains(&lower)
-            })
-            .map(|h| h.line())
     }
 
     pub(crate) fn command(&self, name: &str, args: &[String]) -> Result<i32> {

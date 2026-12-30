@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
@@ -11,7 +11,10 @@ use tempfile::tempdir;
 fn cli(root: &Path, dir: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_muninn"));
     cmd.current_dir(root.join(dir))
-        .env("MUNINN_HOME", root.join("home"));
+        .env("MUNINN_HOME", root.join("home"))
+        .env_remove("MUNINN_MEMORY_ROOT")
+        .env_remove("MEMORY_ROOT")
+        .env_remove("MEMORY_SYNC_TARGET_ROOT");
     cmd
 }
 
@@ -23,6 +26,21 @@ fn call(root: &Path, dir: &str, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap()
+}
+
+fn first_md_file_under(base: &Path) -> PathBuf {
+    for entry in fs::read_dir(base).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_dir() {
+            for inner in fs::read_dir(&p).unwrap() {
+                let ip = inner.unwrap().path();
+                if ip.extension().and_then(|s| s.to_str()) == Some("md") {
+                    return ip;
+                }
+            }
+        }
+    }
+    panic!("expected at least one .md card under {}", base.display());
 }
 
 #[test]
@@ -43,6 +61,8 @@ fn project_memory_follows_worktrees_and_global_sharing_is_explicit() {
     assert!(!root.join("a/.git/muninn").exists());
     assert!(!root.join("home").exists());
     call(root, "a", &["remember", "支付", "退款先写入幂等键"]);
+    assert!(!root.join("a/.git/muninn/memory").exists());
+    assert!(first_md_file_under(&root.join("home/vault/projects")).is_file());
     assert!(call(root, "linked", &["recall", "退款", "幂等"]).contains("支付"));
     assert!(call(root, "b", &["recall"]).is_empty());
     call(root, "b", &["remember", "--global", "支付", "通用策略"]);
@@ -104,7 +124,10 @@ fn concurrent_writers_do_not_lose_notes_and_damaged_data_is_preserved() {
     let run = |args: &[&str]| call(root, "", args);
     assert_eq!(run(&["recall"]).lines().count(), 3);
     assert_eq!(run(&["recall", "--limit", "8"]).lines().count(), 8);
-    let path = root.join(".git/muninn/memory/current.json");
+    assert!(!root.join(".git/muninn/memory").exists());
+    let cfg_dir = root.join("home/vault/.config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let path = cfg_dir.join("projects.json");
     fs::write(&path, "{bad").unwrap();
     let failed = cli(root, "")
         .args(["remember", "topic9", "danger"])
@@ -112,6 +135,7 @@ fn concurrent_writers_do_not_lose_notes_and_damaged_data_is_preserved() {
         .unwrap();
     assert!(!failed.status.success());
     assert_eq!(fs::read_to_string(&path).unwrap(), "{bad");
+    assert_eq!(run(&["recall", "--limit", "8"]).lines().count(), 8);
 }
 
 #[test]
@@ -124,7 +148,7 @@ fn secrets_and_invalid_keys_are_rejected_before_persistence() {
         ["../secret", "invalid path"],
         ["payment", "password='never save this'"],
         ["payment", r#"{"api_key":"do-not-keep"}"#],
-        ["payment", concat!("-----BEGIN PRIVATE", " KEY-----")],
+        ["payment", concat!("-----", "BEGIN PRIVATE", " KEY-----")],
         ["payment", "Bearer this-is-a-test-token"],
         ["payment", "DATABASE_PASSWORD=avoidthis"],
         ["payment", "https://user:secret@example.org"],
@@ -148,14 +172,20 @@ fn an_incomplete_catalog_cannot_clobber_an_archive() {
     fs::create_dir(root.join(".git")).unwrap();
     call(root, "", &["remember", "build", "preserve"]);
     call(root, "", &["archive", "build"]);
-    let dir = root.join(".git/muninn/memory");
-    fs::remove_file(dir.join("current.json")).unwrap();
+    assert!(!root.join(".git/muninn/memory").exists());
+    let archived_md = first_md_file_under(&root.join("home/vault/archive"));
+    assert!(fs::read_to_string(&archived_md)
+        .unwrap()
+        .contains("preserve"));
+    let cfg_dir = root.join("home/vault/.config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("projects.json"), "{bad").unwrap();
     let out = cli(root, "")
         .args(["remember", "other", "new"])
         .output()
         .unwrap();
     assert!(!out.status.success());
-    assert!(fs::read_to_string(dir.join("archive/1.json"))
+    assert!(fs::read_to_string(&archived_md)
         .unwrap()
         .contains("preserve"));
 }
@@ -173,7 +203,9 @@ fn prompt_prioritizes_project_even_when_global_catalog_breaks() {
     );
     let first = prompt(root, "codex", "review architecture and api").to_string();
     assert!(first.contains("local note") && !first.contains("shared note"));
-    fs::write(root.join("home/memory/current.json"), "{bad").unwrap();
+    let global_dir = root.join("home/vault/projects/shared-global");
+    fs::remove_dir_all(&global_dir).unwrap();
+    fs::write(&global_dir, "{bad").unwrap();
     assert!(prompt(root, "claude", "review api")
         .to_string()
         .contains("local note"));

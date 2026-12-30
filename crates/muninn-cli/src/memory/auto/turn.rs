@@ -77,7 +77,7 @@ fn change<T>(dir: &Path, f: impl FnOnce(&mut StateFile) -> T) -> Result<T> {
     }
     let bytes = serde_json::to_vec(&state)?;
     if bytes != before {
-        store::publish(&path, &bytes)?;
+        publish(&path, &bytes)?;
     }
     Ok(result)
 }
@@ -111,9 +111,6 @@ pub(crate) fn focused(
             };
             *counter = counter.saturating_add(1);
             checks.hidden_bytes = checks.hidden_bytes.saturating_add(row.bytes);
-        }
-        if row.history_hint {
-            checks.hints = checks.hints.saturating_add(1);
         }
         turns.push_back((turn.to_owned(), checks));
     })

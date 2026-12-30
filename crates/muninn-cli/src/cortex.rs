@@ -622,6 +622,9 @@ fn gate_matches(gate: &ContextGate, ctx: &ContextVector) -> bool {
 }
 
 fn score_atom(atom: &MemoryAtom, ctx: &ContextVector, now_s: i64) -> f64 {
+    if atom.vitality.alpha == 0 && atom.vitality.beta == 0 {
+        return 0.0;
+    }
     let a = atom.vitality.alpha as f64;
     let b = atom.vitality.beta as f64;
     let n = a + b;
@@ -1221,6 +1224,36 @@ fn is_valid_tool_token(tool: &str, tok: &str, pos: usize) -> bool {
     false
 }
 
+/// Returns true for compile-time static CLI binaries, universal flags, safe env keys, and
+/// subcommands so repos named `test`, `check`, or `run` never self-censor standard tool invocations.
+fn is_compile_time_cli_token(tok: &str) -> bool {
+    KNOWN_TOOLS.contains(&tok)
+        || ALLOWED_GLOBAL_EXACT_FLAGS.contains(&tok)
+        || SAFE_GLOBAL_ENV_KEYS.contains(&tok)
+        || matches!(
+            tok,
+            "run"
+                | "test"
+                | "check"
+                | "clippy"
+                | "fmt"
+                | "build"
+                | "dev"
+                | "types"
+                | "vet"
+                | "unittest"
+                | "pytest"
+                | "warnings"
+                | "-D"
+                | "--pretty"
+                | "true"
+                | "false"
+                | "dot"
+                | "spec"
+                | "1"
+        )
+}
+
 pub fn is_safe_global_token(tok: &str, lexicon: &LocalLexicon) -> bool {
     if tok.is_empty() || tok.len() > 64 {
         return false;
@@ -1250,18 +1283,6 @@ pub fn is_safe_global_token(tok: &str, lexicon: &LocalLexicon) -> bool {
         return false;
     }
     let lower = tok.to_ascii_lowercase();
-    if !lexicon.repo_dir_name.is_empty()
-        && lower.contains(&lexicon.repo_dir_name.to_ascii_lowercase())
-    {
-        return false;
-    }
-    if lexicon
-        .package_names
-        .iter()
-        .any(|p| !p.is_empty() && lower.contains(&p.to_ascii_lowercase()))
-    {
-        return false;
-    }
     if lexicon
         .dangerous_scripts
         .iter()
@@ -1269,12 +1290,26 @@ pub fn is_safe_global_token(tok: &str, lexicon: &LocalLexicon) -> bool {
     {
         return false;
     }
-    if lexicon
-        .known_rel_prefixes
-        .iter()
-        .any(|p| p.len() >= 3 && lower == p.to_ascii_lowercase())
-    {
-        return false;
+    if !is_compile_time_cli_token(tok) {
+        if !lexicon.repo_dir_name.is_empty()
+            && lower.contains(&lexicon.repo_dir_name.to_ascii_lowercase())
+        {
+            return false;
+        }
+        if lexicon
+            .package_names
+            .iter()
+            .any(|p| !p.is_empty() && lower.contains(&p.to_ascii_lowercase()))
+        {
+            return false;
+        }
+        if lexicon
+            .known_rel_prefixes
+            .iter()
+            .any(|p| p.len() >= 3 && lower == p.to_ascii_lowercase())
+        {
+            return false;
+        }
     }
     true
 }
@@ -1395,27 +1430,92 @@ fn sanitize_local_command_hint(tokens: &[String]) -> String {
     clean.join(" ")
 }
 
-fn verify_atom_zero_private_leak(atom: &MemoryAtom, lexicon: &LocalLexicon) -> bool {
-    let Ok(json_str) = serde_json::to_string(atom) else {
-        return false;
+fn collect_atom_user_strings<'a>(atom: &'a MemoryAtom, out: &mut Vec<&'a str>) {
+    let push_slot = |slot: &'a SlotToken, out: &mut Vec<&'a str>| match slot {
+        SlotToken::Lit(s) | SlotToken::LocalBin(s) => out.push(s.as_str()),
+        SlotToken::ZonePkgName | SlotToken::ZoneRelRoot | SlotToken::AffectedTargets => {}
     };
-    if contains_secret_or_credential(&json_str) {
-        return false;
-    }
-    let lower = json_str.to_ascii_lowercase();
-    if !lexicon.repo_dir_name.is_empty()
-        && lower.contains(&lexicon.repo_dir_name.to_ascii_lowercase())
-    {
-        return false;
-    }
-    for pkg in &lexicon.package_names {
-        if pkg.len() >= 3 && lower.contains(&pkg.to_ascii_lowercase()) {
-            return false;
+    match &atom.stimulus {
+        Stimulus::PipelineIntent(_) => {}
+        Stimulus::FailureSignature { tool, pattern } => {
+            out.push(tool.as_str());
+            out.push(pattern.as_str());
         }
     }
-    for d in &lexicon.dangerous_scripts {
-        if d.len() >= 3 && lower.contains(&d.to_ascii_lowercase()) {
+    match &atom.payload {
+        AtomPayload::PipelineGene(op) => match op {
+            MutationOp::PatchArgs {
+                tool, add, remove, ..
+            } => {
+                out.push(tool.as_str());
+                for slot in add {
+                    push_slot(slot, out);
+                }
+                for r in remove {
+                    out.push(r.as_str());
+                }
+            }
+            MutationOp::SetEnv { tool, key, value } => {
+                out.push(tool.as_str());
+                out.push(key.as_str());
+                out.push(value.as_str());
+            }
+            MutationOp::WrapRunner { tool, prefix } => {
+                out.push(tool.as_str());
+                for slot in prefix {
+                    push_slot(slot, out);
+                }
+            }
+            MutationOp::InjectPreStage { program, args, .. }
+            | MutationOp::OverrideCommand { program, args, .. } => {
+                out.push(program.as_str());
+                for slot in args {
+                    push_slot(slot, out);
+                }
+            }
+            MutationOp::EnforceNonInteractive {
+                tool, add_flags, ..
+            } => {
+                out.push(tool.as_str());
+                for f in add_flags {
+                    out.push(f.as_str());
+                }
+            }
+        },
+        AtomPayload::PitfallPrescription { hint, fix_hint } => {
+            out.push(hint.as_str());
+            if let Some(fh) = fix_hint {
+                out.push(fh.as_str());
+            }
+        }
+    }
+}
+
+fn verify_atom_zero_private_leak(atom: &MemoryAtom, lexicon: &LocalLexicon) -> bool {
+    let mut fields = Vec::new();
+    collect_atom_user_strings(atom, &mut fields);
+
+    let repo_lower = lexicon.repo_dir_name.to_ascii_lowercase();
+    for field in fields {
+        if contains_secret_or_credential(field) {
             return false;
+        }
+        let lower = field.to_ascii_lowercase();
+        for d in &lexicon.dangerous_scripts {
+            if d.len() >= 3 && lower.contains(&d.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if is_compile_time_cli_token(field) {
+            continue;
+        }
+        if !repo_lower.is_empty() && lower.contains(&repo_lower) {
+            return false;
+        }
+        for pkg in &lexicon.package_names {
+            if pkg.len() >= 3 && lower.contains(&pkg.to_ascii_lowercase()) {
+                return false;
+            }
         }
     }
     true
@@ -1530,4 +1630,124 @@ fn edit_atoms_file(
         fs::rename(&tmp, path)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_repo_names_never_self_censor_schema_keys_while_real_private_leaks_are_blocked() {
+        for repo_name in ["app", "web", "test", "run", "core", "check"] {
+            let lexicon = LocalLexicon {
+                repo_dir_name: repo_name.to_string(),
+                package_names: vec![repo_name.to_string()],
+                dangerous_scripts: vec!["deploy:prod".to_string()],
+                ..Default::default()
+            };
+
+            let clippy_gene = build_atom(
+                AtomScope::GlobalCandidate,
+                TRAIT_RUST | TRAIT_CARGO,
+                Stimulus::PipelineIntent(IntentKind::Check),
+                AtomPayload::PipelineGene(MutationOp::OverrideCommand {
+                    intent: IntentKind::Check,
+                    program: "cargo".to_string(),
+                    args: vec![
+                        SlotToken::Lit("clippy".into()),
+                        SlotToken::Lit("--workspace".into()),
+                        SlotToken::Lit("--all-targets".into()),
+                        SlotToken::Lit("--locked".into()),
+                    ],
+                }),
+                1,
+                1_700_000_000,
+            );
+            assert!(
+                verify_atom_zero_private_leak(&clippy_gene, &lexicon),
+                "repo `{repo_name}` must NOT kill clean cargo clippy OverrideCommand gene"
+            );
+
+            let vitest_gene = build_atom(
+                AtomScope::GlobalCandidate,
+                TRAIT_VITEST,
+                Stimulus::PipelineIntent(IntentKind::Test),
+                AtomPayload::PipelineGene(MutationOp::PatchArgs {
+                    tool: "vitest".to_string(),
+                    add: vec![
+                        SlotToken::Lit("run".into()),
+                        SlotToken::Lit("--no-watch".into()),
+                    ],
+                    remove: Vec::new(),
+                    integration_only: false,
+                }),
+                1,
+                1_700_000_000,
+            );
+            assert!(
+                verify_atom_zero_private_leak(&vitest_gene, &lexicon),
+                "repo `{repo_name}` must NOT kill clean vitest Test gene"
+            );
+        }
+
+        // Genuine private repo / package / secret leaks MUST still be blocked!
+        let priv_lex = LocalLexicon {
+            repo_dir_name: "acme-vault".to_string(),
+            package_names: vec!["billing-engine".to_string()],
+            dangerous_scripts: vec!["deploy:prod".to_string()],
+            ..Default::default()
+        };
+        let leaked_pkg = build_atom(
+            AtomScope::GlobalCandidate,
+            TRAIT_RUST,
+            Stimulus::PipelineIntent(IntentKind::Test),
+            AtomPayload::PipelineGene(MutationOp::PatchArgs {
+                tool: "cargo".to_string(),
+                add: vec![SlotToken::Lit("billing-engine".into())],
+                remove: Vec::new(),
+                integration_only: false,
+            }),
+            1,
+            1_700_000_000,
+        );
+        assert!(!verify_atom_zero_private_leak(&leaked_pkg, &priv_lex));
+
+        let leaked_repo_err = build_atom(
+            AtomScope::GlobalCandidate,
+            TRAIT_RUST,
+            Stimulus::FailureSignature {
+                tool: "cargo".to_string(),
+                pattern: "failed compiling acme-vault".to_string(),
+            },
+            AtomPayload::PitfallPrescription {
+                hint: "Rebuild workspace".to_string(),
+                fix_hint: None,
+            },
+            1,
+            1_700_000_000,
+        );
+        assert!(!verify_atom_zero_private_leak(&leaked_repo_err, &priv_lex));
+    }
+
+    #[test]
+    fn score_atom_returns_zero_instead_of_nan_when_alpha_and_beta_are_zero() {
+        let mut atom = build_atom(
+            AtomScope::GlobalCandidate,
+            TRAIT_RUST,
+            Stimulus::PipelineIntent(IntentKind::Check),
+            AtomPayload::PipelineGene(MutationOp::PatchArgs {
+                tool: "cargo".to_string(),
+                add: vec![SlotToken::Lit("--locked".into())],
+                remove: Vec::new(),
+                integration_only: false,
+            }),
+            1,
+            1_700_000_000,
+        );
+        atom.vitality.alpha = 0;
+        atom.vitality.beta = 0;
+        let sc = score_atom(&atom, &ContextVector::default(), 1_700_000_100);
+        assert!(!sc.is_nan(), "score_atom must never return NaN");
+        assert_eq!(sc, 0.0);
+    }
 }

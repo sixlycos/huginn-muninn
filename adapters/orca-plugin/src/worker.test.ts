@@ -1,7 +1,10 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import activate, {
+  computeWorktreeIdleFingerprint,
   deactivate,
   extractPathFromWorkspaceId,
   fetchWorktreeStatus,
@@ -157,8 +160,42 @@ test('default export activate registers handlers and uses Orca host/panels APIs'
 
 test('extractPathFromWorkspaceId parses repoId::path fallback safely', () => {
   assert.equal(
-    extractPathFromWorkspaceId('74d49b41::E:/WorkFILE2026/huginn-muninn', (p) => p === 'E:/WorkFILE2026/huginn-muninn'),
-    'E:/WorkFILE2026/huginn-muninn'
+    extractPathFromWorkspaceId('74d49b41::E:/workspace/example-repo', (p) => p === 'E:/workspace/example-repo'),
+    'E:/workspace/example-repo'
   )
   assert.equal(extractPathFromWorkspaceId('plain-id', () => true), '')
+})
+
+test('computeWorktreeIdleFingerprint detects HEAD, index, muninn state and linked gitdir changes', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'muninn-orca-wt-'))
+  try {
+    const commonGit = path.join(tmp, 'repo-git')
+    const wtGit = path.join(commonGit, 'worktrees', 'wt1')
+    const ws = path.join(tmp, 'wt1')
+    fs.mkdirSync(wtGit, { recursive: true })
+    fs.mkdirSync(path.join(commonGit, 'refs', 'heads'), { recursive: true })
+    fs.mkdirSync(ws, { recursive: true })
+
+    fs.writeFileSync(path.join(ws, '.git'), `gitdir: ${wtGit}\n`)
+    fs.writeFileSync(path.join(wtGit, 'commondir'), '../..\n')
+    fs.writeFileSync(path.join(wtGit, 'HEAD'), 'ref: refs/heads/main\n')
+    fs.writeFileSync(path.join(commonGit, 'refs', 'heads', 'main'), '0123456789abcdef0123456789abcdef01234567\n')
+    fs.writeFileSync(path.join(wtGit, 'index'), 'idx-v1')
+    fs.writeFileSync(path.join(ws, 'app.ts'), 'export const x = 1;\n')
+
+    const fp1 = computeWorktreeIdleFingerprint(ws, ['app.ts'])
+    assert.ok(fp1 && fp1.length > 0)
+    assert.equal(computeWorktreeIdleFingerprint(ws, ['app.ts']), fp1)
+
+    // Updating index or tracked AI write changes the fingerprint immediately
+    fs.writeFileSync(path.join(wtGit, 'index'), 'idx-v2-longer')
+    const fp2 = computeWorktreeIdleFingerprint(ws, ['app.ts'])
+    assert.notEqual(fp2, fp1)
+
+    fs.writeFileSync(path.join(ws, 'app.ts'), 'export const x = 99999;\n')
+    const fp3 = computeWorktreeIdleFingerprint(ws, ['app.ts'])
+    assert.notEqual(fp3, fp2)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

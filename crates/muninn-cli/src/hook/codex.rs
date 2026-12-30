@@ -1,7 +1,6 @@
 //! Project-scoped Codex integration. Never enter the recording or undo hooks.
 use super::*;
 use crate::memory::auto::turn;
-use advice::regression::questions;
 
 fn id<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload[key]
@@ -60,10 +59,53 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
     if ev.harness != HarnessKind::Codex {
         return None;
     }
-    if event == "PreToolUse" && ev.tool_name == "Bash" {
-        let verdict = evaluate_local_safety(&ev);
-        if verdict.action == GateAction::Deny {
-            return Some(verdict.format_pre_tool_response(HarnessKind::Codex));
+    let vault_root = muninn_vault::resolve_vault_root();
+    if event == "PreToolUse" {
+        let raw_targets = edit_paths(&ev, cwd);
+        if let Some(vault_deny) = muninn_vault::hooks::evaluate_pre_tool_use(
+            vault_root.as_deref(),
+            cwd,
+            &ev,
+            &raw_targets,
+        ) {
+            return Some(vault_deny.format_pre_tool_response(HarnessKind::Codex));
+        }
+        if ev.tool_name == "Bash" {
+            let verdict = evaluate_local_safety(&ev);
+            if verdict.action == GateAction::Deny {
+                return Some(verdict.format_pre_tool_response(HarnessKind::Codex));
+            }
+        }
+    }
+    if event == "SessionStart" {
+        if let Some(root) = vault_root.as_deref() {
+            if let Some(capsule) =
+                muninn_vault::hooks::build_session_start_capsule(root, cwd, HarnessKind::Codex)
+            {
+                return Some(format_pre_invocation_context(
+                    HarnessKind::Codex,
+                    HookLifecycle::SessionStart,
+                    Some(&capsule),
+                ));
+            }
+        }
+    }
+    if event == "UserPromptSubmit" {
+        if let Some(root) = vault_root.as_deref() {
+            let sk = id(payload, "session_id").unwrap_or("codex-default");
+            if let Some(hint) = muninn_vault::hooks::match_pre_invocation_topic(
+                root,
+                cwd,
+                HarnessKind::Codex,
+                sk,
+                payload,
+            ) {
+                return Some(format_pre_invocation_context(
+                    HarnessKind::Codex,
+                    HookLifecycle::PreInvocation,
+                    Some(&hint),
+                ));
+            }
         }
     }
     if std::env::var("MUNINN_CODEX").is_ok_and(|s| s.eq_ignore_ascii_case("off"))
@@ -75,6 +117,16 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
         || ev.error.is_some()
     {
         return None;
+    }
+    if event == "Stop" && advice::main_agent(payload) && payload["stop_hook_active"] != true {
+        if let Some(root) = vault_root.as_deref() {
+            let sk = id(payload, "session_id").unwrap_or("codex-default");
+            if let Some(v_block) =
+                muninn_vault::hooks::evaluate_stop_gate(root, cwd, HarnessKind::Codex, sk, payload)
+            {
+                return Some(v_block);
+            }
+        }
     }
     let repo = discover_git_repo(cwd).filter(|r| r.repo_top == cwd)?;
     let session = id(payload, "session_id")?;
@@ -93,17 +145,9 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
             } else {
                 None
             };
-            if let Some(hint) = turn::notice(&repo, home, session)
-                .or_else(|| {
-                    advice::diff_hint(&repo, home, &ev, turn, cmd, advice::main_agent(payload))
-                })
-                .or_else(|| {
-                    if output.is_some() || !advice::main_agent(payload) {
-                        return None;
-                    }
-                    questions::inspect(&repo, home, turn, cmd)?.deliver(&repo, home, turn, false)
-                })
-            {
+            if let Some(hint) = turn::notice(&repo, home, session).or_else(|| {
+                advice::diff_hint(&repo, home, &ev, turn, cmd, advice::main_agent(payload))
+            }) {
                 let value = output.get_or_insert_with(
                     || json!({"hookSpecificOutput":{"hookEventName":"PreToolUse"}}),
                 );
@@ -145,17 +189,8 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                 })
                 .collect();
             let rel: Vec<_> = rel.iter().map(String::as_str).collect();
-            let note = advice::workflow_twins(&repo, home, turn, &paths, &ev).or_else(|| {
-                advice::edit_hint(
-                    &repo,
-                    home,
-                    &ev,
-                    turn,
-                    &rel,
-                    None,
-                    advice::main_agent(payload),
-                )
-            })?;
+            let note = advice::workflow_twins(&repo, home, turn, &paths, &ev)
+                .or_else(|| advice::edit_hint(&repo, home, &ev, turn, &rel, None))?;
             Some(format_post_tool_context(ev.harness, Some(&note)))
         }
         "Stop" if advice::main_agent(payload) => {
@@ -175,7 +210,6 @@ fn dispatch(payload: &Value, cwd: &Path, home: &Path) -> Option<Value> {
                     }
                 }
             }
-            questions::finish(&repo, home, turn);
             turn::take(&repo, home, turn).map(|text| json!({"systemMessage":text}))
         }
         _ => None,

@@ -5,8 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+aho-corasick.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
+globset.workspace = true
+memchr.workspace = true
 muninn-protocol = { path = "../muninn-protocol" }
 crc32fast.workspace = true
 postcard.workspace = true

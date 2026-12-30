@@ -7,34 +7,7 @@ use std::path::Path;
 use muninn_protocol::{canon_path, PolyglotScanReport, SubProjectZone};
 use serde_json::Value;
 
-use crate::languages::{detect_extended_language, BuiltinLang};
-
-const IGNORED_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".svelte-kit",
-    ".turbo",
-    ".wrangler",
-    ".cloudflare",
-    ".vercel",
-    ".netlify",
-    ".output",
-    ".cache",
-    ".pytest_cache",
-    ".venv",
-    "venv",
-    "vendor",
-    "__pycache__",
-    ".cm",
-    ".muninn",
-    ".raven",
-    ".orca",
-];
+use crate::languages::{detect_extended_language, is_ignored_workspace_dir, BuiltinLang};
 
 /// Auto-sense every sub-project manifest & language across a polyglot repository.
 pub fn scan_workspace_topology(ws_root: &Path) -> PolyglotScanReport {
@@ -109,7 +82,7 @@ fn walk_topology(
     for entry in rd.flatten() {
         let name = entry.file_name();
         let ns = name.to_string_lossy();
-        if IGNORED_DIRS.contains(&ns.as_ref()) {
+        if is_ignored_workspace_dir(&ns) {
             continue;
         }
         let p = entry.path();

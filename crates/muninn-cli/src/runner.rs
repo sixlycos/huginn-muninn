@@ -9,7 +9,7 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 use serde::Serialize;
 
-use crate::diagnostic::{Issue, Report, Scan};
+use crate::diagnostic::{Report, Scan};
 
 mod lines;
 use lines::Lines;
@@ -32,31 +32,10 @@ pub(crate) struct Outcome {
     pub visible_lines: Option<usize>,
     pub stdout: String,
     pub stderr: String,
-    #[serde(skip)]
-    pub issue: Option<Issue>,
-    #[serde(skip)]
-    pub check: Option<crate::memory::Check>,
-    #[serde(skip)]
-    pub(crate) history_hint: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub inconclusive: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
-}
-
-impl Outcome {
-    pub(crate) fn add_hint(&mut self, hint: &str, limit: usize) {
-        if self.stdout.len() + self.stderr.len() + 1 + hint.len() <= limit {
-            let body = if !self.stderr.is_empty() {
-                &mut self.stderr
-            } else {
-                &mut self.stdout
-            };
-            body.push('\n');
-            body.push_str(hint);
-            self.history_hint = true;
-        }
-    }
 }
 
 // Each pipe can borrow the other's unused budget once both reach EOF.
@@ -296,8 +275,7 @@ pub(crate) fn test_receipt(child: std::process::Child) -> Result<usize> {
 
 fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<Outcome> {
     let start = Instant::now();
-    let check = crate::memory::start_run(argv);
-    let scan = focus || check.is_some();
+    let scan = focus;
     let count = !focus && lines::git(&argv[0]);
     let child = launch(&argv[0], argv);
     #[cfg(windows)]
@@ -325,14 +303,6 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
     );
     let inconclusive =
         exit == 0 && (out.report.contradicts_success() || err.report.contradicts_success());
-    let issue = if out.report.error_count() + err.report.error_count() == 1 {
-        out.report
-            .single_issue()
-            .or_else(|| err.report.single_issue())
-            .cloned()
-    } else {
-        None
-    };
     let selected = (focus && !incomplete)
         .then(|| focused(&out.report, &err.report, exit, limit))
         .flatten();
@@ -367,9 +337,6 @@ fn run_one(index: usize, argv: &[String], limit: usize, focus: bool) -> Result<O
         visible_lines,
         stdout,
         stderr,
-        issue,
-        check,
-        history_hint: false,
         inconclusive,
         incomplete,
     })
@@ -435,7 +402,6 @@ fn receipt(results: &[Outcome], total: usize) -> String {
         .count();
     let incomplete = results.iter().filter(|r| r.incomplete).count();
     let uncertain = results.iter().filter(|r| r.inconclusive).count();
-    let hints = results.iter().filter(|r| r.history_hint).count();
     let mut parts = vec![format!(
         "{} succeeded",
         results.len() - failed - uncertain - incomplete
@@ -445,14 +411,6 @@ fn receipt(results: &[Outcome], total: usize) -> String {
         (incomplete, "incomplete"),
         (uncertain, "inconclusive"),
         (total - results.len(), "skipped"),
-        (
-            hints,
-            if hints == 1 {
-                "history hint shown"
-            } else {
-                "history hints shown"
-            },
-        ),
     ] {
         if count != 0 {
             parts.push(format!("{count} {label}"));
@@ -551,23 +509,12 @@ A missing match in truncated output does not prove absence."
                 && crate::memory::codex_check(&commands[0].join(" "), &cwd),
             "Expected a single recognized Codex check"
         );
-        let candidate = crate::hook::advice::regression::questions::inspect(
-            &repo,
-            &muninn_protocol::resolve_muninn_home(),
-            turn,
-            &commands[0].join(" "),
-        );
-        Some((repo, turn, candidate))
+        Some((repo, turn))
     } else {
         None
     };
     let start = Instant::now();
     let mut results = Vec::with_capacity(commands.len());
-    let witness = format!(
-        "run:{}:{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_micros()
-    );
     let mut exit = 0;
     for end in ends {
         let offset = results.len();
@@ -583,13 +530,12 @@ A missing match in truncated output does not prove absence."
         if exit == 0 && flow && focus && group.iter().any(|r| r.inconclusive) {
             exit = 3;
         }
-        crate::memory::observe_batch(&witness, &mut group, focus.then_some(limit));
         results.append(&mut group);
         if exit != 0 {
             break;
         }
     }
-    if let Some((repo, turn, candidate)) = codex {
+    if let Some((repo, turn)) = codex {
         let row = &results[0];
         // Receipt storage may be read-only in the host sandbox.
         let _ = crate::memory::auto::turn::focused(
@@ -600,20 +546,6 @@ A missing match in truncated output does not prove absence."
             row,
         );
         if row.exit == 0 && !row.inconclusive {
-            if let Some(before) = candidate.filter(|_| !row.incomplete) {
-                let home = muninn_protocol::resolve_muninn_home();
-                let after = crate::hook::advice::regression::questions::inspect(
-                    &repo,
-                    &home,
-                    turn,
-                    &commands[0].join(" "),
-                );
-                if after.as_ref() == Some(&before) {
-                    if let Some(note) = before.deliver(&repo, &home, turn, true) {
-                        println!("{note}");
-                    }
-                }
-            }
             return Ok(exit);
         }
     }

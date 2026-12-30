@@ -18,17 +18,20 @@ mod tests {
     use crate::cochange::{cochange_reminder_for_edit, load_or_update_cochange};
     use crate::drift::{classify_drift, Drift};
     use crate::git_store::{
-        discover_git_repo, keep_blobs_alive, read_blob, read_head_and_branch, write_loose_blob,
+        discover_git_repo, keep_alive_ref_name, keep_blobs_alive, read_blob, read_head_and_branch,
+        write_loose_blob,
     };
     use crate::ledger::{
         check_and_record_dedupe, record_after_edit, record_before_edit,
-        record_before_edit_with_external, redo_file_edit, undo_file_edit, FailuresLedger,
-        RevertsLedger, WriteEntry, WritesLedger, KEEP_ALIVE_WRITE_INTERVAL, MAX_LEDGER_BYTES,
+        record_before_edit_with_external, redo_file_edit, undo_file_edit, FailureKind,
+        FailuresLedger, RevertsLedger, WriteEntry, WritesLedger, KEEP_ALIVE_WRITE_INTERVAL,
+        MAX_LEDGER_BYTES,
     };
     use crate::signals::{
-        build_session_blackbox, check_sibling_worktree_reminder, clear_shell_failure_on_success,
-        detect_post_edit_overwrites, evaluate_pre_edit_guard, list_sibling_worktree_edits,
-        parse_claude_exit_code, record_shell_failure, scrub_secrets, PreEditGuardOutcome,
+        build_session_blackbox, check_sibling_worktree_reminder, classify_check,
+        clear_shell_failure_on_success, detect_post_edit_overwrites, evaluate_pre_edit_guard,
+        list_sibling_worktree_edits, parse_claude_exit_code, record_shell_failure, scrub_secrets,
+        PreEditGuardOutcome,
     };
 
     fn init_repo(dir: &std::path::Path) {
@@ -257,6 +260,11 @@ mod tests {
                     harness: "claude".to_string(),
                     session_id: format!("session-id-{i:04}"),
                     at: 1_700_000_000 + i,
+                    disk_mtime_sec: None,
+                    disk_mtime_nsec: None,
+                    disk_size: None,
+                    disk_ino: None,
+                    disk_lf_blob_oid: None,
                 },
             );
         }
@@ -333,19 +341,21 @@ mod tests {
             b"export const added = true;\r\n"
         );
 
-        // Trigger KEEP_ALIVE_WRITE_INTERVAL (50th write) -> `refs/muninn/keep` created
+        // Trigger KEEP_ALIVE_WRITE_INTERVAL (50th write) -> per-worktree `refs/muninn/keep/<wt_key>` created
         for i in 2..=KEEP_ALIVE_WRITE_INTERVAL {
             fs::write(&existing, format!("export const v = {i};\n")).unwrap();
             record_after_edit(&repo, std::slice::from_ref(&existing), "claude", "sess-a").unwrap();
         }
+        let expected_ref = keep_alive_ref_name(&repo);
+        assert!(expected_ref.starts_with("refs/muninn/keep/"));
         let keep_ref = Command::new("git")
-            .args(["rev-parse", "--verify", "refs/muninn/keep"])
+            .args(["rev-parse", "--verify", &expected_ref])
             .current_dir(ws.path())
             .output()
             .unwrap();
         assert!(
             keep_ref.status.success(),
-            "refs/muninn/keep must exist after 50 writes"
+            "{expected_ref} must exist after 50 writes"
         );
     }
 
@@ -1194,10 +1204,501 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(
-            check_sibling_worktree_reminder(&repo_main, "sess-m2", &[main_shared], now + 5),
+            check_sibling_worktree_reminder(
+                &repo_main,
+                "sess-m2",
+                std::slice::from_ref(&main_shared),
+                now + 5
+            ),
             None,
             "committed sibling worktree edits must not trigger reminder"
         );
         assert!(list_sibling_worktree_edits(&repo_main, now + 5).is_empty());
+
+        // 7. Even after `git gc --prune=now` packs all commit/tree/blob objects (no loose HEAD blob),
+        //    the committed sibling file MUST STILL report clean (not inverted into 24h uncommitted!),
+        //    while a genuinely uncommitted sibling edit in a packed repo MUST still be detected!
+        let gc_out = Command::new("git")
+            .args(["gc", "--prune=now"])
+            .current_dir(&wt_main)
+            .output()
+            .unwrap();
+        assert!(gc_out.status.success());
+        assert_eq!(
+            check_sibling_worktree_reminder(
+                &repo_main,
+                "sess-m3",
+                std::slice::from_ref(&main_shared),
+                now + 6
+            ),
+            None,
+            "packed repo after git gc must NOT invert committed sibling edit into uncommitted"
+        );
+        assert!(list_sibling_worktree_edits(&repo_main, now + 6).is_empty());
+
+        fs::write(&b_shared, "export const a = 999;\n").unwrap();
+        record_after_edit(&repo_b, std::slice::from_ref(&b_shared), "codex", "sess-b2").unwrap();
+        assert_eq!(list_sibling_worktree_edits(&repo_main, now + 7).len(), 1);
+    }
+
+    #[test]
+    fn drift_catches_python_indent_shift_js_return_asi_complex_singleton_tuple_and_sparse_array() {
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+
+        // 1. Python indentation control-flow change (dedenting statement out of `if` block)
+        let py_indent_old =
+            b"def run(flag):\n    if flag:\n        step_one()\n        step_two()\n";
+        let py_indent_new = b"def run(flag):\n    if flag:\n        step_one()\n    step_two()\n";
+        let (repo, e_py_ind) =
+            record_ai_write_and_get_entry(ws.path(), "src/indent.py", py_indent_old);
+        assert!(
+            matches!(
+                classify_drift("src/indent.py", py_indent_new, &e_py_ind, &repo),
+                Drift::External(_)
+            ),
+            "Python indentation control-flow change must be External, never FormatOnly!"
+        );
+
+        // 2. JS `return\nx` ASI vs `return x`
+        let js_asi_old = b"export function getVal(x) {\n  return\n  x\n}\n";
+        let js_asi_new = b"export function getVal(x) {\n  return x\n}\n";
+        let (repo, e_js_asi) = record_ai_write_and_get_entry(ws.path(), "src/asi.js", js_asi_old);
+        assert!(
+            matches!(
+                classify_drift("src/asi.js", js_asi_new, &e_js_asi, &repo),
+                Drift::External(_)
+            ),
+            "JS `return\\nx` ASI semantic change must be External, never FormatOnly!"
+        );
+
+        // 3. Complex single-element Python tuple `(a.b,)` vs `(a.b)` (while 2-element `(a.b, c.d,)` vs `(a.b, c.d)` stays FormatOnly!)
+        let py_ctup_old = b"def wrap(a):\n    return (a.b,)\n";
+        let py_ctup_new = b"def wrap(a):\n    return (a.b)\n";
+        let (repo, e_ctup) = record_ai_write_and_get_entry(ws.path(), "src/ctup.py", py_ctup_old);
+        assert!(
+            matches!(
+                classify_drift("src/ctup.py", py_ctup_new, &e_ctup, &repo),
+                Drift::External(_)
+            ),
+            "Complex 1-element Python tuple `(a.b,)` -> `(a.b)` must be External!"
+        );
+        let py_mtup_old = b"def pair(a, c):\n    return (a.b, c.d)\n";
+        let py_mtup_new = b"def pair(a, c):\n    return (\n        a.b,\n        c.d,\n    )\n";
+        let (repo, e_mtup) = record_ai_write_and_get_entry(ws.path(), "src/mtup.py", py_mtup_old);
+        assert_eq!(
+            classify_drift("src/mtup.py", py_mtup_new, &e_mtup, &repo),
+            Drift::FormatOnly,
+            "Multi-element Python tuple trailing comma must remain FormatOnly"
+        );
+
+        // 4. JS sparse array `[1,,]` vs `[1,]` and `[,]` vs `[]` (while `[1,]` vs `[1]` stays FormatOnly!)
+        let js_arr_old = b"export const arr = [1,];\n";
+        let js_arr_fmt = b"export const arr = [1];\n";
+        let js_arr_sparse = b"export const arr = [1,,];\n";
+        let (repo, e_arr) = record_ai_write_and_get_entry(ws.path(), "src/sparse.js", js_arr_old);
+        assert_eq!(
+            classify_drift("src/sparse.js", js_arr_fmt, &e_arr, &repo),
+            Drift::FormatOnly,
+            "`[1,]` <-> `[1]` trailing comma must be FormatOnly"
+        );
+        assert!(
+            matches!(
+                classify_drift("src/sparse.js", js_arr_sparse, &e_arr, &repo),
+                Drift::External(_)
+            ),
+            "JS sparse array `[1,,]` vs `[1,]` changes `.length` (2 vs 1) and must be External!"
+        );
+        let (repo, e_hole) =
+            record_ai_write_and_get_entry(ws.path(), "src/hole.js", b"export const h = [,];\n");
+        assert!(
+            matches!(
+                classify_drift("src/hole.js", b"export const h = [];\n", &e_hole, &repo),
+                Drift::External(_)
+            ),
+            "JS 1-hole sparse array `[,]` vs `[]` must be External!"
+        );
+    }
+
+    #[test]
+    fn classify_check_supports_args_codex_harness_multi_wt_keep_alive_and_corrupt_ledger_backup() {
+        use crate::signals::collect_worktree_status;
+
+        // 1. Parameterized `classify_check` coverage
+        assert_eq!(
+            classify_check("cargo check --workspace --all-targets"),
+            FailureKind::CargoCheck
+        );
+        assert_eq!(
+            classify_check("cargo clippy --workspace --locked -- -D warnings"),
+            FailureKind::CargoCheck
+        );
+        assert_eq!(
+            classify_check("cargo build --release -p demo"),
+            FailureKind::CargoBuild
+        );
+        assert_eq!(
+            classify_check("RUST_BACKTRACE=1 cargo test -p muninn-recorder -- --nocapture"),
+            FailureKind::CargoTest
+        );
+        assert_eq!(
+            classify_check("cargo test -- single_filtered_case"),
+            FailureKind::Shell
+        );
+        assert_eq!(
+            classify_check("npm test -- --watch=false"),
+            FailureKind::JavaScriptTest
+        );
+        assert_eq!(
+            classify_check("corepack pnpm@10.17.1 --filter web test"),
+            FailureKind::JavaScriptTest
+        );
+        assert_eq!(
+            classify_check("yarn run build:prod"),
+            FailureKind::JavaScriptBuild
+        );
+        assert_eq!(
+            classify_check("pnpm run build -- --webpack"),
+            FailureKind::JavaScriptBuild
+        );
+        assert_eq!(
+            classify_check("cargo test && rm -rf target"),
+            FailureKind::Shell
+        );
+
+        // 2. Preserve `"codex"` harness name in failure ledger + status report
+        let base = TempDir::new().unwrap();
+        let wt_a = base.path().join("main-wt");
+        let wt_b = base.path().join("linked-wt");
+        fs::create_dir_all(&wt_a).unwrap();
+        init_repo(&wt_a);
+        let add_wt = Command::new("git")
+            .args(["worktree", "add", "-b", "feat/iso", &wt_b.to_string_lossy()])
+            .current_dir(&wt_a)
+            .output()
+            .unwrap();
+        assert!(add_wt.status.success());
+
+        let repo_a = discover_git_repo(&wt_a).unwrap();
+        let repo_b = discover_git_repo(&wt_b).unwrap();
+        let now = Utc::now().timestamp();
+        let _ = record_shell_failure(
+            &repo_a,
+            "codex",
+            "sess-cx",
+            "cargo clippy --workspace -- -D warnings",
+            101,
+            None,
+            now,
+        );
+        let st = collect_worktree_status(&repo_a, "test", now);
+        assert_eq!(st.open_failures.len(), 1);
+        assert_eq!(st.open_failures[0].kind, FailureKind::CargoCheck);
+        assert_eq!(st.open_failures[0].harness, "codex");
+
+        // 3. Per-worktree keep-alive isolation across `git gc --prune=now` + multi-file step crossing 50 (`49 -> 51`)
+        assert_ne!(keep_alive_ref_name(&repo_a), keep_alive_ref_name(&repo_b));
+        let oid_a = write_loose_blob(&repo_a, b"uncommitted snapshot in worktree A").unwrap();
+        let oid_b = write_loose_blob(&repo_b, b"uncommitted snapshot in worktree B").unwrap();
+        keep_blobs_alive(&repo_a, std::slice::from_ref(&oid_a)).unwrap();
+        keep_blobs_alive(&repo_b, std::slice::from_ref(&oid_b)).unwrap();
+
+        let gc = Command::new("git")
+            .args(["gc", "--prune=now"])
+            .current_dir(&wt_a)
+            .output()
+            .unwrap();
+        assert!(gc.status.success());
+        assert_eq!(
+            read_blob(&repo_a, &oid_a).unwrap().as_deref(),
+            Some(&b"uncommitted snapshot in worktree A"[..]),
+            "worktree B keep_blobs_alive must NOT overwrite worktree A keep ref!"
+        );
+        assert_eq!(
+            read_blob(&repo_b, &oid_b).unwrap().as_deref(),
+            Some(&b"uncommitted snapshot in worktree B"[..])
+        );
+
+        // Step across 50 (`write_count = 49` + 2-file batch -> `51`) must still trigger `keep_blobs_alive`!
+        let _ = Command::new("git")
+            .args(["update-ref", "-d", &keep_alive_ref_name(&repo_b)])
+            .current_dir(&wt_b)
+            .output();
+        let mut wl = WritesLedger::load(&repo_b);
+        wl.write_count = 49;
+        wl.save(&repo_b).unwrap();
+        let f1 = wt_b.join("f1.ts");
+        let f2 = wt_b.join("f2.ts");
+        fs::write(&f1, "export const x = 1;\n").unwrap();
+        fs::write(&f2, "export const y = 2;\n").unwrap();
+        record_after_edit(&repo_b, &[f1, f2], "codex", "sess-step").unwrap();
+        assert_eq!(WritesLedger::load(&repo_b).write_count, 51);
+        let verify_keep = Command::new("git")
+            .args(["rev-parse", "--verify", &keep_alive_ref_name(&repo_b)])
+            .current_dir(&wt_b)
+            .output()
+            .unwrap();
+        assert!(
+            verify_keep.status.success(),
+            "2-file batch stepping from 49 to 51 must trigger keep_blobs_alive!"
+        );
+
+        // 4. Corrupt non-empty ledger JSON is backed up to `.corrupt.<ts>` instead of silent destruction
+        let writes_path = WritesLedger::path(&repo_b);
+        fs::write(&writes_path, "{ broken json payload").unwrap();
+        let recovered = WritesLedger::load(&repo_b);
+        assert!(recovered.entries.is_empty());
+        let backups: Vec<_> = fs::read_dir(writes_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("writes.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "corrupt writes.json must be backed up to writes.json.corrupt.<ts>"
+        );
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            "{ broken json payload"
+        );
+    }
+
+    #[test]
+    fn cochange_mncohb02_hot_partial_read_ignores_cold_tail_and_supports_legacy_json() {
+        use crate::cochange::{load_or_update_cochange_partners, CochangeCache};
+
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        let a = ws.path().join("src/alpha.ts");
+        let b = ws.path().join("src/beta.ts");
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+
+        for i in 1..=5 {
+            fs::write(&a, format!("export const a = {i};\n")).unwrap();
+            fs::write(&b, format!("export const b = {i};\n")).unwrap();
+            Command::new("git")
+                .args(["add", "-A"])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+            Command::new("git")
+                .args(["commit", "-m", &format!("pair {i}")])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+        }
+
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let built = load_or_update_cochange(&repo);
+        let bin_path = CochangeCache::path(&repo);
+        let raw = fs::read(&bin_path).unwrap();
+        assert_eq!(
+            &raw[..8],
+            b"MNCOHB02",
+            "saved cochange.bin must use MNCOHB02 header"
+        );
+
+        // Full binary round-trip preserves file_commits, pair_commits, and partners
+        let full = CochangeCache::load(&repo).expect("must decode MNCOHB02 full cache");
+        assert_eq!(full.head_oid, built.head_oid);
+        assert_eq!(full.partners, built.partners);
+        assert_eq!(full.together("src/alpha.ts", "src/beta.ts"), 5);
+
+        // Truncate/corrupt ONLY the cold section tail after `16 + hot_len`:
+        // `load_or_update_cochange_partners` MUST still succeed because it reads only `16 + hot_len` bytes!
+        let hot_len = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let mut hot_only_corrupt_tail = raw[..16 + hot_len].to_vec();
+        hot_only_corrupt_tail.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00]);
+        fs::write(&bin_path, &hot_only_corrupt_tail).unwrap();
+
+        let fast_partners = load_or_update_cochange_partners(&repo);
+        assert_eq!(fast_partners, built.partners);
+        assert!(
+            CochangeCache::load(&repo).is_none(),
+            "full load must detect corrupt cold CRC"
+        );
+
+        // Legacy JSON written directly into `cochange.bin` (matching `tests/codex.rs:1335`)
+        let (head_oid, _) = read_head_and_branch(&repo);
+        let legacy_json = serde_json::json!({
+            "head_oid": head_oid.unwrap(),
+            "partners": { "web/menu.ts": ["tests/sidebar.spec.ts"] }
+        })
+        .to_string();
+        fs::write(&bin_path, legacy_json.as_bytes()).unwrap();
+
+        let legacy_hot = load_or_update_cochange_partners(&repo);
+        assert_eq!(
+            legacy_hot.get("web/menu.ts"),
+            Some(&vec!["tests/sidebar.spec.ts".to_string()])
+        );
+        let legacy_full = CochangeCache::load(&repo).expect("full load must accept legacy JSON");
+        assert_eq!(legacy_full.partners, legacy_hot);
+    }
+
+    #[test]
+    fn pure_rust_odb_handles_packed_deltas_head_lookup_and_keep_blobs_alive_passes_git_fsck() {
+        use crate::git_store::{
+            odb_has_object, odb_read_object, read_head_blob_oid, read_head_file_blob, GIT_OBJ_BLOB,
+            GIT_OBJ_COMMIT, GIT_OBJ_TREE,
+        };
+
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+        fs::create_dir_all(ws.path().join("pkg/deep")).unwrap();
+
+        // Create multiple commits mutating a large file slightly so `git gc --aggressive` produces delta-compressed pack entries!
+        let base_lines: String = (0..300)
+            .map(|i| format!("pub fn helper_fn_{i:04}(x: usize) -> usize {{ x + {i} }}\n"))
+            .collect();
+        for rev in 1..=6 {
+            let content = format!("{base_lines}// revision {rev}\n");
+            fs::write(ws.path().join("pkg/deep/mod.rs"), content).unwrap();
+            Command::new("git")
+                .args(["add", "pkg/deep/mod.rs"])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+            Command::new("git")
+                .args(["commit", "-m", &format!("rev {rev}")])
+                .current_dir(ws.path())
+                .output()
+                .unwrap();
+        }
+
+        let gc = Command::new("git")
+            .args(["gc", "--aggressive", "--prune=now"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        assert!(gc.status.success());
+
+        let repo = discover_git_repo(ws.path()).unwrap();
+        let (head_oid, _) = read_head_and_branch(&repo);
+        let head_oid = head_oid.unwrap();
+        assert!(odb_has_object(&repo, &head_oid));
+        let (ctype, _) = odb_read_object(&repo, &head_oid).expect("must read packed HEAD commit");
+        assert_eq!(ctype, GIT_OBJ_COMMIT);
+
+        // Resolve `HEAD:pkg/deep/mod.rs` purely via `GitOdb` against packed commit + subtrees + delta blob
+        let expected_disk = fs::read(ws.path().join("pkg/deep/mod.rs")).unwrap();
+        let head_blob_oid =
+            read_head_blob_oid(&repo, "pkg/deep/mod.rs").expect("must resolve packed HEAD path");
+        assert!(odb_has_object(&repo, &head_blob_oid));
+        let (btype, bbytes) = odb_read_object(&repo, &head_blob_oid).unwrap();
+        assert_eq!(btype, GIT_OBJ_BLOB);
+        assert_eq!(bbytes, expected_disk);
+        assert_eq!(
+            read_head_file_blob(&repo, "pkg/deep/mod.rs").unwrap(),
+            expected_disk
+        );
+        assert!(read_head_file_blob(&repo, "pkg/deep/nonexistent.rs").is_none());
+        assert!(read_head_file_blob(&repo, "pkg/deep").is_none());
+
+        // Pin both a packed blob AND a new loose blob via zero-subprocess `keep_blobs_alive`,
+        // then verify `git fsck --full` and `git ls-tree` accept our pure-Rust tree & commit objects!
+        let extra_oid = write_loose_blob(&repo, b"uncommitted keep-alive payload\n").unwrap();
+        // Simulate legacy flat `refs/muninn/keep` file before calling `keep_blobs_alive`
+        let legacy_ref = repo.common_git_dir.join("refs/muninn/keep");
+        fs::create_dir_all(legacy_ref.parent().unwrap()).unwrap();
+        fs::write(&legacy_ref, format!("{head_oid}\n")).unwrap();
+
+        let keep_commit = keep_blobs_alive(
+            &repo,
+            &[
+                head_blob_oid.clone(),
+                extra_oid.clone(),
+                "0".repeat(40), // nonexistent OID must be filtered out via odb_has_object
+            ],
+        )
+        .unwrap()
+        .expect("must write keep-alive commit");
+        assert!(!legacy_ref.is_file(), "legacy flat ref must be removed");
+
+        let (ktype, kbody) = odb_read_object(&repo, &keep_commit).unwrap();
+        assert_eq!(ktype, GIT_OBJ_COMMIT);
+        let ktext = std::str::from_utf8(&kbody).unwrap();
+        let ktree_oid = ktext
+            .lines()
+            .find_map(|l| l.strip_prefix("tree "))
+            .unwrap()
+            .trim();
+        assert_eq!(odb_read_object(&repo, ktree_oid).unwrap().0, GIT_OBJ_TREE);
+
+        let ls_tree = Command::new("git")
+            .args(["ls-tree", &keep_commit])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        assert!(
+            ls_tree.status.success(),
+            "git ls-tree failed: {}",
+            String::from_utf8_lossy(&ls_tree.stderr)
+        );
+        let ls_out = String::from_utf8_lossy(&ls_tree.stdout);
+        assert!(ls_out.contains(&head_blob_oid));
+        assert!(ls_out.contains(&extra_oid));
+        assert!(ls_out.contains("100644 blob "));
+
+        let fsck = Command::new("git")
+            .args(["fsck", "--full"])
+            .current_dir(ws.path())
+            .output()
+            .unwrap();
+        assert!(
+            fsck.status.success(),
+            "git fsck --full failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&fsck.stdout),
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    #[test]
+    fn myers_large_file_diff_and_stat_fast_path_preserve_exact_hunks_and_survival() {
+        use crate::drift::hunk_survives_in_source;
+
+        let ws = TempDir::new().unwrap();
+        init_repo(ws.path());
+
+        // 2,500-line file with 2 localized edits far apart (`m * n > 4,000,000` — Myers isolates exact 2 hunks!)
+        let mut old_lines: Vec<String> = (0..2500)
+            .map(|i| format!("export const item_{i:04} = {i};"))
+            .collect();
+        let old_src = old_lines.join("\n") + "\n";
+        let (repo, entry) =
+            record_ai_write_and_get_entry(ws.path(), "src/big.ts", old_src.as_bytes());
+        assert!(entry.disk_mtime_sec.is_some());
+        assert_eq!(entry.disk_size, Some(old_src.len() as u64));
+
+        old_lines[10] = "export const item_0010 = 99999; // external edit 1".to_string();
+        let very_long_val = "x".repeat(140);
+        old_lines[2480] = format!("export const item_2480 = \"{very_long_val}\";");
+        let new_src = old_lines.join("\n") + "\n";
+
+        let drift = classify_drift("src/big.ts", new_src.as_bytes(), &entry, &repo);
+        let Drift::External(hunks) = drift else {
+            panic!("expected 2 isolated Myers hunks on 2,500-line file, got {drift:?}");
+        };
+        assert_eq!(hunks.len(), 2, "Myers diff must isolate exact 2 hunks");
+        assert_eq!(hunks[0].start_line, 11);
+        assert_eq!(hunks[1].start_line, 2481);
+        assert!(
+            hunks[1].first_line.ends_with('…'),
+            "long hunk first_line must be truncated with ellipsis"
+        );
+
+        // Both normal and >120-char ellipsis-truncated hunks survive line shifts & indentation changes
+        let shifted = format!("// header comment\n  {new_src}");
+        assert!(hunk_survives_in_source(&hunks[0], &shifted));
+        assert!(hunk_survives_in_source(&hunks[1], &shifted));
+        assert!(
+            detect_post_edit_overwrites(&repo, "src/big.ts", &shifted, &hunks).is_empty(),
+            "surviving hunks must emit 0 overwrite warnings"
+        );
     }
 }

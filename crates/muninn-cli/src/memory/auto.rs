@@ -10,7 +10,7 @@ use muninn_recorder::cochange::CochangeCache;
 use muninn_recorder::git_store::{read_head_and_branch, GitRepoPaths};
 use serde::{Deserialize, Serialize};
 
-use super::{learned, store, target};
+use super::{publish, source_path, target, test_path};
 
 mod activity;
 pub(crate) mod turn;
@@ -161,7 +161,7 @@ fn update<T>(dir: &Path, change: impl FnOnce(&mut Ledger) -> Result<T>) -> Resul
             ledger.rules.len() <= 64 && bytes.len() <= 128 * 1024,
             "Revoke an old test first"
         );
-        store::publish(&dir.join("tests.json"), &bytes)?;
+        publish(&dir.join("tests.json"), &bytes)?;
     }
     Ok(result)
 }
@@ -229,14 +229,14 @@ fn inputs(repo: &GitRepoPaths, test: &str, include_lock: bool) -> Result<String>
 }
 
 fn candidate(root: &Path, cache: &CochangeCache, source: &str) -> Option<Rule> {
-    if !learned::source_path(source) || !source.ends_with(".rs") || learned::test_path(source) {
+    if !source_path(source) || !source.ends_with(".rs") || test_path(source) {
         return None;
     }
     let (test, command) = cache
         .partners
         .get(source)?
         .iter()
-        .filter(|test| learned::source_path(test))
+        .filter(|test| source_path(test))
         .find_map(|test| Some((test, target::for_file(root, test)?.command)))?;
     Some(Rule {
         test: test.clone(),
@@ -276,8 +276,8 @@ fn spawn_test(root: &Path, rule: &Rule) -> Result<Child> {
 }
 
 fn current(repo: &GitRepoPaths, source: &str, rule: &Rule) -> Result<(), State> {
-    if !learned::source_path(source)
-        || !learned::source_path(&rule.test)
+    if !source_path(source)
+        || !source_path(&rule.test)
         || target::for_file(&repo.repo_top, &rule.test).is_none_or(|r| r.command != rule.command)
         || !inputs(repo, &rule.test, true).is_ok_and(|s| s == rule.inputs)
     {
@@ -379,7 +379,7 @@ pub(crate) fn command(repo: Option<&GitRepoPaths>, home: &Path, args: &[String])
             } else if *source == "--all" {
                 let writer = lockfile(&dir, "writer.lock")?;
                 writer.lock()?;
-                store::publish(
+                publish(
                     &dir.join("tests.json"),
                     &serde_json::to_vec(&Ledger::default())?,
                 )?;

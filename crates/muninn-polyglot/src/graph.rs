@@ -5,13 +5,16 @@ use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use aho_corasick::AhoCorasick;
 use muninn_protocol::{CallerBreak, PolyglotScanReport};
 use regex::Regex;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 use crate::autosense::scan_workspace_topology;
-use crate::languages::{parse_and_mask, BuiltinLang};
-use crate::resolver::{load_tsconfig_aliases, resolve_import_target, TsPathAliases};
+use crate::languages::{is_ignored_workspace_dir, parse_tree_and_mask, BuiltinLang};
+use crate::resolver::{
+    load_tsconfig_aliases, resolve_import_target_with_fs, TsPathAliases, WorkspaceFsIndex,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ExportSig {
@@ -113,29 +116,10 @@ fn parse_exports_only(
     lang: BuiltinLang,
     raw_source: &str,
 ) -> HashMap<String, ExportSig> {
-    let parsed = parse_and_mask(file_path, raw_source);
+    let (parsed, Some(tree)) = parse_tree_and_mask(file_path, raw_source) else {
+        return HashMap::new();
+    };
     let code = &parsed.effective_code;
-    let is_astro_or_tsx_sfc = lang == BuiltinLang::WebSfc
-        && (file_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("astro"))
-            || raw_source.to_ascii_lowercase().contains("lang=\"tsx\"")
-            || raw_source.to_ascii_lowercase().contains("lang='tsx'")
-            || raw_source.to_ascii_lowercase().contains("lang=\"jsx\"")
-            || raw_source.to_ascii_lowercase().contains("lang='jsx'"));
-    let ts_lang = if is_astro_or_tsx_sfc {
-        tree_sitter_typescript::LANGUAGE_TSX.into()
-    } else {
-        lang.ts_language()
-    };
-    let mut parser = Parser::new();
-    if parser.set_language(&ts_lang).is_err() {
-        return HashMap::new();
-    }
-    let Some(tree) = parser.parse(code, None) else {
-        return HashMap::new();
-    };
     let mut exports = HashMap::new();
     let mut local_fns = HashMap::new();
     let mut calls = Vec::new();
@@ -156,19 +140,369 @@ fn package_tag(rel: &str) -> String {
     format!("dir:{}", rel.rsplit_once('/').map_or("", |(dir, _)| dir))
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) enum RawCallerImport {
+    Ts {
+        local: String,
+        exported: String,
+        spec: String,
+    },
+    Py {
+        spec: String,
+        items: Vec<(String, String)>,
+    },
+    Rs {
+        local: String,
+        exported: String,
+        primary: String,
+        fallback: String,
+    },
+    Go {
+        alias: String,
+        spec: String,
+    },
+}
+
+struct CallerPrefilter {
+    disabled: bool,
+    bypass_exact: HashSet<String>,
+    bypass_same_dirs: HashSet<String>,
+    bypass_dir_prefixes: Vec<String>,
+    automaton: Option<AhoCorasick>,
+}
+
+impl CallerPrefilter {
+    fn build(
+        ws_root: &Path,
+        raw_edited: &[String],
+        report: &PolyglotScanReport,
+        ts_aliases: &HashMap<String, TsPathAliases>,
+        fs_idx: &WorkspaceFsIndex,
+    ) -> Self {
+        if raw_edited.is_empty() {
+            return Self {
+                disabled: false,
+                bypass_exact: HashSet::new(),
+                bypass_same_dirs: HashSet::new(),
+                bypass_dir_prefixes: Vec::new(),
+                automaton: None,
+            };
+        }
+
+        let mut disabled = false;
+        let mut bypass_exact = HashSet::with_capacity(raw_edited.len());
+        let mut bypass_same_dirs = HashSet::new();
+        let mut bypass_dir_prefixes = Vec::new();
+        let mut patterns = std::collections::BTreeSet::new();
+
+        for t in raw_edited {
+            bypass_exact.insert(t.clone());
+            let (t_dir, t_file) = t.rsplit_once('/').unwrap_or(("", t.as_str()));
+            let (t_stem, t_ext) = t_file.rsplit_once('.').unwrap_or((t_file, ""));
+            if t_stem.is_empty() {
+                disabled = true;
+                break;
+            }
+            patterns.insert(t_stem.to_string());
+
+            let is_barrel = matches!(t_stem, "index" | "__init__" | "mod" | "lib" | "main");
+            if is_barrel {
+                if t_dir.is_empty() {
+                    disabled = true;
+                    break;
+                }
+                bypass_dir_prefixes.push(format!("{t_dir}/"));
+                let parent_seg = t_dir.rsplit('/').next().unwrap_or(t_dir);
+                if !parent_seg.is_empty() {
+                    patterns.insert(parent_seg.to_string());
+                }
+            }
+
+            if t_ext.eq_ignore_ascii_case("rs") {
+                let t_no_ext = t.strip_suffix(".rs").unwrap_or(t);
+                bypass_dir_prefixes.push(format!("{t_no_ext}/"));
+                if t_stem == "lib" {
+                    let crate_dir_rel = t_dir.strip_suffix("/src").unwrap_or(t_dir);
+                    if !crate_dir_rel.is_empty() {
+                        let cseg = crate_dir_rel.rsplit('/').next().unwrap_or(crate_dir_rel);
+                        if !cseg.is_empty() {
+                            patterns.insert(cseg.to_string());
+                            patterns.insert(cseg.replace('-', "_"));
+                        }
+                    }
+                    let manifest_path = if crate_dir_rel.is_empty() {
+                        ws_root.join("Cargo.toml")
+                    } else {
+                        ws_root.join(crate_dir_rel).join("Cargo.toml")
+                    };
+                    if let Ok(raw_toml) = fs::read_to_string(&manifest_path) {
+                        if let Ok(val) = toml::from_str::<toml::Value>(&raw_toml) {
+                            if let Some(pkg_name) = val
+                                .get("package")
+                                .and_then(|p| p.get("name"))
+                                .and_then(|n| n.as_str())
+                            {
+                                patterns.insert(pkg_name.to_string());
+                                patterns.insert(pkg_name.replace('-', "_"));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if t_ext.eq_ignore_ascii_case("go") {
+                bypass_same_dirs.insert(t_dir.to_string());
+                if t_dir.is_empty() {
+                    let mut found_mod = false;
+                    for gz in report
+                        .zones
+                        .iter()
+                        .filter(|z| z.ecosystem == "go" && z.rel_root.is_empty())
+                    {
+                        if let Some(gm) = gz.go_module.as_deref().filter(|s| !s.is_empty()) {
+                            patterns.insert(gm.to_string());
+                            found_mod = true;
+                        }
+                    }
+                    if !found_mod {
+                        disabled = true;
+                        break;
+                    }
+                } else {
+                    let pseg = t_dir.rsplit('/').next().unwrap_or(t_dir);
+                    if !pseg.is_empty() {
+                        patterns.insert(pseg.to_string());
+                    }
+                    for gz in report
+                        .zones
+                        .iter()
+                        .filter(|z| z.ecosystem == "go" && z.rel_root == t_dir)
+                    {
+                        if let Some(gm) = gz.go_module.as_deref().filter(|s| !s.is_empty()) {
+                            patterns.insert(gm.to_string());
+                        }
+                    }
+                }
+            }
+
+            let t_no_ext = t.rsplit_once('.').map_or(t.as_str(), |(s, _)| s);
+            let t_barrel_dir = is_barrel.then_some(t_dir);
+            for aliases in ts_aliases.values() {
+                for (pref, target_base) in &aliases.mappings {
+                    if pref.is_empty() {
+                        continue;
+                    }
+                    if let Some(tb_rel) = fs_idx.path_to_rel_str(target_base) {
+                        let overlaps_without_stem = tb_rel == *t
+                            || tb_rel == t_no_ext
+                            || t_barrel_dir.is_some_and(|d| tb_rel == d)
+                            || tb_rel.starts_with(t_no_ext)
+                            || (!tb_rel.is_empty()
+                                && t_no_ext.starts_with(&tb_rel)
+                                && !t_no_ext[tb_rel.len()..].contains('/'));
+                        if overlaps_without_stem {
+                            patterns.insert(pref.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let automaton = if disabled || patterns.is_empty() {
+            None
+        } else {
+            let pat_vec: Vec<String> = patterns.into_iter().collect();
+            match AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&pat_vec)
+            {
+                Ok(ac) => Some(ac),
+                Err(_) => {
+                    disabled = true;
+                    None
+                }
+            }
+        };
+
+        Self {
+            disabled,
+            bypass_exact,
+            bypass_same_dirs,
+            bypass_dir_prefixes,
+            automaton,
+        }
+    }
+
+    #[inline]
+    fn bypasses_content_scan(&self, rel: &str) -> bool {
+        if self.disabled || self.bypass_exact.contains(rel) {
+            return true;
+        }
+        if !self.bypass_same_dirs.is_empty() && rel.ends_with(".go") {
+            let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            if self.bypass_same_dirs.contains(dir) {
+                return true;
+            }
+        }
+        self.bypass_dir_prefixes
+            .iter()
+            .any(|pref| rel.starts_with(pref.as_str()))
+    }
+
+    #[inline]
+    fn matches_source(&self, rel: &str, raw_source: &str) -> bool {
+        if self.bypasses_content_scan(rel) {
+            return true;
+        }
+        match &self.automaton {
+            Some(ac) => ac.is_match(raw_source.as_bytes()),
+            None => false,
+        }
+    }
+}
+
+fn collect_edit_scan_sources_and_fs(
+    ws_root: &Path,
+    mut budget: usize,
+) -> (Vec<(String, std::path::PathBuf)>, WorkspaceFsIndex) {
+    let mut sources = Vec::new();
+    let mut all_files = Vec::new();
+    let mut dirs_set = HashSet::new();
+    dirs_set.insert(String::new());
+    let mut has_symlinks = false;
+
+    fn walk(
+        base: &Path,
+        cur: &Path,
+        budget: &mut usize,
+        sources: &mut Vec<(String, std::path::PathBuf)>,
+        all_files: &mut Vec<String>,
+        dirs_set: &mut HashSet<String>,
+        has_symlinks: &mut bool,
+    ) {
+        if !cur.exists() {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(cur) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let ns = entry.file_name().to_string_lossy().to_string();
+            if is_ignored_workspace_dir(&ns) {
+                continue;
+            }
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                *has_symlinks = true;
+                continue;
+            }
+            if ft.is_dir() {
+                if let Ok(rel) = p.strip_prefix(base) {
+                    dirs_set.insert(rel.to_string_lossy().replace('\\', "/"));
+                }
+                walk(base, &p, budget, sources, all_files, dirs_set, has_symlinks);
+            } else if ft.is_file() {
+                let rel = p
+                    .strip_prefix(base)
+                    .unwrap_or(&p)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                all_files.push(rel.clone());
+                if *budget > 0 && BuiltinLang::from_path(&p).is_some() {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.len() <= 2 * 1024 * 1024 {
+                            *budget = budget.saturating_sub(1);
+                            sources.push((rel, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    walk(
+        ws_root,
+        ws_root,
+        &mut budget,
+        &mut sources,
+        &mut all_files,
+        &mut dirs_set,
+        &mut has_symlinks,
+    );
+    let fs_idx = WorkspaceFsIndex::from_parts(ws_root, all_files, dirs_set, has_symlinks);
+    (sources, fs_idx)
+}
+
 /// Transient caller scan for one edit batch. Never use its partial graph for a workspace index.
 pub struct EditCallerGraph(PolyglotGraph);
 
 impl EditCallerGraph {
     pub fn new<'a>(root: &Path, edited: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut raw_edited = Vec::new();
         let mut targets = HashSet::new();
         for rel in edited {
             let path = rel.replace('\\', "/");
             targets.insert(package_tag(&path));
-            targets.insert(path);
+            targets.insert(path.clone());
+            raw_edited.push(path);
         }
         let mut graph = PolyglotGraph::new(root);
-        graph.scan_files(root, Some(&targets));
+        let (sources, fs_idx) = collect_edit_scan_sources_and_fs(root, 25_000);
+        let prefilter =
+            CallerPrefilter::build(root, &raw_edited, &graph.report, &graph.ts_aliases, &fs_idx);
+
+        let inspect_one = |(rel, p): &(String, std::path::PathBuf)| -> Option<(String, FileIndex)> {
+            let src = fs::read_to_string(p).ok()?;
+            if !prefilter.matches_source(rel, &src) {
+                return None;
+            }
+            let idx = graph.index_matching_file_with_fs(
+                root,
+                rel,
+                p,
+                &src,
+                Some(&targets),
+                Some(&fs_idx),
+            )?;
+            Some((rel.clone(), idx))
+        };
+
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(12)
+            .min(sources.len().div_ceil(64));
+        let matched: Vec<(String, FileIndex)> = if workers < 2 {
+            sources.iter().filter_map(inspect_one).collect()
+        } else {
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                let pool: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut local = Vec::new();
+                            while let Some(item) = sources
+                                .get(cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                if let Some(pair) = inspect_one(item) {
+                                    local.push(pair);
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                pool.into_iter()
+                    .flat_map(|w| w.join().expect("caller scan worker"))
+                    .collect()
+            })
+        };
+        for (rel, idx) in matched {
+            graph.files.insert(rel, idx);
+        }
+        graph.indexed = true;
         Self(graph)
     }
 
@@ -181,9 +515,11 @@ impl EditCallerGraph {
     ) -> Self {
         let mut targets = HashSet::new();
         for path in edited {
-            targets.insert(package_tag(path));
-            targets.insert(path.to_owned());
+            let norm = path.replace('\\', "/");
+            targets.insert(package_tag(&norm));
+            targets.insert(norm);
         }
+        let fs_idx = snapshot.fs_index.as_deref();
         let mut graph = PolyglotGraph {
             report: snapshot.report.clone(),
             ts_aliases: snapshot.ts_aliases.clone(),
@@ -199,13 +535,20 @@ impl EditCallerGraph {
             {
                 continue;
             }
-            let Some((_, file)) = crate::causal::resolve_confined_workspace_file(root, rel) else {
+            let Some((_, file)) =
+                crate::causal::resolve_confined_workspace_file_with_fs(root, rel, fs_idx)
+            else {
                 continue;
             };
             if let Ok(raw) = fs::read_to_string(&file) {
-                if let Some(index) =
-                    graph.index_matching_file(root, rel, &file, &raw, Some(&targets))
-                {
+                if let Some(index) = graph.index_matching_file_with_fs(
+                    root,
+                    rel,
+                    &file,
+                    &raw,
+                    Some(&targets),
+                    fs_idx,
+                ) {
                     graph.files.insert(rel.clone(), index);
                 }
             }
@@ -253,84 +596,66 @@ impl PolyglotGraph {
     }
 
     fn scan_files(&mut self, ws_root: &Path, targets: Option<&HashSet<String>>) {
-        let mut budget = 25_000usize;
-        self.walk_index(ws_root, ws_root, &mut budget, targets);
-        self.indexed = true;
-    }
-
-    fn walk_index(
-        &mut self,
-        base: &Path,
-        cur: &Path,
-        budget: &mut usize,
-        targets: Option<&HashSet<String>>,
-    ) {
-        if *budget == 0 || !cur.exists() {
-            return;
-        }
-        let Ok(rd) = fs::read_dir(cur) else {
-            return;
-        };
-        for entry in rd.flatten() {
-            if *budget == 0 {
-                break;
-            }
-            let ns = entry.file_name().to_string_lossy().to_string();
-            if matches!(
-                ns.as_str(),
-                ".git"
-                    | "node_modules"
-                    | "target"
-                    | "dist"
-                    | "build"
-                    | ".next"
-                    | ".nuxt"
-                    | ".svelte-kit"
-                    | ".turbo"
-                    | ".wrangler"
-                    | ".cloudflare"
-                    | ".vercel"
-                    | ".netlify"
-                    | ".output"
-                    | ".cache"
-                    | ".pytest_cache"
-                    | ".venv"
-                    | "venv"
-                    | "vendor"
-                    | "__pycache__"
-                    | ".cm"
-                    | ".muninn"
-                    | ".raven"
-                    | ".orca"
-            ) {
-                continue;
-            }
-            let p = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_dir() {
-                self.walk_index(base, &p, budget, targets);
-            } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.len() > 2 * 1024 * 1024 {
-                        continue;
-                    }
-                }
+        let (sources, fs_idx) = collect_edit_scan_sources_and_fs(ws_root, 25_000);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(12)
+            .min(sources.len().div_ceil(64));
+        if workers < 2 {
+            for (rel, p) in sources {
                 if let Ok(src) = fs::read_to_string(&p) {
-                    let rel = p
-                        .strip_prefix(base)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    // Charge every readable candidate, even when its imports rule it out.
-                    *budget = budget.saturating_sub(1);
-                    if let Some(idx) = self.index_matching_file(base, &rel, &p, &src, targets) {
+                    if let Some(idx) = self.index_matching_file_with_fs(
+                        ws_root,
+                        &rel,
+                        &p,
+                        &src,
+                        targets,
+                        Some(&fs_idx),
+                    ) {
                         self.files.insert(rel, idx);
                     }
                 }
             }
+        } else {
+            let cursor = std::sync::atomic::AtomicUsize::new(0);
+            let g_ref = &*self;
+            let fs_ref = &fs_idx;
+            let sources_ref = &sources;
+            let cursor_ref = &cursor;
+            let parsed: Vec<(String, FileIndex)> = std::thread::scope(|scope| {
+                let pool: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            while let Some((rel, p)) = sources_ref
+                                .get(cursor_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                            {
+                                if let Ok(src) = fs::read_to_string(p) {
+                                    if let Some(idx) = g_ref.index_matching_file_with_fs(
+                                        ws_root,
+                                        rel,
+                                        p,
+                                        &src,
+                                        targets,
+                                        Some(fs_ref),
+                                    ) {
+                                        local.push((rel.clone(), idx));
+                                    }
+                                }
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                pool.into_iter()
+                    .flat_map(|w| w.join().expect("polyglot graph worker"))
+                    .collect()
+            });
+            for (rel, idx) in parsed {
+                self.files.insert(rel, idx);
+            }
         }
+        self.indexed = true;
     }
 
     pub fn index_single_file(
@@ -340,28 +665,42 @@ impl PolyglotGraph {
         file_path: &Path,
         raw_source: &str,
     ) -> FileIndex {
-        self.index_matching_file(ws_root, rel_path, file_path, raw_source, None)
+        self.index_matching_file_with_fs(ws_root, rel_path, file_path, raw_source, None, None)
             .unwrap_or_default()
     }
 
-    fn index_matching_file(
+    pub fn index_single_file_with_fs(
+        &self,
+        ws_root: &Path,
+        rel_path: &str,
+        file_path: &Path,
+        raw_source: &str,
+        fs_idx: Option<&WorkspaceFsIndex>,
+    ) -> FileIndex {
+        self.index_matching_file_with_fs(ws_root, rel_path, file_path, raw_source, None, fs_idx)
+            .unwrap_or_default()
+    }
+
+    fn index_matching_file_with_fs(
         &self,
         ws_root: &Path,
         rel_path: &str,
         file_path: &Path,
         raw_source: &str,
         targets: Option<&HashSet<String>>,
+        fs_idx: Option<&WorkspaceFsIndex>,
     ) -> Option<FileIndex> {
         let lang = BuiltinLang::from_path(file_path)?;
-        let parsed = parse_and_mask(file_path, raw_source);
+        let (parsed, tree_opt) = parse_tree_and_mask(file_path, raw_source);
 
-        let imports = extract_resolved_imports(
+        let imports = extract_resolved_imports_with_fs(
             ws_root,
             rel_path,
             lang,
             &parsed.comment_masked_code,
             &self.report,
             &self.ts_aliases,
+            fs_idx,
         );
         // check_single_caller requires a resolved file or Go package binding.
         if targets.is_some_and(|paths| {
@@ -369,23 +708,7 @@ impl PolyglotGraph {
         }) {
             return None;
         }
-        let is_astro_or_tsx_sfc = lang == BuiltinLang::WebSfc
-            && (file_path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("astro"))
-                || raw_source.to_ascii_lowercase().contains("lang=\"tsx\"")
-                || raw_source.to_ascii_lowercase().contains("lang='tsx'")
-                || raw_source.to_ascii_lowercase().contains("lang=\"jsx\"")
-                || raw_source.to_ascii_lowercase().contains("lang='jsx'"));
-        let ts_lang = if is_astro_or_tsx_sfc {
-            tree_sitter_typescript::LANGUAGE_TSX.into()
-        } else {
-            lang.ts_language()
-        };
-        let mut parser = Parser::new();
-        parser.set_language(&ts_lang).ok()?;
-        let tree = parser.parse(&parsed.effective_code, None)?;
+        let tree = tree_opt?;
 
         let mut exports = HashMap::new();
         let mut local_fns = HashMap::new();
@@ -938,22 +1261,13 @@ fn extract_ast_exports_and_calls(
     }
 }
 
-pub(crate) fn extract_resolved_imports(
-    ws_root: &Path,
-    caller_rel_path: &str,
-    lang: BuiltinLang,
-    code: &str,
-    report: &PolyglotScanReport,
-    ts_aliases: &HashMap<String, TsPathAliases>,
-) -> HashMap<String, ImportBinding> {
-    let mut bindings = HashMap::new();
-
+pub(crate) fn extract_raw_caller_imports(lang: BuiltinLang, code: &str) -> Vec<RawCallerImport> {
+    let mut out = Vec::new();
     match lang {
         BuiltinLang::TypeScript
         | BuiltinLang::Tsx
         | BuiltinLang::JavaScript
         | BuiltinLang::WebSfc => {
-            // Named imports & re-exports: `import [Def,] { a, b as c } from 'spec'` / `export { a } from 'spec'`
             static NAMED_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(
                     r#"(?ms)(?:import|export)\s+(?:type\s+)?(?:[A-Za-z0-9_$]+\s*,\s*)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]"#,
@@ -963,11 +1277,6 @@ pub(crate) fn extract_resolved_imports(
             for cap in NAMED_RE.captures_iter(code) {
                 let items = &cap[1];
                 let spec = &cap[2];
-                let Some(target_path) =
-                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
-                else {
-                    continue;
-                };
                 for part in items.split(',') {
                     let clean = part.trim().trim_start_matches("type ").trim();
                     if clean.is_empty() {
@@ -978,38 +1287,26 @@ pub(crate) fn extract_resolved_imports(
                     } else {
                         (clean, clean)
                     };
-                    bindings.insert(
-                        local.to_string(),
-                        ImportBinding {
-                            target_path: target_path.clone(),
-                            exported_name: orig.to_string(),
-                        },
-                    );
+                    out.push(RawCallerImport::Ts {
+                        local: local.to_string(),
+                        exported: orig.to_string(),
+                        spec: spec.to_string(),
+                    });
                 }
             }
-            // Namespace imports: `import * as ns from 'spec'`
             static NS_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r#"(?m)import\s+\*\s+as\s+([A-Za-z0-9_$]+)\s+from\s+['"]([^'"]+)['"]"#)
                     .unwrap()
             });
             for cap in NS_RE.captures_iter(code) {
-                let local_ns = &cap[1];
-                let spec = &cap[2];
-                if let Some(target_path) =
-                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
-                {
-                    bindings.insert(
-                        local_ns.to_string(),
-                        ImportBinding {
-                            target_path,
-                            exported_name: "*".to_string(),
-                        },
-                    );
-                }
+                out.push(RawCallerImport::Ts {
+                    local: cap[1].to_string(),
+                    exported: "*".to_string(),
+                    spec: cap[2].to_string(),
+                });
             }
         }
         BuiltinLang::Python => {
-            // Multi-line parenthesized imports (`from pkg import (\n a,\n b\n)`) + single-line `from pkg import a, b`
             static PY_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(r"(?ms)^\s*from\s+([A-Za-z0-9_.]+)\s+import\s*\(([^)]*)\)").unwrap()
             });
@@ -1025,14 +1322,7 @@ pub(crate) fn extract_resolved_imports(
                         .map(|c| (c[1].to_string(), c[2].to_string())),
                 )
             {
-                let direct_target = resolve_import_target(
-                    ws_root,
-                    caller_rel_path,
-                    lang,
-                    &spec,
-                    report,
-                    ts_aliases,
-                );
+                let mut items = Vec::new();
                 for part in items_raw.split(',') {
                     let clean = part.trim();
                     if clean.is_empty() || clean == "*" {
@@ -1043,41 +1333,14 @@ pub(crate) fn extract_resolved_imports(
                     } else {
                         (clean, clean)
                     };
-                    // Handle `from . import calc` where `.calc` resolves to `calc.py`!
-                    let sub_spec = if spec.ends_with('.') {
-                        format!("{spec}{orig}")
-                    } else {
-                        format!("{spec}.{orig}")
-                    };
-                    if let Some(sub_mod_path) = resolve_import_target(
-                        ws_root,
-                        caller_rel_path,
-                        lang,
-                        &sub_spec,
-                        report,
-                        ts_aliases,
-                    ) {
-                        bindings.insert(
-                            local.to_string(),
-                            ImportBinding {
-                                target_path: sub_mod_path,
-                                exported_name: "*".to_string(),
-                            },
-                        );
-                    } else if let Some(ref target_path) = direct_target {
-                        bindings.insert(
-                            local.to_string(),
-                            ImportBinding {
-                                target_path: target_path.clone(),
-                                exported_name: orig.to_string(),
-                            },
-                        );
-                    }
+                    items.push((orig.to_string(), local.to_string()));
+                }
+                if !items.is_empty() {
+                    out.push(RawCallerImport::Py { spec, items });
                 }
             }
         }
         BuiltinLang::Rust => {
-            // Grouped `use [pub] path::{a, b as c};` AND single `use [pub] path::sym [as alias];`
             static RS_GROUP_RE: LazyLock<Regex> = LazyLock::new(|| {
                 Regex::new(
                     r"(?ms)^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([A-Za-z0-9_:]+)::\{([^}]+)\}\s*;",
@@ -1097,36 +1360,14 @@ pub(crate) fn extract_resolved_imports(
                     } else {
                         (clean, clean)
                     };
-                    let full_spec = format!("{mod_path}::{orig}");
-                    let resolved = resolve_import_target(
-                        ws_root,
-                        caller_rel_path,
-                        lang,
-                        &full_spec,
-                        report,
-                        ts_aliases,
-                    )
-                    .or_else(|| {
-                        resolve_import_target(
-                            ws_root,
-                            caller_rel_path,
-                            lang,
-                            mod_path,
-                            report,
-                            ts_aliases,
-                        )
+                    let sym = orig.rsplit("::").next().unwrap_or(orig);
+                    let loc = local.rsplit("::").next().unwrap_or(local);
+                    out.push(RawCallerImport::Rs {
+                        local: loc.to_string(),
+                        exported: sym.to_string(),
+                        primary: format!("{mod_path}::{orig}"),
+                        fallback: mod_path.to_string(),
                     });
-                    if let Some(target_path) = resolved {
-                        let sym = orig.rsplit("::").next().unwrap_or(orig);
-                        let loc = local.rsplit("::").next().unwrap_or(local);
-                        bindings.insert(
-                            loc.to_string(),
-                            ImportBinding {
-                                target_path,
-                                exported_name: sym.to_string(),
-                            },
-                        );
-                    }
                 }
             }
             static RS_SINGLE_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1139,33 +1380,12 @@ pub(crate) fn extract_resolved_imports(
                 let full = &cap[1];
                 if let Some((mod_path, sym)) = full.rsplit_once("::") {
                     let local = cap.get(2).map(|m| m.as_str()).unwrap_or(sym);
-                    let resolved = resolve_import_target(
-                        ws_root,
-                        caller_rel_path,
-                        lang,
-                        mod_path,
-                        report,
-                        ts_aliases,
-                    )
-                    .or_else(|| {
-                        resolve_import_target(
-                            ws_root,
-                            caller_rel_path,
-                            lang,
-                            full,
-                            report,
-                            ts_aliases,
-                        )
+                    out.push(RawCallerImport::Rs {
+                        local: local.to_string(),
+                        exported: sym.to_string(),
+                        primary: mod_path.to_string(),
+                        fallback: full.to_string(),
                     });
-                    if let Some(target_path) = resolved {
-                        bindings.insert(
-                            local.to_string(),
-                            ImportBinding {
-                                target_path,
-                                exported_name: sym.to_string(),
-                            },
-                        );
-                    }
                 }
             }
         }
@@ -1179,14 +1399,153 @@ pub(crate) fn extract_resolved_imports(
                     .get(1)
                     .map(|m| m.as_str().to_string())
                     .unwrap_or_else(|| spec.rsplit('/').next().unwrap_or(spec).to_string());
-                if alias == "_" {
-                    continue;
-                }
-                if let Some(target_dir) =
-                    resolve_import_target(ws_root, caller_rel_path, lang, spec, report, ts_aliases)
-                {
-                    bindings.insert(
+                if alias != "_" {
+                    out.push(RawCallerImport::Go {
                         alias,
+                        spec: spec.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn resolve_raw_caller_imports(
+    ws_root: &Path,
+    caller_rel_path: &str,
+    lang: BuiltinLang,
+    raw_imports: &[RawCallerImport],
+    report: &PolyglotScanReport,
+    ts_aliases: &HashMap<String, TsPathAliases>,
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> HashMap<String, ImportBinding> {
+    let mut bindings = HashMap::new();
+    let mut spec_cache: HashMap<&str, Option<String>> = HashMap::new();
+
+    for item in raw_imports {
+        match item {
+            RawCallerImport::Ts {
+                local,
+                exported,
+                spec,
+            } => {
+                let target_opt = if let Some(cached) = spec_cache.get(spec.as_str()) {
+                    cached.clone()
+                } else {
+                    let r = resolve_import_target_with_fs(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        spec,
+                        report,
+                        ts_aliases,
+                        fs_idx,
+                    );
+                    spec_cache.insert(spec.as_str(), r.clone());
+                    r
+                };
+                if let Some(target_path) = target_opt {
+                    bindings.insert(
+                        local.clone(),
+                        ImportBinding {
+                            target_path,
+                            exported_name: exported.clone(),
+                        },
+                    );
+                }
+            }
+            RawCallerImport::Py { spec, items } => {
+                let direct_target = resolve_import_target_with_fs(
+                    ws_root,
+                    caller_rel_path,
+                    lang,
+                    spec,
+                    report,
+                    ts_aliases,
+                    fs_idx,
+                );
+                for (orig, local) in items {
+                    let sub_spec = if spec.ends_with('.') {
+                        format!("{spec}{orig}")
+                    } else {
+                        format!("{spec}.{orig}")
+                    };
+                    if let Some(sub_mod_path) = resolve_import_target_with_fs(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        &sub_spec,
+                        report,
+                        ts_aliases,
+                        fs_idx,
+                    ) {
+                        bindings.insert(
+                            local.clone(),
+                            ImportBinding {
+                                target_path: sub_mod_path,
+                                exported_name: "*".to_string(),
+                            },
+                        );
+                    } else if let Some(ref target_path) = direct_target {
+                        bindings.insert(
+                            local.clone(),
+                            ImportBinding {
+                                target_path: target_path.clone(),
+                                exported_name: orig.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            RawCallerImport::Rs {
+                local,
+                exported,
+                primary,
+                fallback,
+            } => {
+                let resolved = resolve_import_target_with_fs(
+                    ws_root,
+                    caller_rel_path,
+                    lang,
+                    primary,
+                    report,
+                    ts_aliases,
+                    fs_idx,
+                )
+                .or_else(|| {
+                    resolve_import_target_with_fs(
+                        ws_root,
+                        caller_rel_path,
+                        lang,
+                        fallback,
+                        report,
+                        ts_aliases,
+                        fs_idx,
+                    )
+                });
+                if let Some(target_path) = resolved {
+                    bindings.insert(
+                        local.clone(),
+                        ImportBinding {
+                            target_path,
+                            exported_name: exported.clone(),
+                        },
+                    );
+                }
+            }
+            RawCallerImport::Go { alias, spec } => {
+                if let Some(target_dir) = resolve_import_target_with_fs(
+                    ws_root,
+                    caller_rel_path,
+                    lang,
+                    spec,
+                    report,
+                    ts_aliases,
+                    fs_idx,
+                ) {
+                    bindings.insert(
+                        alias.clone(),
                         ImportBinding {
                             target_path: target_dir,
                             exported_name: "*".to_string(),
@@ -1196,8 +1555,28 @@ pub(crate) fn extract_resolved_imports(
             }
         }
     }
-
     bindings
+}
+
+pub(crate) fn extract_resolved_imports_with_fs(
+    ws_root: &Path,
+    caller_rel_path: &str,
+    lang: BuiltinLang,
+    code: &str,
+    report: &PolyglotScanReport,
+    ts_aliases: &HashMap<String, TsPathAliases>,
+    fs_idx: Option<&WorkspaceFsIndex>,
+) -> HashMap<String, ImportBinding> {
+    let raw = extract_raw_caller_imports(lang, code);
+    resolve_raw_caller_imports(
+        ws_root,
+        caller_rel_path,
+        lang,
+        &raw,
+        report,
+        ts_aliases,
+        fs_idx,
+    )
 }
 
 #[cfg(test)]
@@ -1245,5 +1624,152 @@ mod tests {
         }
         assert!(!focused.0.files.contains_key("unrelated.ts"));
         assert_eq!(focused.0.files.len(), 4);
+    }
+
+    #[test]
+    fn edit_caller_graph_simd_prefilter_matches_full_graph_across_polyglot_imports() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = ws.path();
+
+        // 1. TS with exact alias, wildcard alias, barrel index.ts, relative `..`, and 50 noise files
+        fs::create_dir_all(root.join("apps/web/src/lib/barrel/sub")).unwrap();
+        fs::create_dir_all(root.join("apps/web/src/noise")).unwrap();
+        fs::write(
+            root.join("apps/web/package.json"),
+            r#"{"name":"@acme/web"}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("apps/web/tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./src/*"],"@exact":["./src/lib/secret_core.ts"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("apps/web/src/lib/secret_core.ts"),
+            "export function runCore(a: number, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("apps/web/src/lib/barrel/index.ts"),
+            "export function runBarrel(a: number, b: number) { return a + b; }\n",
+        )
+        .unwrap();
+        // Caller via exact alias `@exact` (does NOT contain `secret_core` in its text!)
+        fs::write(
+            root.join("apps/web/src/caller_exact.ts"),
+            "import { runCore } from '@exact';\nexport const x = runCore(1);\n",
+        )
+        .unwrap();
+        // Caller via wildcard alias `@/lib/barrel` (names parent dir `barrel`, not `index`)
+        fs::write(
+            root.join("apps/web/src/caller_barrel_alias.ts"),
+            "import { runBarrel } from '@/lib/barrel';\nexport const y = runBarrel(1);\n",
+        )
+        .unwrap();
+        // Caller inside barrel subdir via `..` (names neither `barrel` nor `index` in text!)
+        fs::write(
+            root.join("apps/web/src/lib/barrel/sub/caller_dotdot.ts"),
+            "import { runBarrel } from '..';\nexport const z = runBarrel(1);\n",
+        )
+        .unwrap();
+        for i in 0..50 {
+            fs::write(
+                root.join(format!("apps/web/src/noise/n_{i}.ts")),
+                "export function noop(x: number) { return x; }\n",
+            )
+            .unwrap();
+        }
+
+        // 2. Python relative import + Go package import + Rust cross-crate & `super::` import
+        fs::create_dir_all(root.join("py/pkg")).unwrap();
+        fs::write(root.join("py/pyproject.toml"), "[project]\nname='p'\n").unwrap();
+        fs::write(
+            root.join("py/pkg/math_op.py"),
+            "def mul(a, b, c):\n    return a * b * c\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("py/pkg/use_op.py"),
+            "from .math_op import mul\nv = mul(1, 2)\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("go_svc/calc")).unwrap();
+        fs::write(root.join("go_svc/go.mod"), "module example.com/gosvc\n").unwrap();
+        fs::write(
+            root.join("go_svc/calc/op.go"),
+            "package calc\nfunc Div(a int, b int) int { return a / b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("go_svc/cmd.go"),
+            "package main\nimport \"example.com/gosvc/calc\"\nfunc main() { calc.Div(1) }\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(root.join("crates/core/src/engine")).unwrap();
+        fs::write(
+            root.join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core/src/lib.rs"),
+            "pub mod engine;\npub fn boot(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core/src/engine.rs"),
+            "pub mod child;\npub fn step(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("crates/core/src/engine/child.rs"),
+            "use super::step;\npub fn run() -> i32 { step(1) }\n",
+        )
+        .unwrap();
+
+        let targets = [
+            (
+                "apps/web/src/lib/secret_core.ts",
+                "export function runCore(a: number) { return a; }\n",
+            ),
+            (
+                "apps/web/src/lib/barrel/index.ts",
+                "export function runBarrel(a: number) { return a; }\n",
+            ),
+            ("py/pkg/math_op.py", "def mul(a, b):\n    return a * b\n"),
+            (
+                "go_svc/calc/op.go",
+                "package calc\nfunc Div(a int) int { return a }\n",
+            ),
+            (
+                "crates/core/src/engine.rs",
+                "pub mod child;\npub fn step(a: i32) -> i32 { a }\n",
+            ),
+        ];
+
+        let mut full = PolyglotGraph::new(root);
+        full.ensure_indexed(root);
+
+        for (rel, old_src) in targets {
+            let cur_src = fs::read_to_string(root.join(rel)).unwrap();
+            let expected = full.update_file_and_check_callers(root, rel, &cur_src, Some(old_src));
+            assert!(!expected.is_empty(), "expected caller breaks for {rel}");
+            let mut single_focused = EditCallerGraph::new(root, [rel]);
+            let actual = single_focused.check(root, rel, &cur_src, Some(old_src));
+            assert_eq!(
+                serde_json::to_value(&actual).unwrap(),
+                serde_json::to_value(&expected).unwrap(),
+                "SIMD prefilter mismatch for {rel}"
+            );
+            assert!(
+                !single_focused
+                    .0
+                    .files
+                    .contains_key("apps/web/src/noise/n_0.ts"),
+                "noise files must be filtered out for {rel}"
+            );
+        }
     }
 }

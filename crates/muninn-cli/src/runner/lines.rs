@@ -11,8 +11,9 @@ pub(super) struct Lines {
     breaks: usize,
     open: bool,
     invalid: bool,
-    // A UTF-8 character can span two reads. Keep at most three bytes between reads.
-    partial: Vec<u8>,
+    // A UTF-8 character can span two reads. Keep at most three bytes between reads on stack.
+    partial: [u8; 7],
+    partial_len: u8,
 }
 
 impl Lines {
@@ -26,25 +27,53 @@ impl Lines {
         }
         self.breaks += memchr_iter(b'\n', bytes).count();
         self.open = !bytes.ends_with(b"\n");
-        let mut joined;
-        let block = if self.partial.is_empty() {
-            bytes
-        } else {
-            joined = std::mem::take(&mut self.partial);
-            joined.extend_from_slice(bytes);
-            &joined
-        };
-        if let Err(e) = std::str::from_utf8(block) {
-            if e.error_len().is_some() {
-                self.invalid = true;
-            } else {
-                self.partial.extend_from_slice(&block[e.valid_up_to()..]);
+
+        let mut rest = bytes;
+        let plen = self.partial_len as usize;
+        if plen > 0 {
+            let take = rest.len().min(4);
+            self.partial[plen..plen + take].copy_from_slice(&rest[..take]);
+            let total = plen + take;
+            match std::str::from_utf8(&self.partial[..total]) {
+                Ok(_) => {
+                    self.partial_len = 0;
+                    rest = &rest[take..];
+                }
+                Err(e) if e.error_len().is_some() => {
+                    self.invalid = true;
+                    return;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid == 0 {
+                        self.partial_len = total as u8;
+                        return;
+                    }
+                    let Some(consumed_from_rest) = valid.checked_sub(plen) else {
+                        self.invalid = true;
+                        return;
+                    };
+                    self.partial_len = 0;
+                    rest = &rest[consumed_from_rest..];
+                }
+            }
+        }
+
+        if !rest.is_empty() {
+            if let Err(e) = std::str::from_utf8(rest) {
+                if e.error_len().is_some() {
+                    self.invalid = true;
+                } else {
+                    let tail = &rest[e.valid_up_to()..];
+                    self.partial[..tail.len()].copy_from_slice(tail);
+                    self.partial_len = tail.len() as u8;
+                }
             }
         }
     }
 
     pub(super) fn finish(self) -> Option<usize> {
-        (!self.invalid && self.partial.is_empty()).then_some(self.breaks + usize::from(self.open))
+        (!self.invalid && self.partial_len == 0).then_some(self.breaks + usize::from(self.open))
     }
 }
 

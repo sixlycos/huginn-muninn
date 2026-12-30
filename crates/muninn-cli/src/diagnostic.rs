@@ -5,6 +5,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 mod assertions;
+mod python;
 mod suites;
 
 const MAX_LINE: usize = 2048;
@@ -33,6 +34,8 @@ pub(crate) struct Report {
     errors: usize,
     headline: Option<String>,
     failed_test: Option<String>,
+    pending_go_location: bool,
+    python: python::Failures,
     rust_panicked: bool,
     rust_location: bool,
     assertion: assertions::Assertion,
@@ -41,6 +44,16 @@ pub(crate) struct Report {
 }
 
 impl Scan {
+    /// Keep aggregate suite counts, but never pair a header from stdout with
+    /// a footer or source location from stderr in a structured hook response.
+    #[cfg(test)]
+    pub fn push_stream(&mut self, stream: &[u8]) {
+        self.push(stream);
+        self.push(b"\n");
+        self.report.python = python::Failures::default();
+        self.report.pending_go_location = false;
+    }
+
     pub fn push(&mut self, bytes: &[u8]) {
         let mut start = 0;
         for end in memchr::memchr2_iter(b'\n', b'\r', bytes) {
@@ -95,9 +108,10 @@ impl Scan {
 impl Report {
     fn inspect(&mut self, bytes: &[u8], oversized: bool) {
         let bytes = &bytes[..bytes.len().min(MAX_LINE)];
+        let has_esc = memchr::memchr(0x1b, bytes).is_some();
         let line = String::from_utf8_lossy(bytes);
         static ANSI: OnceLock<Regex> = OnceLock::new();
-        let normalized = if line.contains('\x1b') {
+        let normalized = if has_esc {
             ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-9;:]*m").unwrap())
                 .replace_all(&line, "")
         } else {
@@ -110,6 +124,10 @@ impl Report {
         self.rust_panicked |= assertions::is_panic(normalized);
         self.assertion.inspect(exact, normalized);
 
+        if self.failed_test.is_none() && (oversized || !normalized.is_empty()) {
+            // An unrecognizable line breaks an adjacent pair of footer lines.
+            self.failed_test = self.python.inspect(if oversized { "" } else { normalized });
+        }
         if bytes.is_empty()
             || oversized
             || bytes.starts_with(b"    Checking ")
@@ -188,6 +206,7 @@ impl Report {
                         name.push_str(&site.replace('\\', "/"));
                         self.rust_location = true;
                     }
+                    self.pending_go_location = false;
                     self.failed_test = Some(name);
                 }
             }
@@ -217,21 +236,19 @@ impl Report {
     }
 
     fn test_failure(&mut self, line: &str) {
-        if self.has_assertion() && self.failed_test.is_some() {
-            return;
-        }
         if let Some(test) = self.failed_test.as_mut() {
+            if !self.pending_go_location || self.assertion.seen() {
+                return;
+            }
             let Some((path, tail)) = line.split_once("_test.go:") else {
                 return;
             };
             let Some((n, _)) = tail.split_once(':') else {
                 return;
             };
-            if !test.contains(".go:")
-                && !path.contains(char::is_whitespace)
-                && n.parse::<u32>().is_ok()
-            {
+            if !path.contains(char::is_whitespace) && n.parse::<u32>().is_ok() {
                 test.push_str(&format!(" {path}_test.go:{n}"));
+                self.pending_go_location = false;
             }
             return;
         }
@@ -252,35 +269,17 @@ impl Report {
                     .map(str::trim)
                     .filter(|s| s.contains(".test.") || s.contains(".spec."))
             });
-        self.failed_test = name.map(|s| format!("FAIL {s}"));
+        if let Some(name) = name {
+            self.pending_go_location = line.starts_with("--- FAIL: ");
+            self.failed_test = Some(format!("FAIL {name}"));
+        }
     }
 
+    #[cfg(test)]
     pub fn single_issue(&self) -> Option<&Issue> {
         self.issue
             .as_ref()
             .filter(|i| self.errors == 1 && i.line > 0 && i.column > 0 && !i.path.is_empty())
-    }
-
-    // A shortened shell report can identify a file, but never proves a particular edit.
-    pub fn file_only(&self, body: &str) -> Option<Issue> {
-        let issue = self.issue.as_ref()?;
-        if self.errors != 1 || !issue.path.is_empty() || !issue.code.starts_with('E') {
-            return None;
-        }
-        static PATH: OnceLock<Regex> = OnceLock::new();
-        let path = PATH.get_or_init(|| Regex::new(r"(?m)(?:^|\s)([\w./\\-]+\.rs)\b").unwrap());
-        let mut mentions = path.captures_iter(body);
-        let file = mentions.next()?.get(1)?.as_str();
-        if mentions.next().is_some() || !self.headline.as_deref()?.contains(file) {
-            return None;
-        }
-        Some(Issue {
-            code: issue.code.clone(),
-            path: file.replace('\\', "/"),
-            line: 0,
-            column: 0,
-            types: None,
-        })
     }
 
     pub fn error_count(&self) -> usize {
@@ -360,7 +359,7 @@ impl Report {
 
 // Include only public primitive and standard library type names in transferable evidence.
 // Distinguish a prompt without a signature from one containing private or ambiguous types.
-pub(crate) fn mismatch(line: &str) -> Result<Option<String>, ()> {
+fn mismatch(line: &str) -> Result<Option<String>, ()> {
     if !line.contains("expected ") && !line.contains("not assignable to type") {
         return Ok(None);
     }
@@ -388,7 +387,7 @@ pub(crate) fn mismatch(line: &str) -> Result<Option<String>, ()> {
     known_types(&pair).then_some(Some(pair)).ok_or(())
 }
 
-pub(crate) fn known_types(pair: &str) -> bool {
+fn known_types(pair: &str) -> bool {
     let known = |name: &str| {
         matches!(
             name,
@@ -429,6 +428,95 @@ mod tests {
         let mut scan = Scan::default();
         scan.push(body.as_bytes());
         scan.finish()
+    }
+
+    #[test]
+    fn python_failures_survive_streaming_without_echoing_traceback_values() {
+        let sep = "=".repeat(70);
+        let unittest = format!(
+            "{sep}\r\nERROR: test_save (db.Writer) (value='private')\r\n\
+             private traceback\r\n{sep}\r\nFAIL: test_load (db.Reader)\r\n\
+             Ran 7 tests in 0.321s\r\n\r\nFAILED (failures=1, errors=1, skipped=2)"
+        );
+        let sympy = "____ calc/tests/a.py:test_sums ____\nprivate traceback\n\
+                     \x1b[31mtests finished: 1 passed, 1 exceptions, 2 expected to fail, \x1b[0m\n\
+                     in 1.23 seconds";
+        for (body, expected) in [
+            (
+                &*unittest,
+                "FAIL test_save (db.Writer)\nFAIL test_load (db.Reader)",
+            ),
+            (sympy, "FAIL test_sums (calc/tests/a.py)"),
+        ] {
+            for size in [1, 17, body.len()] {
+                let mut scan = Scan::default();
+                for chunk in body.as_bytes().chunks(size) {
+                    scan.push(chunk);
+                }
+                let report = scan.finish();
+                assert!(report.contradicts_success());
+                assert_eq!(report.highlight().as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn python_does_not_promote_examples_skips_or_incomplete_reports() {
+        let trace = "____ tests/calc.py:test_sum ____\n";
+        for body in [
+            "FAIL: test_sum (calc.Suite)\nFAILED (failures=1)",
+            "Ran 1 test in 0.01s\nOK\nFAILED (errors=1)",
+            "Ran 1 test in 0.01s\nFAILED (failures=0, expected failures=1)",
+            "Ran 1 test in 0.01s\nFAILED (errors=1, nonsense=2)",
+            "Ran 1 test in 0.01s\nother output\nFAILED (errors=1)",
+            &format!(
+                "Ran 1 test in 0.01s\n{}\nFAILED (errors=1)",
+                "x".repeat(MAX_LINE + 1)
+            ),
+            "=== tests finished: 1 failed, in 0.32 seconds ===",
+            &format!("{trace}tests finished: 1 passed, 1 expected to fail, in 0.1 seconds"),
+            &format!("{trace}tests finished: 1 failed,\nnot a duration"),
+            &format!("{trace}tests finished: 0 failed, 2 skipped, in 0.1 seconds"),
+            "___ ../file.py:test_x ___\ntests finished: 1 failed, in 0.1 seconds",
+        ] {
+            assert!(!read(body).contradicts_success(), "{body}");
+        }
+    }
+
+    #[test]
+    fn structured_streams_cannot_complete_each_others_python_verdict() {
+        for (header, footer) in [
+            ("Ran 1 test in 0.01s", "FAILED (errors=1)"),
+            (
+                "___ a.py:test_a ___",
+                "tests finished: 1 failed, in 0.01 seconds",
+            ),
+        ] {
+            let mut split = Scan::default();
+            split.push_stream(header.as_bytes());
+            split.push_stream(footer.as_bytes());
+            assert!(!split.finish().contradicts_success());
+            let mut together = Scan::default();
+            together.push_stream(format!("{header}\n{footer}").as_bytes());
+            together.push_stream(b"unrelated");
+            assert!(together.finish().contradicts_success());
+        }
+    }
+
+    #[test]
+    fn python_scopes_and_bounds_reported_names() {
+        let sep = "=".repeat(70);
+        let body = format!(
+            "{sep}\nFAIL: test_example (demo.Sample)\nRan 1 test in 0.3s\nOK\n\
+             Ran 0 tests in 0.0s\nFAILED (errors=1)\nprivate_test.go:17: detail"
+        );
+        assert_eq!(read(&body).highlight().as_deref(), Some("FAIL unittest"));
+        let body = "___ a.py:test_one ___\n___ a.py:test_two ___\n___ a.py:test_three ___\n\
+                    ___ a.py:test_four ___\n=== tests finished: 4 failed, in 0.03 seconds ===";
+        assert_eq!(
+            read(body).highlight().as_deref(),
+            Some("FAIL test_one (a.py)\nFAIL test_two (a.py)\nFAIL test_four (a.py)")
+        );
     }
 
     #[test]

@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
 use std::env;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +22,7 @@ use muninn_rules::contract::{
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_KERNEL_IDLE_MS: u64 = 600_000; // 10 minutes -> auto-exits to 0 MB resident RAM
+static KERNEL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelEndpoint {
@@ -98,52 +99,29 @@ fn state_lock_path(git_dir: &Path) -> PathBuf {
     git_dir.join("muninn").join("state.lock")
 }
 
-pub struct KernelLockGuard(PathBuf);
+pub struct KernelLockGuard(#[allow(dead_code)] File);
 
-impl Drop for KernelLockGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
-fn acquire_file_lock(lock_path: PathBuf, wait_ms: u64, stale_secs: u64) -> Option<KernelLockGuard> {
+fn acquire_file_lock(lock_path: PathBuf) -> Option<KernelLockGuard> {
     if let Some(parent) = lock_path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let start = Instant::now();
-    loop {
-        if fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&lock_path)
-            .is_ok()
-        {
-            return Some(KernelLockGuard(lock_path));
-        }
-        if let Ok(meta) = fs::metadata(&lock_path) {
-            if let Ok(modified) = meta.modified() {
-                if modified
-                    .elapsed()
-                    .is_ok_and(|d| d > Duration::from_secs(stale_secs))
-                {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
-            }
-        }
-        if start.elapsed() >= Duration::from_millis(wait_ms) {
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(KernelLockGuard(file))
 }
 
-fn acquire_kernel_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> {
-    acquire_file_lock(kernel_lock_path(git_dir), wait_ms, 15)
+fn acquire_kernel_lock(git_dir: &Path) -> Option<KernelLockGuard> {
+    acquire_file_lock(kernel_lock_path(git_dir))
 }
 
-pub fn acquire_state_lock(git_dir: &Path, wait_ms: u64) -> Option<KernelLockGuard> {
-    acquire_file_lock(state_lock_path(git_dir), wait_ms, 30)
+pub fn acquire_state_lock(git_dir: &Path, _wait_ms: u64) -> Option<KernelLockGuard> {
+    acquire_file_lock(state_lock_path(git_dir))
 }
 
 fn canon_ws_string(ws_root: &Path) -> String {
@@ -164,7 +142,8 @@ fn write_endpoint_private(git_dir: &Path, ep: &KernelEndpoint) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let seq = KERNEL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(ep)?;
 
     #[cfg(unix)]
@@ -183,15 +162,15 @@ fn write_endpoint_private(git_dir: &Path, ep: &KernelEndpoint) -> Result<()> {
         fs::write(&tmp, &bytes)?;
     }
 
-    if fs::rename(&tmp, &path).is_err() {
-        let _ = fs::remove_file(&path);
-        fs::rename(&tmp, &path)?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
     Ok(())
 }
 
 fn remove_endpoint_if_token_matches(git_dir: &Path, token: &str) {
-    let _guard = acquire_kernel_lock(git_dir, 200);
+    let _guard = acquire_kernel_lock(git_dir);
     if let Ok(bytes) = fs::read(kernel_state_path(git_dir)) {
         if let Ok(ep) = serde_json::from_slice::<KernelEndpoint>(&bytes) {
             if ep.token == token {
@@ -204,7 +183,7 @@ fn remove_endpoint_if_token_matches(git_dir: &Path, token: &str) {
 fn generate_ephemeral_token(ws_root: &Path) -> String {
     let mut hasher = blake3::Hasher::new();
     // Mix 32 bytes from OS CSPRNG (`/dev/urandom` on Unix)
-    if let Ok(mut urandom) = fs::File::open("/dev/urandom") {
+    if let Ok(mut urandom) = File::open("/dev/urandom") {
         let mut entropy = [0u8; 32];
         if urandom.read_exact(&mut entropy).is_ok() {
             hasher.update(&entropy);
@@ -212,16 +191,35 @@ fn generate_ephemeral_token(ws_root: &Path) -> String {
     }
     hasher.update(&std::process::id().to_le_bytes());
     hasher.update(&Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
+    hasher.update(&KERNEL_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
     hasher.update(ws_root.to_string_lossy().as_bytes());
-    if let Ok(tmp) = tempfile::NamedTempFile::new() {
-        hasher.update(tmp.path().to_string_lossy().as_bytes());
-    }
     hasher.finalize().to_hex().to_string()
 }
 
-fn send_rpc(ep: &KernelEndpoint, op: KernelOp, timeout: Duration) -> Option<KernelResponse> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RpcError {
+    Unreachable,
+    IoOrProtocol,
+}
+
+fn send_rpc(
+    ep: &KernelEndpoint,
+    op: KernelOp,
+    timeout: Duration,
+) -> std::result::Result<KernelResponse, RpcError> {
     let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(60)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(60)).map_err(|e| {
+        if matches!(
+            e.kind(),
+            io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::InvalidInput
+        ) {
+            RpcError::Unreachable
+        } else {
+            RpcError::IoOrProtocol
+        }
+    })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
@@ -230,18 +228,22 @@ fn send_rpc(ep: &KernelEndpoint, op: KernelOp, timeout: Duration) -> Option<Kern
         token: ep.token.clone(),
         op,
     };
-    let mut line = serde_json::to_vec(&req).ok()?;
+    let mut line = serde_json::to_vec(&req).map_err(|_| RpcError::IoOrProtocol)?;
     line.push(b'\n');
-    stream.write_all(&line).ok()?;
-    stream.flush().ok()?;
+    stream
+        .write_all(&line)
+        .map_err(|_| RpcError::IoOrProtocol)?;
+    stream.flush().map_err(|_| RpcError::IoOrProtocol)?;
 
     let mut reader = BufReader::new(stream);
     let mut resp_line = String::new();
-    reader.read_line(&mut resp_line).ok()?;
+    reader
+        .read_line(&mut resp_line)
+        .map_err(|_| RpcError::IoOrProtocol)?;
     if resp_line.trim().is_empty() {
-        return None;
+        return Err(RpcError::IoOrProtocol);
     }
-    serde_json::from_str(resp_line.trim()).ok()
+    serde_json::from_str(resp_line.trim()).map_err(|_| RpcError::IoOrProtocol)
 }
 
 pub fn configured_idle_ms() -> u64 {
@@ -296,44 +298,28 @@ pub fn query_or_spawn_kernel(
     let expected_ws = canon_ws_string(ws_root);
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
         if ep.matches_current_binary() {
-            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
-                return Some(resp);
-            }
-            // If TCP port is still open (just busy serving another request), do NOT spawn a duplicate kernel!
-            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
-            if !matches!(
-                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
-                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
-            ) {
-                return None;
+            match send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
+                Ok(resp) => return Some(resp),
+                Err(RpcError::Unreachable) => {}
+                // TCP port is open (busy serving another request): do NOT spawn a duplicate kernel!
+                Err(RpcError::IoOrProtocol) => return None,
             }
         }
     }
 
     // Serialize cold-start spawning with `kernel.lock` so concurrent batches never spawn duplicate kernels!
-    let _lock = acquire_kernel_lock(&repo.git_dir, 500)?;
+    let _lock = acquire_kernel_lock(&repo.git_dir)?;
     if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
         if ep.matches_current_binary() {
-            if let Some(resp) = send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
-                return Some(resp);
+            match send_rpc(&ep, op.clone(), Duration::from_millis(6_000)) {
+                Ok(resp) => return Some(resp),
+                Err(RpcError::Unreachable) => {}
+                Err(RpcError::IoOrProtocol) => return None,
             }
-            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
-            if !matches!(
-                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
-                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
-            ) {
-                return None;
-            }
-        } else if !matches!(
-            send_rpc(&ep, KernelOp::Stop, Duration::from_millis(500)),
-            Some(KernelResponse::Stopped)
-        ) {
-            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
-            if !matches!(
-                TcpStream::connect_timeout(&addr, Duration::from_millis(60)),
-                Err(ref e) if e.kind() == io::ErrorKind::ConnectionRefused
-            ) {
-                return None;
+        } else {
+            match send_rpc(&ep, KernelOp::Stop, Duration::from_millis(500)) {
+                Ok(KernelResponse::Stopped) | Err(RpcError::Unreachable) => {}
+                Ok(_) | Err(RpcError::IoOrProtocol) => return None,
             }
         }
     }
@@ -356,10 +342,7 @@ pub fn query_or_spawn_kernel(
     while wait_start.elapsed() < Duration::from_millis(800) {
         if let Some(ep) = read_endpoint_for_ws(&repo.git_dir, &expected_ws) {
             if ep.matches_current_binary() {
-                if let Some(resp) = send_rpc(&ep, op, Duration::from_millis(15_000)) {
-                    return Some(resp);
-                }
-                return None;
+                return send_rpc(&ep, op, Duration::from_millis(15_000)).ok();
             }
         }
         thread::sleep(Duration::from_millis(10));
@@ -373,18 +356,14 @@ pub fn inspect_kernel_status(ws_root: &Path, repo: Option<&GitRepoPaths>) -> Ker
         if let Some(ep) = read_endpoint_for_ws(&r.git_dir, &expected_ws)
             .filter(KernelEndpoint::matches_current_binary)
         {
-            if let Some(KernelResponse::Pong(info)) =
-                send_rpc(&ep, KernelOp::Ping, Duration::from_millis(1500))
-            {
-                return info;
-            }
-            // Only remove `kernel.json` if the TCP listening port actively refused connection (dead process),
-            // never on a transient busy read timeout!
-            let addr = SocketAddr::from(([127, 0, 0, 1], ep.port));
-            if let Err(err) = TcpStream::connect_timeout(&addr, Duration::from_millis(60)) {
-                if err.kind() == io::ErrorKind::ConnectionRefused {
+            match send_rpc(&ep, KernelOp::Ping, Duration::from_millis(1500)) {
+                Ok(KernelResponse::Pong(info)) => return info,
+                // Only remove `kernel.json` if the TCP listening port actively refused connection (dead process),
+                // never on a transient busy read timeout!
+                Err(RpcError::Unreachable) => {
                     remove_endpoint_if_token_matches(&r.git_dir, &ep.token);
                 }
+                Ok(_) | Err(RpcError::IoOrProtocol) => {}
             }
         }
     }
@@ -409,7 +388,7 @@ pub fn stop_kernel(ws_root: &Path, repo: Option<&GitRepoPaths>) -> bool {
     };
     let stopped = matches!(
         send_rpc(&ep, KernelOp::Stop, Duration::from_millis(500)),
-        Some(KernelResponse::Stopped)
+        Ok(KernelResponse::Stopped)
     );
     remove_endpoint_if_token_matches(&r.git_dir, &ep.token);
     stopped
@@ -443,59 +422,56 @@ pub fn compute_slice_in_memory(
         })
         .unwrap_or_default();
 
-    // Preliminary slice pass to identify focal files, then attach exact twins & antibodies!
-    let prelim = graph.build_slice(ws_root, target, dirty_files, budget, &[], &[]);
-    let mut focal_set = std::collections::BTreeSet::new();
-    for f in &prelim.focal {
-        focal_set.insert(f.file.clone());
-    }
-    if target.is_none() {
-        for df in dirty_files.iter().take(5) {
-            let norm = df.replace('\\', "/");
-            let clean = norm.strip_prefix("./").unwrap_or(&norm).to_string();
-            if !clean.is_empty() {
-                focal_set.insert(clean);
-            }
+    // Single-pass slice: attach exact twins & antibodies lazily from Layer 1 focal snippets!
+    let mut rep = graph.build_slice_with_context(ws_root, target, dirty_files, budget, |focal| {
+        let mut focal_set = std::collections::BTreeSet::new();
+        for f in focal {
+            focal_set.insert(f.file.clone());
         }
-    }
-    let focal_files: Vec<String> = focal_set.into_iter().collect();
-
-    let mut co_notes = Vec::new();
-    if let Some(r) = repo {
-        for ff in &focal_files {
-            for np in naming_mapped_partners(r, ff) {
-                if ws_root.join(&np).is_file() {
-                    let kind_label = if np.contains("test") || np.contains("spec") {
-                        "test partner by naming convention"
-                    } else {
-                        "source partner by naming convention"
-                    };
-                    co_notes.push((np, kind_label.to_string()));
+        if target.is_none() {
+            for df in dirty_files.iter().take(5) {
+                let norm = df.replace('\\', "/");
+                let clean = norm.strip_prefix("./").unwrap_or(&norm).to_string();
+                if !clean.is_empty() {
+                    focal_set.insert(clean);
                 }
             }
         }
-    }
-    if let Some(cc) = cochange {
-        for ff in &focal_files {
-            if let Some(partners) = cc.partners.get(ff) {
-                for p in partners {
-                    if ws_root.join(p).is_file() {
-                        let count = cc.together(ff, p);
-                        co_notes.push((p.clone(), format!("co-changed in {count} recent commits")));
-                        if co_notes.len() >= 12 {
-                            break;
+        let focal_files: Vec<String> = focal_set.into_iter().collect();
+
+        let mut co_notes = Vec::new();
+        if let Some(r) = repo {
+            for ff in &focal_files {
+                for np in naming_mapped_partners(r, ff) {
+                    if ws_root.join(&np).is_file() {
+                        let kind_label = if np.contains("test") || np.contains("spec") {
+                            "test partner by naming convention"
+                        } else {
+                            "source partner by naming convention"
+                        };
+                        co_notes.push((np, kind_label.to_string()));
+                    }
+                }
+            }
+        }
+        if let Some(cc) = cochange {
+            for ff in &focal_files {
+                if let Some(partners) = cc.partners.get(ff) {
+                    for p in partners {
+                        if ws_root.join(p).is_file() {
+                            let count = cc.together(ff, p);
+                            co_notes
+                                .push((p.clone(), format!("co-changed in {count} recent commits")));
+                            if co_notes.len() >= 12 {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-    }
-    let (twins, antibodies) = slice_context_for_files(&focal_files, &co_notes, &shared, &private);
-    let mut rep = if twins.is_empty() && antibodies.is_empty() {
-        prelim
-    } else {
-        graph.build_slice(ws_root, target, dirty_files, budget, &twins, &antibodies)
-    };
+        slice_context_for_files(&focal_files, &co_notes, &shared, &private)
+    });
     for f in &mut rep.focal {
         f.code = redact_secrets(&f.code);
     }
@@ -672,4 +648,64 @@ pub fn serve_forever_until_idle(ws_root: &Path, git_dir: &Path, idle_ms: u64) ->
 
     remove_endpoint_if_token_matches(git_dir, &token);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ephemeral_tokens_are_distinct_64_hex_digests_and_locks_release_cleanly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let t1 = generate_ephemeral_token(dir.path());
+        let t2 = generate_ephemeral_token(dir.path());
+        assert_eq!(t1.len(), 64);
+        assert_ne!(t1, t2);
+
+        {
+            let _g = acquire_state_lock(dir.path(), 500).expect("first lock");
+        }
+        let _g2 = acquire_state_lock(dir.path(), 500).expect("re-acquired after drop");
+    }
+
+    #[test]
+    fn send_rpc_distinguishes_unreachable_closed_port_from_open_busy_socket() {
+        // Bind then drop a listener to obtain a closed loopback port -> `RpcError::Unreachable`
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let dead_ep = KernelEndpoint {
+            pid: 1,
+            port: closed_port,
+            token: "tok".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            causal_rules_version: CAUSAL_RULES_VERSION.to_string(),
+            ws_root_canon: "/tmp".to_string(),
+            started_ms: 0,
+            idle_timeout_ms: 1000,
+        };
+        assert_eq!(
+            send_rpc(&dead_ep, KernelOp::Ping, Duration::from_millis(50)).err(),
+            Some(RpcError::Unreachable)
+        );
+
+        // Keep a listener open that accepts and closes without replying -> `RpcError::IoOrProtocol`
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            if let Ok((stream, _)) = live.accept() {
+                drop(stream);
+            }
+        });
+        let busy_ep = KernelEndpoint {
+            port: live_port,
+            ..dead_ep
+        };
+        assert_eq!(
+            send_rpc(&busy_ep, KernelOp::Ping, Duration::from_millis(200)).err(),
+            Some(RpcError::IoOrProtocol)
+        );
+        handle.join().unwrap();
+    }
 }

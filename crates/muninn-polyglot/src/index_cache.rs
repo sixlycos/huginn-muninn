@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::autosense::scan_workspace_topology;
 use crate::graph::{FileIndex, PolyglotGraph};
-use crate::languages::BuiltinLang;
-use crate::resolver::{load_tsconfig_aliases, TsPathAliases};
+use crate::languages::{is_ignored_workspace_dir, BuiltinLang};
+use crate::resolver::{load_tsconfig_aliases, TsPathAliases, WorkspaceFsIndex};
 
 /// 8-byte file magic identifying a Muninn incremental index cache.
 pub const INDEX_MAGIC: [u8; 8] = *b"MUNIDX01";
@@ -172,58 +172,49 @@ fn remove_reverse_edges(
     }
 }
 
-fn walk_all_source_files(base: &Path, cur: &Path, out: &mut Vec<(String, PathBuf, u64, u64)>) {
+fn walk_all_source_files(
+    base: &Path,
+    cur: &Path,
+    out: &mut Vec<(String, PathBuf, u64, u64)>,
+    all_files: &mut Vec<String>,
+    dirs_set: &mut HashSet<String>,
+    has_symlinks: &mut bool,
+) {
     let Ok(rd) = fs::read_dir(cur) else {
         return;
     };
     for entry in rd.flatten() {
         let name = entry.file_name();
         let ns = name.to_string_lossy();
-        if matches!(
-            ns.as_ref(),
-            ".git"
-                | "node_modules"
-                | "target"
-                | "dist"
-                | "build"
-                | ".next"
-                | ".nuxt"
-                | ".svelte-kit"
-                | ".turbo"
-                | ".wrangler"
-                | ".cloudflare"
-                | ".vercel"
-                | ".netlify"
-                | ".output"
-                | ".cache"
-                | ".pytest_cache"
-                | ".venv"
-                | "venv"
-                | "vendor"
-                | "__pycache__"
-                | ".cm"
-                | ".muninn"
-                | ".raven"
-                | ".orca"
-        ) {
+        if is_ignored_workspace_dir(&ns) {
             continue;
         }
         let p = entry.path();
         let Ok(ft) = entry.file_type() else {
             continue;
         };
+        if ft.is_symlink() {
+            *has_symlinks = true;
+            continue;
+        }
         if ft.is_dir() {
-            walk_all_source_files(base, &p, out);
-        } else if ft.is_file() && BuiltinLang::from_path(&p).is_some() {
-            if let Ok(meta) = entry.metadata() {
-                let (mtime, size) = file_mtime_and_size(&meta);
-                if size <= 2 * 1024 * 1024 {
-                    let rel = p
-                        .strip_prefix(base)
-                        .unwrap_or(&p)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    out.push((rel, p, mtime, size));
+            if let Ok(rel) = p.strip_prefix(base) {
+                dirs_set.insert(rel.to_string_lossy().replace('\\', "/"));
+            }
+            walk_all_source_files(base, &p, out, all_files, dirs_set, has_symlinks);
+        } else if ft.is_file() {
+            let rel = p
+                .strip_prefix(base)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            all_files.push(rel.clone());
+            if BuiltinLang::from_path(&p).is_some() {
+                if let Ok(meta) = entry.metadata() {
+                    let (mtime, size) = file_mtime_and_size(&meta);
+                    if size <= 2 * 1024 * 1024 {
+                        out.push((rel, p, mtime, size));
+                    }
                 }
             }
         }
@@ -243,7 +234,19 @@ pub fn build_or_refresh_full_index(ws_root: &Path, git_dir: &Path) -> Result<Per
     };
 
     let mut disk_files = Vec::new();
-    walk_all_source_files(ws_root, ws_root, &mut disk_files);
+    let mut all_files = Vec::new();
+    let mut dirs_set = HashSet::new();
+    dirs_set.insert(String::new());
+    let mut has_symlinks = false;
+    walk_all_source_files(
+        ws_root,
+        ws_root,
+        &mut disk_files,
+        &mut all_files,
+        &mut dirs_set,
+        &mut has_symlinks,
+    );
+    let fs_idx = WorkspaceFsIndex::from_parts(ws_root, all_files, dirs_set, has_symlinks);
 
     let report = scan_workspace_topology(ws_root);
     let ts_aliases = load_tsconfig_aliases(ws_root, &report);
@@ -286,7 +289,13 @@ pub fn build_or_refresh_full_index(ws_root: &Path, git_dir: &Path) -> Result<Per
         }
         if let Ok(src) = fs::read_to_string(&full_path) {
             let hash = *blake3::hash(src.as_bytes()).as_bytes();
-            let parsed = helper_graph.index_single_file(ws_root, &rel, &full_path, &src);
+            let parsed = helper_graph.index_single_file_with_fs(
+                ws_root,
+                &rel,
+                &full_path,
+                &src,
+                Some(&fs_idx),
+            );
             if let Some(old_entry) = idx.files.remove(&rel) {
                 remove_reverse_edges(&mut idx.reverse_imports, &rel, &old_entry.index);
             }
@@ -470,7 +479,11 @@ pub fn check_callers_using_index(
         }
         for (caller_rel, fname) in items {
             match dir_stats.get(&fname) {
-                None => to_remove.push(caller_rel),
+                None => {
+                    if !ws_root.join(&caller_rel).exists() {
+                        to_remove.push(caller_rel);
+                    }
+                }
                 Some(&(mtime, size)) => {
                     let unchanged = idx
                         .files
@@ -664,5 +677,62 @@ mod tests {
             load_index_cache(&git_dir),
             IndexLoadOutcome::Valid(_)
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transient_read_dir_failure_preserves_existing_callers_and_reports_breaks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+
+        struct PermsRestore(PathBuf);
+        impl Drop for PermsRestore {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let ws = tempfile::TempDir::new().unwrap();
+        let git_dir = ws.path().join(".git");
+        let lib_dir = ws.path().join("src/lib");
+        let callers_dir = ws.path().join("src/callers");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&callers_dir).unwrap();
+
+        let old_src = "export function calc(x: number) { return x; }\n";
+        let new_src = "export function calc(x: number, y: number) { return x + y; }\n";
+        fs::write(lib_dir.join("math.ts"), old_src).unwrap();
+        fs::write(
+            callers_dir.join("use_math.ts"),
+            "import { calc } from '../lib/math';\nexport const v = calc(1);\n",
+        )
+        .unwrap();
+
+        build_or_refresh_full_index(ws.path(), &git_dir).unwrap();
+
+        // Make `src/callers` traverse-only (`--x--x--x`): `fs::read_dir` fails with PermissionDenied,
+        // while `ws_root.join("src/callers/use_math.ts").exists()` still succeeds!
+        let _restore = PermsRestore(callers_dir.clone());
+        fs::set_permissions(&callers_dir, fs::Permissions::from_mode(0o111)).unwrap();
+        if fs::read_dir(&callers_dir).is_ok() {
+            // Running as root ignores 0o111 read restrictions; skip assertion in root container.
+            return;
+        }
+
+        fs::write(lib_dir.join("math.ts"), new_src).unwrap();
+        let breaks = check_callers_using_index(
+            ws.path(),
+            &git_dir,
+            "src/lib/math.ts",
+            new_src,
+            Some(old_src),
+        )
+        .unwrap();
+        assert_eq!(
+            breaks.len(),
+            1,
+            "transient read_dir failure must not drop existing caller nodes"
+        );
     }
 }

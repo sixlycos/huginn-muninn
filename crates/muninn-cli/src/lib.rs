@@ -4,7 +4,6 @@ pub mod autopilot;
 mod causal_cmd;
 pub mod cortex;
 mod diagnostic;
-pub mod eval_bench;
 mod handoff;
 mod hook;
 pub mod hugin_jit;
@@ -71,24 +70,25 @@ CAUSAL NERVOUS SYSTEM (3 INTUITIVE ACTIONS + REPO IMPACT REPLAY):
   muninn verify [FILES...] [--fast|--mutate] [--json]   Verify affected work or probe one Node test with --mutate
   muninn contract [list|check|twin|invariant|export] Dual-layer declarative repo contracts & counterfactual immunity
   muninn impact [--commits N] [--html FILE.html]     Replay your repo's real commits to measure token & test savings
-  muninn eval [--baseline] [--json]                  Run 6-real-repo cross-project memory & pipeline scorecard
+  muninn eval [--json]                               Run offline Markdown memory vault corpus evaluation
   muninn kernel [status|stop] [--json]               On-demand workspace micro-kernel (auto-exits to 0 MB after idle)
 
 COMMANDS & MEMORY (NO HOOKS REQUIRED):
   muninn guide                             Print the portable agent skill
   muninn replay PACK.json [BASELINE [CANDIDATE]] [--json]   Compare project hooks offline using trusted absolute binary paths
-  muninn demo [--html FILE.html]           Try parallel commands or an offline memory replay
+  muninn demo                              Measure parallel command batching offline (read-only)
   muninn run [--jobs N] [--limit BYTES] [--json] -- git status -sb ::: git log -1 --oneline
   muninn run --focus -- cargo check        Keep diagnostics and short verification summaries
   muninn run --receipt -- cargo test       Add a human-readable summary of command outcomes
   muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo test
   muninn remember [--global] KEY \"FACT\"    Save a project fact or explicitly share across projects
-  muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [WORDS...]
-  muninn recall --html FILE.html           Export recoveries and command history to a new file
+  muninn memory [status|search|show|upsert|brief-set|todo-done|pending|validate|migrate|eval]
+                                           Unified pure-Rust Markdown memory vault & invariant gates
+  muninn recall [--global] [--archived] [--limit N] [--json] [WORDS...]
   muninn cortex [list|search|pin|drop|prune|dashboard] Recall, audit & curate cross-project memories
   muninn archive [--global] KEY            Retire a manual fact and keep its history
-  Run and IDE hooks learn repeated project commands locally. MUNINN_LEARN=project limits
-  automatic reuse to this repo. MUNINN_LEARN=off disables automatic learning and recall.
+  Declarative memories live as Markdown cards in muninn-vault. MUNINN_LEARN=project limits
+  automatic pattern reuse to this repo; MUNINN_LEARN=off disables it.
 
 SETUP & AGENT HOOK INTEGRATION (CLAUDE CODE / CODEX / ANTIGRAVITY / ORCA):
   muninn auto list|status          Discover related tests or inspect this worktree's approvals
@@ -112,7 +112,7 @@ DAILY DEVELOPMENT & INSTANT UNDO:
 
 RULES, LANGUAGES & BRANCH PIN:
   muninn rules <list|stats>
-  muninn lang <list|detected|add <name>>
+  muninn lang <list|detected>
   muninn pin [\"<one-liner>\"|--show|--clear]  Pin <=120-char branch note at top of session blackbox",
         env!("CARGO_PKG_VERSION")
     );
@@ -348,16 +348,52 @@ fn run() -> Result<i32> {
     if args[0] == "run" {
         return runner::run(&args[1..]);
     }
+    if args[0] == "hook" {
+        let rest = &args[1..];
+        let harness = rest.first().map(String::as_str).unwrap_or("claude");
+        let mut explicit_ev = String::new();
+        let mut i = 1;
+        while i < rest.len() {
+            if rest[i] == "--event" && i + 1 < rest.len() {
+                explicit_ev = rest[i + 1].clone();
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        let mut raw = Vec::new();
+        let _ = io::stdin().read_to_end(&mut raw);
+        let muninn_home = resolve_muninn_home();
+        let resp =
+            handle_hook_command_full(harness, &explicit_ev, &raw, Path::new("."), &muninn_home);
+        if let Some(err_msg) = resp.stderr {
+            eprintln!("{err_msg}");
+        }
+        if !resp.stdout_json.is_null() {
+            println!("{}", serde_json::to_string(&resp.stdout_json)?);
+        }
+        return Ok(resp.exit_code);
+    }
     if args[0] == "guide" {
         ensure!(args.len() == 1, "Usage: muninn guide");
         print!("{}", include_str!("../../../skills/muninn/SKILL.md"));
         return Ok(0);
     }
     if args[0] == "demo" {
-        if args.len() == 1 {
-            measure_commands()?;
+        if args
+            .get(1)
+            .is_some_and(|a| matches!(a.as_str(), "-h" | "--help"))
+            && args.len() == 2
+        {
+            println!("Usage: muninn demo");
+            return Ok(0);
         }
-        return memory::demo_report(&args[1..]);
+        ensure!(args.len() == 1, "Usage: muninn demo");
+        measure_commands()?;
+        println!(
+            "Markdown vault memory: `muninn remember KEY \"FACT\"` / `muninn recall [WORDS...]`\nBatch commands: `muninn run --focus -- <cmd1> ::: <cmd2>`"
+        );
+        return Ok(0);
     }
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -380,15 +416,21 @@ fn run() -> Result<i32> {
                 print!("{}", shell_hook::render_shell_init_script(sh)?);
                 return Ok(0);
             }
-            if rest
-                .first()
-                .is_some_and(|a| matches!(a.as_str(), "memory" | "cortex"))
-            {
+            if rest.first().is_some_and(|a| a == "memory") {
+                return muninn_vault::cli::handle_memory_cli(&cwd, &rest[1..]);
+            }
+            if rest.first().is_some_and(|a| a == "cortex") {
                 return memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &rest[1..]);
+            }
+            if rest.iter().any(|a| matches!(a.as_str(), "--help" | "-h"))
+                || !h_args_need_git_dirty(rest)
+            {
+                return hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &[], rest);
             }
             let dirty = collect_git_dirty_files(&ws_root);
             hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &dirty, rest)
         }
+        "memory" => muninn_vault::cli::handle_memory_cli(&cwd, rest),
         "cortex" | "memory-hub" => memory_hub::handle_cortex_cli(&ws_root, &muninn_home, rest),
         "autopilot" => {
             let msg = autopilot::install_git_precommit_scaffold(&ws_root)?;
@@ -416,16 +458,14 @@ fn run() -> Result<i32> {
         "impact" => impact::handle_impact(&ws_root, git_repo.as_ref(), rest),
         "eval" => {
             let as_json = rest.iter().any(|a| a == "--json");
-            let use_baseline = rest.iter().any(|a| a == "--baseline");
-            let sc = if use_baseline {
-                eval_bench::evaluate_engine(&eval_bench::LegacyV05Engine)?
-            } else {
-                eval_bench::evaluate_engine(&hugin_jit::RefactoredHuginMuninnEngine)?
-            };
+            let root = muninn_vault::resolve_vault_root().context(
+                "未找到雾尼 Markdown 记忆库根目录（请设置 MUNINN_MEMORY_ROOT、在 ~/.muninn/vault.path 中指定路径，或初始化 ~/.muninn/vault）",
+            )?;
+            let rep = muninn_vault::eval::run_vault_corpus_eval(&root)?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&sc)?);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
-                println!("{}", eval_bench::format_scorecard_human(&sc));
+                println!("{}", muninn_vault::eval::format_vault_eval_human(&rep));
             }
             Ok(0)
         }
@@ -486,30 +526,6 @@ fn run() -> Result<i32> {
             let msg = run_uninstall(&ws_root, Some(&user_home), rest)?;
             println!("{msg}");
             Ok(0)
-        }
-
-        "hook" => {
-            let harness = rest.first().map(String::as_str).unwrap_or("claude");
-            let mut explicit_ev = String::new();
-            let mut i = 1;
-            while i < rest.len() {
-                if rest[i] == "--event" && i + 1 < rest.len() {
-                    explicit_ev = rest[i + 1].clone();
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            let mut raw = Vec::new();
-            let _ = io::stdin().read_to_end(&mut raw);
-            let resp = handle_hook_command_full(harness, &explicit_ev, &raw, &cwd, &muninn_home);
-            if let Some(err_msg) = resp.stderr {
-                eprintln!("{err_msg}");
-            }
-            if !resp.stdout_json.is_null() {
-                println!("{}", serde_json::to_string(&resp.stdout_json)?);
-            }
-            Ok(resp.exit_code)
         }
 
         "undo" => {
@@ -873,12 +889,6 @@ fn run() -> Result<i32> {
                         );
                     }
                 }
-                "sync" => {
-                    if !rest.iter().any(|a| a == "--quiet") {
-                        let rules = load_effective_rules(&muninn_home, Some(&ws_root));
-                        println!("Rules synced ({} active).", rules.len());
-                    }
-                }
                 "stats" => {
                     let rules = load_effective_rules(&muninn_home, Some(&ws_root));
                     println!(
@@ -903,7 +913,7 @@ fn run() -> Result<i32> {
                         scan.builtin_languages_found.join(", ")
                     );
                     println!(
-                        "Extended languages detected: {}",
+                        "Additional languages detected: {}",
                         if scan.extended_languages_found.is_empty() {
                             "none".to_string()
                         } else {
@@ -911,21 +921,12 @@ fn run() -> Result<i32> {
                         }
                     );
                 }
-                "add" => {
-                    let name = rest.get(1).context("Usage: muninn lang add <language>")?;
-                    let gdir = muninn_home.join("grammars");
-                    fs::create_dir_all(&gdir)?;
-                    println!(
-                        "Prepared local grammar plugin directory `{}` for `{name}`.\nNote: `muninn` hooks never make background network calls; place prebuilt `tree-sitter-{name}` shared library in `{}` or use `.muninn/rules.toml` regex rules immediately.",
-                        gdir.display(),
-                        gdir.display()
-                    );
-                }
-                _ => {
+                "list" => {
                     println!("Built-in static Tree-sitter languages (zero-config, zero-download):");
                     println!("  typescript, tsx, javascript, vue/svelte/astro (<script>), python, go, rust");
-                    println!("\nExtended / plugin-directory languages (`muninn lang add <name>` -> ~/.muninn/grammars):");
-                    println!("  c, cpp, java, csharp, kotlin, swift, dart, ruby, php, zig, solidity, lua, elixir, scala, haskell, ocaml, gleam, nim, clojure, erlang, r, julia, sql, graphql, protobuf, toml, yaml, dockerfile, terraform, nix, powershell, shell, css, scss, html");
+                }
+                other => {
+                    bail!("Unknown lang subcommand `{other}`. Usage: muninn lang [list|detected]")
                 }
             }
             Ok(0)
@@ -1058,6 +1059,28 @@ pub fn format_doctor_report(
     lines.join("\n")
 }
 
+fn h_args_need_git_dirty(args: &[String]) -> bool {
+    let mut saw_intent = false;
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" | "--staged" => return false,
+            "--dry-run" | "--plan" | "--quiet-on-pass" | "--json" => {}
+            tok if !saw_intent && muninn_protocol::cortex::IntentKind::parse(tok).is_some() => {
+                saw_intent = true;
+                if matches!(tok, "build" | "preview") {
+                    return false;
+                }
+            }
+            tok if !tok.starts_with('-') => {
+                // Explicit target file(s) supplied -> `handle_h_cli` uses explicit files, not `dirty_files`.
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 pub fn h_bin_main() -> ! {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().is_some_and(|a| a == "shell-init") {
@@ -1073,22 +1096,34 @@ pub fn h_bin_main() -> ! {
             }
         }
     }
+    let first = args.first().map(String::as_str);
+    let is_memory = first == Some("memory");
+    let is_cortex = first == Some("cortex");
+    if !is_memory && !is_cortex && args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        let dummy = PathBuf::from(".");
+        let _ = hugin_jit::handle_h_cli(&dummy, &dummy, &dummy, &[], &args);
+        process::exit(0);
+    }
+
     let wants_json = args.iter().any(|a| a == "--json");
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let git_repo = discover_git_repo(&cwd);
-    let ws_root = git_repo
-        .as_ref()
-        .map(|r| r.repo_top.clone())
-        .unwrap_or_else(|| cwd.clone());
-    let muninn_home = resolve_muninn_home();
-    let dirty = collect_git_dirty_files(&ws_root);
-    let action_res = if args
-        .first()
-        .is_some_and(|a| matches!(a.as_str(), "memory" | "cortex"))
-    {
-        memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &args[1..])
+    let action_res = if is_memory {
+        muninn_vault::cli::handle_memory_cli(&cwd, &args[1..])
     } else {
-        hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &dirty, &args)
+        let git_repo = discover_git_repo(&cwd);
+        let ws_root = git_repo
+            .as_ref()
+            .map(|r| r.repo_top.clone())
+            .unwrap_or_else(|| cwd.clone());
+        let muninn_home = resolve_muninn_home();
+        if is_cortex {
+            memory_hub::handle_cortex_cli(&ws_root, &muninn_home, &args[1..])
+        } else if !h_args_need_git_dirty(&args) {
+            hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &[], &args)
+        } else {
+            let dirty = collect_git_dirty_files(&ws_root);
+            hugin_jit::handle_h_cli(&ws_root, &cwd, &muninn_home, &dirty, &args)
+        }
     };
 
     let code = match action_res {

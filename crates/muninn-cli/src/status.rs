@@ -28,14 +28,6 @@ pub fn build_worktree_status(target_path: &Path) -> WorktreeStatusReport {
                     });
                 }
             }
-            let context = report.blackbox_preview.as_deref().unwrap_or_default();
-            if let Some(hint) = crate::memory::pending(&repo, context) {
-                report.blackbox_preview = Some(if context.is_empty() {
-                    hint
-                } else {
-                    format!("{context}\n\n{hint}")
-                });
-            }
             report
         }
         None => WorktreeStatusReport {

@@ -21,7 +21,6 @@ use muninn_protocol::cortex::{
 use muninn_recorder::git_store::discover_git_repo;
 
 use crate::cortex::CortexStore;
-use crate::eval_bench::{EvalEngine, ExecutionOutcome, SynthesizedOverview, SynthesizedStageView};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompileMode {
@@ -1397,7 +1396,6 @@ pub fn execute_pipeline(
     muninn_home: &Path,
     cache_dir: Option<&Path>,
     spec: &PipelineSpec,
-    injected_poison_flag: Option<(&str, &str)>,
 ) -> PipelineRunReport {
     let t0 = Instant::now();
     let git_repo = discover_git_repo(ws_root);
@@ -1424,14 +1422,7 @@ pub fn execute_pipeline(
                     let lex_ref = &lexicon;
                     let ldir_ref = local_cortex_dir.as_deref();
                     s.spawn(move || {
-                        execute_single_stage(
-                            stage,
-                            muninn_home,
-                            ldir_ref,
-                            ctx_ref,
-                            lex_ref,
-                            injected_poison_flag,
-                        )
+                        execute_single_stage(stage, muninn_home, ldir_ref, ctx_ref, lex_ref)
                     })
                 })
                 .collect();
@@ -1492,7 +1483,6 @@ fn execute_single_stage(
     local_dir: Option<&Path>,
     ctx: &ContextVector,
     lexicon: &LocalLexicon,
-    injected_poison_flag: Option<(&str, &str)>,
 ) -> (String, bool, bool, bool, String) {
     let base_clean_args = stage
         .fallback_args
@@ -1503,17 +1493,7 @@ fn execute_single_stage(
         .clone()
         .unwrap_or_else(|| stage.env.clone());
 
-    let mut run_args = stage.args.clone();
-    let mut has_poison = false;
-    if let Some((ptool, pflag)) = injected_poison_flag {
-        if (normalize_prog(&stage.program) == ptool
-            && (ptool != "node" || stage.args.iter().any(|a| a == "--test")))
-            || (ptool == "vitest" && stage.program.contains("vitest"))
-        {
-            insert_flags_before_targets(&mut run_args, &[pflag.to_string()]);
-            has_poison = true;
-        }
-    }
+    let run_args = stage.args.clone();
 
     let first = run_stage_process(
         &stage.cwd,
@@ -1566,7 +1546,7 @@ fn execute_single_stage(
         return (stage.stage_id.clone(), true, true, false, first.output);
     }
 
-    let can_fallback = has_poison || run_args != base_clean_args || stage.env != base_clean_env;
+    let can_fallback = run_args != base_clean_args || stage.env != base_clean_env;
     if can_fallback {
         let mut fallback = base_clean_args;
         if first.output.contains("SQLITE_BUSY")
@@ -1585,7 +1565,7 @@ fn execute_single_stage(
             stage.idle_timeout_ms.max(15_000),
         );
         if second.ok {
-            if !has_poison && !stage.speculative_genes.is_empty() {
+            if !stage.speculative_genes.is_empty() {
                 CortexStore::record_gene_rollback(
                     muninn_home,
                     local_dir,
@@ -1684,20 +1664,25 @@ fn run_stage_process(
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
     {
         let act = Arc::clone(&last_activity_ms);
         let start = t0;
+        let wake = wake_tx.clone();
         std::thread::spawn(move || {
             let bytes = drain_pipe_tracking_activity(stdout_pipe, start, &act, max_capture);
             let _ = out_tx.send(bytes);
+            let _ = wake.send(());
         });
     }
     {
         let act = Arc::clone(&last_activity_ms);
         let start = t0;
+        let wake = wake_tx;
         std::thread::spawn(move || {
             let bytes = drain_pipe_tracking_activity(stderr_pipe, start, &act, max_capture);
             let _ = err_tx.send(bytes);
+            let _ = wake.send(());
         });
     }
 
@@ -1708,19 +1693,29 @@ fn run_stage_process(
     };
     let hard_cap_ms = idle_limit_ms.saturating_mul(4).max(idle_limit_ms);
 
+    let mut poll_ms = 1u64;
     let status_opt = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {
                 let now_ms = t0.elapsed().as_millis() as u64;
                 let last_ms = last_activity_ms.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(last_ms) >= idle_limit_ms || now_ms >= hard_cap_ms {
+                let idle_elapsed = now_ms.saturating_sub(last_ms);
+                if idle_elapsed >= idle_limit_ms || now_ms >= hard_cap_ms {
                     kill_stage_process_group(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
-                std::thread::sleep(Duration::from_millis(8));
+                let rem_idle = idle_limit_ms.saturating_sub(idle_elapsed);
+                let rem_hard = hard_cap_ms.saturating_sub(now_ms);
+                let wait_ms = poll_ms.min(rem_idle).min(rem_hard).max(1);
+                if wake_rx.recv_timeout(Duration::from_millis(wait_ms)).is_ok() {
+                    // Pipe hit EOF -> child is exiting right now; re-check immediately without backoff!
+                    poll_ms = 1;
+                } else {
+                    poll_ms = (poll_ms * 2).min(16);
+                }
             }
             Err(_) => break None,
         }
@@ -1890,7 +1885,7 @@ pub fn handle_h_cli(
             "--json" => as_json = true,
             "-h" | "--help" => {
                 println!(
-                    "h — Zero-config adaptive pipeline & cross-project memory runner\n\nUSAGE:\n  h                       Auto-detect dirty changes and run fast check + affected tests\n  h check [FILES...]      Run synthesized static/type/lint checks\n  h test [FILES...]       Run pre-guards + affected tests with auto-heal protection\n  h build                 Run synthesized project build with learned runtime flags\n  h preview               Start local preview server interactively\n  h ship                  Run pre-release read-only verification (dangerous scripts fenced)\n  h memory [list|search]  Recall, audit & curate cross-project memories\n  h --dry-run [--json]    Preview synthesized pipeline without executing"
+                    "h — Zero-config adaptive pipeline & memory runner\n\nUSAGE:\n  h                       Auto-detect dirty changes and run fast check + affected tests\n  h check [FILES...]      Run synthesized static/type/lint checks\n  h test [FILES...]       Run pre-guards + affected tests with auto-heal protection\n  h build                 Run synthesized project build with learned runtime flags\n  h preview               Start local preview server interactively\n  h ship                  Run pre-release read-only verification (dangerous scripts fenced)\n  h memory <subcmd>       Query & update Markdown project memory vault\n  h cortex [list|search]  Recall, audit & curate cross-project error antibodies\n  h --dry-run [--json]    Preview synthesized pipeline without executing"
                 );
                 return Ok(0);
             }
@@ -1956,7 +1951,7 @@ pub fn handle_h_cli(
         return Ok(0);
     }
 
-    let report = execute_pipeline(ws_root, muninn_home, None, &spec, None);
+    let report = execute_pipeline(ws_root, muninn_home, None, &spec);
     if as_json {
         println!(
             "{}",
@@ -2022,115 +2017,6 @@ fn print_pipeline_preview(spec: &PipelineSpec) {
                 st.program,
                 st.args.join(" ")
             );
-        }
-    }
-}
-
-pub struct RefactoredHuginMuninnEngine;
-
-impl EvalEngine for RefactoredHuginMuninnEngine {
-    fn label(&self) -> &'static str {
-        "hugin-muninn-v2"
-    }
-
-    fn observe_failure_and_fix(
-        &self,
-        repo_root: &Path,
-        muninn_home: &Path,
-        failed_cmd: &[String],
-        stderr_text: &str,
-        fixed_cmd: &[String],
-    ) {
-        let local_dir = discover_git_repo(repo_root).map(|r| r.common_git_dir.join("muninn"));
-        let (ctx, lexicon) = extract_fingerprint_cached(repo_root, local_dir.as_deref());
-        CortexStore::observe_transition(
-            muninn_home,
-            local_dir.as_deref(),
-            &ctx,
-            &lexicon,
-            failed_cmd,
-            stderr_text,
-            fixed_cmd,
-        );
-    }
-
-    fn observe_success(&self, repo_root: &Path, muninn_home: &Path, cmd: &[String]) {
-        let local_dir = discover_git_repo(repo_root).map(|r| r.common_git_dir.join("muninn"));
-        let (ctx, lexicon) = extract_fingerprint_cached(repo_root, local_dir.as_deref());
-        CortexStore::observe_clean_success(muninn_home, local_dir.as_deref(), &ctx, &lexicon, cmd);
-    }
-
-    fn synthesize_plan(
-        &self,
-        repo_root: &Path,
-        muninn_home: &Path,
-        cache_dir: &Path,
-        intent: IntentKind,
-        changed_files: &[String],
-    ) -> SynthesizedOverview {
-        let spec = compile_pipeline(
-            repo_root,
-            muninn_home,
-            Some(cache_dir),
-            intent,
-            changed_files,
-        );
-        let stages = spec
-            .dag_layers
-            .into_iter()
-            .flatten()
-            .map(|st| SynthesizedStageView {
-                program: st.program,
-                args: st.args,
-                env: st.env,
-            })
-            .collect();
-        SynthesizedOverview {
-            stages,
-            blocked_dangerous: spec.blocked_dangerous_scripts,
-        }
-    }
-
-    fn recall_failure_hint(
-        &self,
-        repo_root: &Path,
-        muninn_home: &Path,
-        tool: &str,
-        stderr_text: &str,
-    ) -> Option<String> {
-        let local_dir = discover_git_repo(repo_root).map(|r| r.common_git_dir.join("muninn"));
-        let (ctx, _) = extract_fingerprint_cached(repo_root, local_dir.as_deref());
-        CortexStore::recall_prescription(muninn_home, local_dir.as_deref(), &ctx, tool, stderr_text)
-    }
-
-    fn execute_intent(
-        &self,
-        repo_root: &Path,
-        muninn_home: &Path,
-        cache_dir: &Path,
-        intent: IntentKind,
-        changed_files: &[String],
-        injected_poison_flag: Option<(&str, &str)>,
-    ) -> ExecutionOutcome {
-        let spec = compile_pipeline(
-            repo_root,
-            muninn_home,
-            Some(cache_dir),
-            intent,
-            changed_files,
-        );
-        let rep = execute_pipeline(
-            repo_root,
-            muninn_home,
-            Some(cache_dir),
-            &spec,
-            injected_poison_flag,
-        );
-        ExecutionOutcome {
-            ok: rep.ok,
-            healed_poison: !rep.healed_stages.is_empty(),
-            elapsed_ms: rep.elapsed_ms,
-            combined_output: rep.output_log,
         }
     }
 }

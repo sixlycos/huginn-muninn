@@ -578,10 +578,57 @@ fn is_pre_test_guard_segment(words: &[String]) -> bool {
             || lower.contains("sync-data"))
 }
 
+fn split_shell_subcommands(body: &str) -> Vec<&str> {
+    let bytes = body.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let sep_len = match bytes[i] {
+            b';' | b'\n' | b'\r' => 1,
+            b'&' if bytes.get(i + 1) == Some(&b'&') => 2,
+            b'|' if bytes.get(i + 1) == Some(&b'|') => 2,
+            b'|' => 1,
+            // Background `&`, excluding fd redirections like `2>&1` or `<&0`
+            b'&' if i == 0 || !matches!(bytes[i - 1], b'>' | b'<') => 1,
+            _ => 0,
+        };
+        if sep_len > 0 {
+            let seg = body[start..i].trim();
+            if !seg.is_empty() {
+                segments.push(seg);
+            }
+            i += sep_len;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    let tail = body[start..].trim();
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+    segments
+}
+
+fn segment_has_dangerous_operation(seg: &str) -> bool {
+    seg.contains("drizzle-kit push")
+        || seg.contains("drizzle-kit migrate")
+        || seg.contains("prisma migrate deploy")
+        || seg.contains("git push")
+        || seg.contains("npm publish")
+        || seg.contains("cargo publish")
+        || seg.contains("wrangler deploy")
+        || seg.contains(" --submit")
+        || seg.contains("\t--submit")
+        || seg.contains(" --apply")
+        || seg.contains("\t--apply")
+        || seg.contains("danger-")
+}
+
 pub fn is_dangerous_side_effect_script(name: &str, body: &str) -> bool {
     let n = name.to_ascii_lowercase();
     let b = body.to_ascii_lowercase();
-    let has_dry_run = b.contains("--dry-run");
 
     if matches!(
         n.as_str(),
@@ -601,20 +648,47 @@ pub fn is_dangerous_side_effect_script(name: &str, body: &str) -> bool {
         return true;
     }
 
-    if !has_dry_run
-        && (b.contains("drizzle-kit push")
-            || b.contains("drizzle-kit migrate")
-            || b.contains("prisma migrate deploy")
-            || b.contains("git push")
-            || b.contains("npm publish")
-            || b.contains("cargo publish")
-            || b.contains("wrangler deploy")
-            || b.contains(" --submit")
-            || b.contains(" --apply")
-            || b.contains("danger-"))
-    {
-        return true;
+    for seg in split_shell_subcommands(&b) {
+        if segment_has_dangerous_operation(seg) && !seg.contains("--dry-run") {
+            return true;
+        }
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dangerous_side_effect_script;
+
+    #[test]
+    fn dry_run_only_exempts_the_exact_subcommand_carrying_it() {
+        assert!(is_dangerous_side_effect_script(
+            "check",
+            "node check.mjs --dry-run && wrangler deploy"
+        ));
+        assert!(is_dangerous_side_effect_script(
+            "check",
+            "node check.mjs --dry-run || git push origin main"
+        ));
+        assert!(is_dangerous_side_effect_script(
+            "check",
+            "node check.mjs --dry-run; prisma migrate deploy"
+        ));
+        assert!(is_dangerous_side_effect_script(
+            "check",
+            "echo --dry-run | npm publish"
+        ));
+        assert!(
+            !is_dangerous_side_effect_script(
+                "verify-deploy",
+                "node check.mjs && wrangler deploy --dry-run"
+            ),
+            "subcommand that itself carries --dry-run remains safe"
+        );
+        assert!(
+            !is_dangerous_side_effect_script("verify-deploy", "wrangler deploy 2>&1 --dry-run"),
+            "2>&1 redirection inside a single --dry-run subcommand must stay grouped"
+        );
+    }
 }

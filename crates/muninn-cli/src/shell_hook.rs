@@ -78,9 +78,19 @@ pub fn resolve_pending_failure_on_success(repo: &GitRepoPaths, muninn_home: &Pat
     if !learning_allowed() || cmd.trim().is_empty() {
         return;
     }
+    let pending_path = repo.git_dir.join("muninn").join(PENDING_FAIL_FILE);
+    let has_pending = fs::symlink_metadata(&pending_path).is_ok_and(|m| m.is_file());
     let primary_tool = CortexStore::extract_primary_tool(cmd);
     if !CortexStore::is_known_build_or_test_tool(&primary_tool) {
         return;
+    }
+    if !has_pending {
+        let may_teach_clean_habit =
+            (primary_tool == "cargo" && cmd.contains("fmt") && cmd.contains("--check"))
+                || (primary_tool == "node" && cmd.contains("preview-local.mjs"));
+        if !may_teach_clean_habit {
+            return;
+        }
     }
     let local_dir = repo.common_git_dir.join("muninn");
     let (ctx, lexicon) = extract_fingerprint_cached(&repo.repo_top, Some(&local_dir));
@@ -89,24 +99,25 @@ pub fn resolve_pending_failure_on_success(repo: &GitRepoPaths, muninn_home: &Pat
         return;
     }
 
-    let pending_path = repo.git_dir.join("muninn").join(PENDING_FAIL_FILE);
-    if let Ok(bytes) = fs::read(&pending_path) {
-        let _ = fs::remove_file(&pending_path);
-        if let Ok(pending) = serde_json::from_slice::<PendingShellFailure>(&bytes) {
-            let age = Utc::now().timestamp() - pending.at_epoch_s;
-            if (0..=RECOVERY_WINDOW_SECS).contains(&age) {
-                let failed_tokens = shell_words_split(&pending.cmd);
-                if !failed_tokens.is_empty() {
-                    CortexStore::observe_transition(
-                        muninn_home,
-                        Some(&local_dir),
-                        &ctx,
-                        &lexicon,
-                        &failed_tokens,
-                        &pending.stderr_text,
-                        &fixed_tokens,
-                    );
-                    return;
+    if has_pending {
+        if let Ok(bytes) = fs::read(&pending_path) {
+            let _ = fs::remove_file(&pending_path);
+            if let Ok(pending) = serde_json::from_slice::<PendingShellFailure>(&bytes) {
+                let age = Utc::now().timestamp() - pending.at_epoch_s;
+                if (0..=RECOVERY_WINDOW_SECS).contains(&age) {
+                    let failed_tokens = shell_words_split(&pending.cmd);
+                    if !failed_tokens.is_empty() {
+                        CortexStore::observe_transition(
+                            muninn_home,
+                            Some(&local_dir),
+                            &ctx,
+                            &lexicon,
+                            &failed_tokens,
+                            &pending.stderr_text,
+                            &fixed_tokens,
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -236,12 +247,14 @@ _hugin_precmd() {
   local code=$?
   local mode="${MUNINN_LEARN:-1}"
   [[ "$mode" == "off" || "$mode" == "OFF" || "$mode" == "0" ]] && return
-  local hist_line hist_num last_cmd
+  local hist_line trimmed hist_num last_cmd
   hist_line=$(HISTTIMEFORMAT='' history 1)
-  hist_num=$(printf '%s' "$hist_line" | sed -n 's/^[ ]*\([0-9][0-9]*\).*/\1/p')
+  trimmed="${hist_line#"${hist_line%%[! ]*}"}"
+  hist_num="${trimmed%%[!0-9]*}"
   [[ -z "$hist_num" || "$hist_num" == "${_hugin_last_hist:-}" ]] && return
   _hugin_last_hist="$hist_num"
-  last_cmd=$(printf '%s' "$hist_line" | sed 's/^[ ]*[0-9][0-9]*[ ]*//')
+  last_cmd="${trimmed#"$hist_num"}"
+  last_cmd="${last_cmd#"${last_cmd%%[! ]*}"}"
   [[ -z "$last_cmd" ]] && return
   if (( code != 0 && code != 130 )); then
     if ! _hugin_is_diag "$last_cmd"; then

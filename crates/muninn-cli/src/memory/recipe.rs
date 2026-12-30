@@ -8,14 +8,6 @@ pub(super) struct Recipe {
     pub command: String,
 }
 
-impl Recipe {
-    pub fn shareable(&self) -> bool {
-        RECIPES
-            .iter()
-            .any(|(key, commands)| *key == self.key && commands.contains(&self.command.as_str()))
-    }
-}
-
 // Only literals from this table can cross the project boundary.
 const RECIPES: &[(&str, &[&str])] = &[
     (

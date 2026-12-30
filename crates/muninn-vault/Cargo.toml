@@ -1,0 +1,23 @@
+[package]
+name = "muninn-vault"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified pure-Rust Markdown memory vault, invariant gates, and sub-millisecond synonym recall for Muninn."
+
+[dependencies]
+aho-corasick.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+crc32fast.workspace = true
+globset.workspace = true
+memchr.workspace = true
+muninn-protocol = { path = "../muninn-protocol" }
+postcard.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

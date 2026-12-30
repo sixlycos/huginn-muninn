@@ -363,6 +363,30 @@ fn flood_both_pipes() {
             eprintln!("error: script ended with code 1");
             process::exit(1);
         }
+        Ok("unittest") => {
+            eprintln!(
+                "{}\nFAIL: test_round (prices.Amount) (amount='private')",
+                "=".repeat(70)
+            );
+            eprintln!(
+                "{}\nRan 1 test in 0.01s\n\nFAILED (failures=1)",
+                "detail\n".repeat(100)
+            );
+            process::exit(0);
+        }
+        Ok("sympy") => {
+            println!("____ tests/test_price.py:test_round ____");
+            println!(
+                "{}\n=== tests finished: 1 failed, in 0.01 seconds ===",
+                "detail\n".repeat(100)
+            );
+            process::exit(1);
+        }
+        Ok("sympy-masked") => {
+            println!("____ very/long/directory/with/more/nested/subdirectories/tests/test_price.py:test_round ____");
+            println!("tests finished: 1 passed, 1 exceptions,\nin 0.01 seconds");
+            process::exit(0);
+        }
         Ok("go") => {
             println!("--- FAIL: TestParse (0.10s)");
             println!("    parse_test.go:17: secret detail");
@@ -473,6 +497,66 @@ fn focus_keeps_the_test_and_panic_location_over_the_cargo_footer() {
             && !text.contains("rerun pass"),
         "{text}"
     );
+}
+
+#[test]
+fn focused_python_flow_stops_before_followup_and_preserves_child_status() {
+    for (fixture, child, exit, key, name) in [
+        (
+            "unittest",
+            0,
+            3,
+            "stderr",
+            "FAIL test_round (prices.Amount)",
+        ),
+        (
+            "sympy",
+            1,
+            1,
+            "stdout",
+            "FAIL test_round (tests/test_price.py)",
+        ),
+        (
+            "sympy-masked",
+            0,
+            3,
+            "stdout",
+            "FAIL test_round (very/long/",
+        ),
+    ] {
+        let dir = tempdir().unwrap();
+        let out = Command::new(BIN)
+            .current_dir(dir.path())
+            .env("MUNINN_RUN_FIXTURE", fixture)
+            .args(["run", "--flow", "--focus", "--json", "--limit", "64", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "flood_both_pipes",
+                "--nocapture",
+                ":then:",
+                "git",
+                "init",
+                "marker",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(exit));
+        let res: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let first = &res["results"][0];
+        assert_eq!(first["exit"], child);
+        let message = first[key].as_str().unwrap();
+        assert!(
+            message.starts_with(name) && message.len() <= 64,
+            "{message}"
+        );
+        assert!(!message.contains("private"));
+        if child == 0 {
+            assert_eq!(first["inconclusive"], true);
+        }
+        assert_eq!(res["skipped"], serde_json::json!([2]));
+        assert!(!dir.path().join("marker").exists());
+    }
 }
 
 #[test]

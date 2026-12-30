@@ -581,6 +581,16 @@ fn install_harness_hook(
 }
 
 pub fn run_uninstall(cwd: &Path, user_home: Option<&Path>, args: &[String]) -> Result<String> {
+    for a in args {
+        if !matches!(
+            a.as_str(),
+            "--all" | "--claude" | "--codex" | "--codex-workflow" | "--antigravity"
+        ) {
+            anyhow::bail!(
+                "Unknown uninstall flag `{a}`. Usage: muninn uninstall [--all|--claude|--codex|--codex-workflow|--antigravity]"
+            );
+        }
+    }
     let home = user_home
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_user_home);
@@ -1046,6 +1056,19 @@ mod tests {
         assert!(
             codex_after.get("hooks").is_none(),
             "codex legacy cm hook must be fully removed, got: {codex_after}"
+        );
+    }
+
+    #[test]
+    fn uninstall_rejects_unknown_flags_instead_of_silently_succeeding() {
+        let ws = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let err = run_uninstall(ws.path(), Some(home.path()), &["--cluade".to_string()])
+            .expect_err("typo flag `--cluade` must return error");
+        assert!(
+            err.to_string()
+                .contains("Unknown uninstall flag `--cluade`"),
+            "unexpected error: {err:#}"
         );
     }
 }

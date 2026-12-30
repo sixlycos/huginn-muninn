@@ -4,8 +4,7 @@ use std::path::Path;
 use muninn_protocol::PolyglotScanReport;
 use muninn_recorder::cochange::CochangeCache;
 
-use super::learned::{safe_path, source_path, test_path};
-use super::{recipe, target};
+use super::{recipe, safe_path, source_path, target, test_path};
 
 // Only surface known checks, never copy scripts, expressions or arbitrary YAML.
 fn ci_test(root: &Path) -> Option<(String, String)> {
@@ -110,9 +109,6 @@ pub(crate) fn first_check(root: &Path, scan: &PolyglotScanReport) -> Vec<String>
         lines.push(format!(
             "  Try from the root: muninn run --receipt -- {check}"
         ));
-        if root.join(".git").exists() && super::learned::learning_enabled() {
-            lines.push("  After two independent passes, find the command with `muninn recall --auto test`.".into());
-        }
     } else if lines.len() == 1 {
         lines.push(
             "  No supported root test or frequent file pair found yet. Nothing enabled.".into(),

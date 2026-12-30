@@ -6,6 +6,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use chrono::Utc;
@@ -18,6 +19,7 @@ const MAX_FOOTPRINT_VERIFIERS: usize = 256;
 const MAX_FILES_PER_FOOTPRINT: usize = 4096;
 const MAX_TRACE_FILE_BYTES: u64 = 1024 * 1024;
 const OVERFLOW_SENTINEL: &str = "__MUNINN_OVERFLOW__";
+static FOOTPRINT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const PYTHON_SITECUSTOMIZE: &str = r#"import atexit, importlib.machinery, importlib.util, os, sys
 _ROOT = os.environ.get("MUNINN_AUDIT_WS_ROOT", "")
@@ -299,10 +301,10 @@ impl DynamicFootprintStore {
             let _ = fs::create_dir_all(parent);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let tmp = p.with_extension(format!("tmp.{}", std::process::id()));
+            let seq = FOOTPRINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = p.with_extension(format!("tmp.{}.{seq}", std::process::id()));
             if fs::write(&tmp, bytes).is_ok() && fs::rename(&tmp, &p).is_err() {
-                let _ = fs::remove_file(&p);
-                let _ = fs::rename(&tmp, &p);
+                let _ = fs::remove_file(&tmp);
             }
         }
     }
@@ -389,8 +391,13 @@ impl DynamicFootprintStore {
 
         if self.entries.len() >= MAX_FOOTPRINT_VERIFIERS && !self.entries.contains_key(&verifier.id)
         {
-            if let Some(first_key) = self.entries.keys().next().cloned() {
-                self.entries.remove(&first_key);
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.updated_at_ms)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
             }
         }
         self.entries.insert(
@@ -736,4 +743,120 @@ pub fn harvest_confined_reads(ws_root: &Path, harness: Option<&AuditHarnessPaths
         }
     }
     verified.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
+
+    fn dummy_verifier(id: &str) -> AffectedVerifier {
+        AffectedVerifier {
+            id: id.to_string(),
+            kind: VerifierKind::StandaloneScript,
+            cwd_rel: ".".to_string(),
+            program: "node".to_string(),
+            args: vec!["test.mjs".to_string()],
+            reason: "test".to_string(),
+            cone_files: vec!["test.mjs".to_string()],
+        }
+    }
+
+    #[test]
+    fn footprint_store_evicts_oldest_updated_at_ms_not_alphabetical_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let graph = CausalWorkspaceGraph::build(dir.path());
+        let mut store = DynamicFootprintStore::default();
+
+        // Populate `"aaa-newest"` with a recent timestamp and `"zzz-oldest"` with `updated_at_ms = 10`
+        store.entries.insert(
+            "aaa-newest".to_string(),
+            FootprintEntry {
+                verifier_id: "aaa-newest".to_string(),
+                trigger_seeds: vec!["a.js".to_string()],
+                traced_files: vec!["a.js".to_string()],
+                updated_at_ms: 9_000_000,
+            },
+        );
+        store.entries.insert(
+            "zzz-oldest".to_string(),
+            FootprintEntry {
+                verifier_id: "zzz-oldest".to_string(),
+                trigger_seeds: vec!["z.js".to_string()],
+                traced_files: vec!["z.js".to_string()],
+                updated_at_ms: 10,
+            },
+        );
+        for i in 0..(MAX_FOOTPRINT_VERIFIERS - 2) {
+            let id = format!("mid-{i:04}");
+            store.entries.insert(
+                id.clone(),
+                FootprintEntry {
+                    verifier_id: id,
+                    trigger_seeds: vec!["m.js".to_string()],
+                    traced_files: vec!["m.js".to_string()],
+                    updated_at_ms: 50_000 + i as i64,
+                },
+            );
+        }
+        assert_eq!(store.entries.len(), MAX_FOOTPRINT_VERIFIERS);
+
+        assert!(store.record_passing_trace(
+            &dummy_verifier("script:incoming.mjs"),
+            vec!["incoming.mjs".to_string()],
+            &graph
+        ));
+        assert_eq!(store.entries.len(), MAX_FOOTPRINT_VERIFIERS);
+        assert!(
+            store.entries.contains_key("aaa-newest"),
+            "`aaa-newest` must survive eviction"
+        );
+        assert!(
+            !store.entries.contains_key("zzz-oldest"),
+            "`zzz-oldest` must be evicted"
+        );
+    }
+
+    #[test]
+    fn concurrent_dynamic_footprint_saves_never_clobber_tmp_or_delete_target() {
+        let dir = Arc::new(tempfile::TempDir::new().unwrap());
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let d = Arc::clone(&dir);
+            handles.push(thread::spawn(move || {
+                for iter in 0..25 {
+                    let mut store = DynamicFootprintStore::default();
+                    let id = format!("v-{t}-{iter}");
+                    store.entries.insert(
+                        id.clone(),
+                        FootprintEntry {
+                            verifier_id: id,
+                            trigger_seeds: vec!["a.ts".to_string()],
+                            traced_files: vec!["a.ts".to_string()],
+                            updated_at_ms: 1_000 + iter,
+                        },
+                    );
+                    store.save(d.path());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let target = DynamicFootprintStore::path(dir.path());
+        assert!(
+            target.is_file(),
+            "dynamic-footprints.json must remain intact"
+        );
+        let loaded = DynamicFootprintStore::load(dir.path());
+        assert_eq!(loaded.entries.len(), 1);
+        let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "no leaked .tmp files: {leftovers:?}");
+    }
 }

@@ -92,7 +92,6 @@ pub(super) fn edit_hint(
     scope: &str,
     paths: &[&str],
     original: Option<&HashMap<String, String>>,
-    track: bool,
 ) -> Option<String> {
     let edits = patch_lines(repo, ev);
     let prior = |rel: &str, raw: &str| {
@@ -113,7 +112,6 @@ pub(super) fn edit_hint(
         edits.as_ref(),
         &prior,
         original.is_none(),
-        track.then_some(scope),
     ) {
         return deliver(repo, home, ev, scope, note);
     }
@@ -236,8 +234,13 @@ pub(super) fn diff_hint(
     if !primary || scope.len() != 32 || !scope.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    regression::questions::delivery_check(repo, home, scope, &status.entries, scope_kind)
-        .or_else(|| regression::questions::deliver_gap(repo, home, scope, discovery?.note()))
+    let note = discovery?.note();
+    let token = blake3::hash(format!("discovery\0{scope}").as_bytes()).to_hex();
+    (note.len() <= 360
+        && !note.chars().any(char::is_control)
+        && !muninn_rules::local_safety::contains_secret(&note)
+        && memory::auto::turn::remember_notice(repo, home, &[token.as_str()]))
+    .then_some(note)
 }
 
 fn first_hint(

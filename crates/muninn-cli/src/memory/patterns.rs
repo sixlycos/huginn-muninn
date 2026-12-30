@@ -1,10 +1,6 @@
 //! A disposable worktree index and a separate, path-free count of repairs.
 //! Records are suggestions only. No learned text can become a rule or command.
-use super::{
-    auto,
-    learned::{mode, Mode},
-    store,
-};
+use super::{auto, mode, publish, Mode};
 use chrono::Utc;
 use muninn_recorder::git_store::GitRepoPaths;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -16,7 +12,7 @@ use std::{
 };
 
 const MAX: u64 = 512 * 1024;
-const WINDOW: i64 = 30 * super::book::DAY;
+const WINDOW: i64 = 30 * 86_400_000;
 
 pub(crate) fn digest(value: &str) -> u64 {
     u64::from_le_bytes(
@@ -114,7 +110,7 @@ pub(crate) fn update<T: Default + DeserializeOwned + Serialize>(
         return None;
     }
     if before != bytes {
-        store::publish(&dir.join(name), &bytes).ok()?;
+        publish(&dir.join(name), &bytes).ok()?;
     }
     Some(())
 }

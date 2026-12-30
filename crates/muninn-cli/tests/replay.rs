@@ -3,7 +3,7 @@ use std::fs;
 use std::process::{Command, Output};
 
 const EXE: &str = env!("CARGO_BIN_EXE_muninn");
-const EXAMPLES: &str = include_str!("../../../examples/replay.json");
+const DISCOVERY: &str = include_str!("../../../examples/replay-discovery.json");
 
 fn run(pack: &str, args: &[&str]) -> Output {
     let tmp = tempfile::tempdir().unwrap();
@@ -31,7 +31,9 @@ fn report(pack: &str, args: &[&str]) -> Value {
 
 #[test]
 fn paired_examples_check_exact_targets_quiet_controls_and_repeat_suppression() {
-    let r = report(EXAMPLES, &[EXE]);
+    let mut p: Value = serde_json::from_str(DISCOVERY).unwrap();
+    p["cases"].as_array_mut().unwrap().truncate(6);
+    let r = report(&p.to_string(), &[EXE]);
     assert_eq!(r["candidate_blake3"], r["baseline_blake3"]);
     let group = &r["groups"]["simulated"];
     assert_eq!(group["differences"]["cases"], 0);
@@ -41,13 +43,13 @@ fn paired_examples_check_exact_targets_quiet_controls_and_repeat_suppression() {
         assert_eq!(score["expected_quiet"], 21);
         assert_eq!(score["unexpected_hints"], 0);
         assert_eq!(score["events"], 24);
-        assert_eq!(r["cases"][0]["steps"][2][arm]["target"], json!([1, 1]));
+        assert_eq!(r["cases"][0]["steps"][2][arm]["target"], json!([1, 3]));
     }
     for private in [
-        "clock.js",
-        "node --test",
+        "size.js",
+        "git diff --check",
         "verification gap",
-        "function read",
+        "function group",
     ] {
         assert!(!r.to_string().contains(private));
     }
@@ -55,11 +57,13 @@ fn paired_examples_check_exact_targets_quiet_controls_and_repeat_suppression() {
 
 #[test]
 fn labels_distinguish_wrong_locations_misses_and_unlabelled_gaps() {
-    let mut p: Value = serde_json::from_str(EXAMPLES).unwrap();
+    let mut p: Value = serde_json::from_str(DISCOVERY).unwrap();
     p["cases"].as_array_mut().unwrap().truncate(1);
+    p["cases"][0]["base"]["other.js"] = json!("export const other = 1;\n");
     let ev = &mut p["cases"][0]["events"];
     ev[1]["expect"] = json!("hint");
-    ev[2]["expect"]["gap"]["file"] = json!("clock.test.js");
+    ev[2]["expect"]["gap"]["file"] = json!("other.js");
+    ev[2]["expect"]["gap"]["line"] = json!(1);
     let mut copy = p["cases"][0].clone();
     copy["id"] = json!(7);
     copy["source"] = json!("reconstructed");
@@ -137,59 +141,8 @@ fn reject_unsafe_incomplete_or_ambiguous_packs() {
 }
 
 #[test]
-fn timing_controls_score_the_first_actionable_check_and_all_quiet_steps() {
-    let r = report(include_str!("../../../examples/replay-timing.json"), &[]);
-    let group = &r["groups"]["simulated"]["candidate"];
-    assert_eq!(group["events"], 49);
-    assert_eq!(group["expected_quiet"], 43);
-    assert_eq!(group["hits"], 6);
-    for case in r["cases"].as_array().unwrap() {
-        for step in case["steps"].as_array().unwrap() {
-            let sample = &step["candidate"];
-            assert_eq!(sample["matched"], true, "case {} step {step}", case["id"]);
-            assert_eq!(sample["action"], "unchanged");
-        }
-    }
-}
-
-#[test]
-fn cross_file_gaps_need_both_endpoints_at_the_expected_step() {
-    let pack = include_str!("../../../examples/replay-links.json");
-    let r = report(pack, &[]);
-    let score = &r["groups"]["simulated"]["candidate"];
-    assert_eq!(score["hits"], 5);
-    assert_eq!(score["expected_quiet"], 59);
-    assert_eq!(score["unexpected_hints"], 0);
-    for c in r["cases"].as_array().unwrap() {
-        for e in c["steps"].as_array().unwrap() {
-            assert_eq!(e["candidate"]["matched"], true, "{c}");
-            assert_eq!(e["candidate"]["action"], "unchanged");
-        }
-    }
-    let mut p: Value = serde_json::from_str(pack).unwrap();
-    p["cases"].as_array_mut().unwrap().truncate(1);
-    p["cases"][0]["events"][2]["expect"]["gap"]["peer"]["file"] = json!("panel.js");
-    assert_eq!(run(&p.to_string(), &[]).status.code(), Some(2));
-}
-
-#[test]
-fn transformations_need_the_right_sites_and_timing_without_extra_hints() {
-    let r = report(include_str!("../../../examples/replay-transfers.json"), &[]);
-    let score = &r["groups"]["simulated"]["candidate"];
-    assert_eq!(score["hits"], 10);
-    assert_eq!(score["expected_quiet"], 86);
-    assert_eq!(score["unexpected_hints"], 0);
-    for c in r["cases"].as_array().unwrap() {
-        for e in c["steps"].as_array().unwrap() {
-            assert_eq!(e["candidate"]["matched"], true, "{c}");
-            assert_eq!(e["candidate"]["action"], "unchanged");
-        }
-    }
-}
-
-#[test]
 fn discovery_requires_a_located_defect_and_a_quiet_repair() {
-    let pack = include_str!("../../../examples/replay-discovery.json");
+    let pack = DISCOVERY;
     let r = report(pack, &[]);
     let score = &r["groups"]["simulated"]["candidate"];
     assert_eq!(

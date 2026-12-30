@@ -431,11 +431,27 @@ fn siblings(
 }
 
 // Only request already eligible files. Tree modes and sizes are checked
-// before reading any blob. Up to 24 OIDs fit in a single small stdin write.
+// before reading any blob. Fast in-process Git ODB lookup avoids spawning Git.
 pub(crate) fn previous(root: &Path, paths: &[&str]) -> Option<BTreeMap<String, Vec<u8>>> {
+    use crate::verify::git_odb::{lookup_head_regular_blobs_batch, OdbHeadLookup};
     use std::io::Write;
     if paths.is_empty() {
         return Some(BTreeMap::new());
+    }
+    match lookup_head_regular_blobs_batch(root, paths, MAX_FILES, 300 * 1024) {
+        OdbHeadLookup::Found(raw_map) => {
+            let mut result = BTreeMap::new();
+            for (path, raw) in raw_map {
+                if let Ok(text) = std::str::from_utf8(&raw) {
+                    if !text.contains('\0') && !contains_secret(text) {
+                        result.insert(path, raw);
+                    }
+                }
+            }
+            return Some(result);
+        }
+        OdbHeadLookup::NotInHead => return None,
+        OdbHeadLookup::UnsupportedFallback => {}
     }
     let info = local_git(root)
         .args(["--literal-pathspecs", "ls-tree", "-l", "-z", "HEAD", "--"])

@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,8 +167,18 @@ pub fn load_effective_rules(muninn_home: &Path, repo_root: Option<&Path>) -> Vec
 
 pub fn append_rule_to_toml(toml_path: &Path, rule: &RuleSpec) -> Result<()> {
     let mut file_data = if toml_path.is_file() {
-        let raw = fs::read_to_string(toml_path)?;
-        toml::from_str::<RulesFile>(&raw).unwrap_or_default()
+        let raw = fs::read_to_string(toml_path)
+            .with_context(|| format!("failed reading rules file {}", toml_path.display()))?;
+        if raw.trim().is_empty() {
+            RulesFile::default()
+        } else {
+            toml::from_str::<RulesFile>(&raw).with_context(|| {
+                format!(
+                    "refusing to overwrite corrupt rules TOML at {}",
+                    toml_path.display()
+                )
+            })?
+        }
     } else {
         RulesFile::default()
     };
@@ -182,6 +192,53 @@ pub fn append_rule_to_toml(toml_path: &Path, rule: &RuleSpec) -> Result<()> {
     if let Some(parent) = toml_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(toml_path, toml::to_string_pretty(&file_data)?)?;
+    let rendered = toml::to_string_pretty(&file_data)?;
+    let tmp = toml_path.with_extension(format!("toml.tmp.{}", std::process::id()));
+    fs::write(&tmp, rendered.as_bytes())?;
+    if let Err(err) = fs::rename(&tmp, toml_path) {
+        let _ = fs::remove_file(toml_path);
+        if let Err(err2) = fs::rename(&tmp, toml_path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err2).with_context(|| {
+                format!(
+                    "failed atomically updating {} (initial error: {err})",
+                    toml_path.display()
+                )
+            });
+        }
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use tempfile::TempDir;
+
+    use super::{append_rule_to_toml, builtin_default_rules};
+
+    #[test]
+    fn append_rule_to_toml_rejects_corrupt_non_empty_toml_without_clobbering_file() {
+        let dir = TempDir::new().unwrap();
+        let rules_path = dir.path().join("rules.toml");
+        let broken = "[[rules]\nid = \"user-handwritten-rule\"\nmessage = \"do not lose me\"\n";
+        fs::write(&rules_path, broken).unwrap();
+
+        let sample_rule = builtin_default_rules().into_iter().next().unwrap();
+        let res = append_rule_to_toml(&rules_path, &sample_rule);
+        assert!(res.is_err(), "corrupt non-empty rules.toml must return Err");
+        assert_eq!(
+            fs::read_to_string(&rules_path).unwrap(),
+            broken,
+            "corrupt rules.toml must remain completely untouched on parse failure"
+        );
+
+        // Empty file is allowed and initialized cleanly
+        let empty_path = dir.path().join("empty_rules.toml");
+        fs::write(&empty_path, "   \n").unwrap();
+        append_rule_to_toml(&empty_path, &sample_rule).unwrap();
+        assert!(fs::read_to_string(&empty_path)
+            .unwrap()
+            .contains(&sample_rule.id));
+    }
 }
