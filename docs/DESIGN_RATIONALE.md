@@ -4,7 +4,7 @@
 
 [英文首页](../README.md)和[中文首页](../README.zh-CN.md)都要让读者看见实际输入和返回值。一组全通过的测试只需展示退出码和通过数。测试失败时，读者需要知道哪个用例、哪一行出了问题。版本切换、权限和各编辑器的详细设置放在[安装指南](./ADE_SETUP.md)。
 
-记忆的例子可以用两个真实的 Cargo 项目验证。在项目 A 两次独立处理 `E0308`，给出错的表达式加上 `.to_owned()` 后分别复查通过。项目 B 再遇相同类型组合时，输出里会多一行历史提示。把期望类型换成 `i32`，提示消失。用 `cargo test --locked -p muninn-cli --test learning real_rust_recovery` 运行这个[回归用例](../crates/muninn-cli/tests/learning.rs)。
+记忆的例子可以用两个独立 Git 工作树与显式 `--global` 共享验证：工作树内自动共享同一 `muninn-vault` 项目目录，跨项目只在显式 `--global` 时可见，更新自动归档历史版本。用 `cargo test --locked -p muninn-cli --test memory` 运行[记忆回归用例](../crates/muninn-cli/tests/memory.rs)。
 
 评估精简效果时，先写下这段输出应该能回答什么问题，再数 token。[诊断曲线](../assets/diagnostics.svg)按每条命令的字节上限比较定位成功的样本数。[Git 预览曲线](../assets/git-preview.svg)列出完整可见行和输出 token，两者都无法单独说明目标定义是否还在。更新图表前先核对[评分规则与原始记录](./BENCHMARKS.md#version-050)。
 

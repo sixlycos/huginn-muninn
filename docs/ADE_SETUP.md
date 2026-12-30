@@ -15,13 +15,14 @@ For a new installation with stable Rust and Git, run the following in a terminal
 ```bash
 git clone https://github.com/sixlycos/huginn-muninn.git
 cd huginn-muninn
-cargo install --locked --path crates/muninn-cli --bin muninn
+cargo install --locked --path crates/muninn-cli
 muninn --version
+h --help
 muninn doctor
 muninn demo
 ```
 
-To build without installing, use `cargo build --release --locked`. The executables in `target/release` include the legacy `cm` alias. It prints a migration notice on stderr. `muninn doctor` reports old rules at `~/.cm/rules.toml` or `.cm/rules.toml`. It leaves those files in place.
+This installs `muninn`, the adaptive 1-letter runner `h`, and the transitional `cm` alias into `~/.cargo/bin`. To build without installing, use `cargo build --release --locked` (binaries live in `target/release`). The legacy `cm` alias prints a migration notice on stderr. `muninn doctor` reports old rules at `~/.cm/rules.toml` or `.cm/rules.toml` and leaves those files in place.
 
 ### Prebuilt downloads
 
@@ -59,7 +60,7 @@ Ask the agent to run `muninn guide` once when it needs the CLI. It prints this [
 
 Run checks at the Git root. `muninn run` sees its own exit codes. A native Codex shell event without an exit code only provides local usage evidence. Ordinary terminals outside the runner and hooks stay invisible. Updating a binary keeps the existing selection of handlers. The Codex project workflow requires a separate opt-in.
 
-Use `muninn recall --auto` to inspect learned facts or `muninn recall --html new-report.html` for a private offline snapshot. The file may include source paths. Set `MUNINN_LEARN=project` for repository-only learning or `MUNINN_LEARN=off` to disable automatic learning and retrieval in the CLI or IDE process. See [local data and sharing](../SECURITY.md).
+Use `muninn cortex list` to inspect cross-project toolchain genes or `muninn memory status` to inspect your Markdown memory vault (resolved via `MUNINN_MEMORY_ROOT`, `~/.muninn/vault.path`, or `~/.muninn/vault`). Set `MUNINN_LEARN=project` for repository-only learning or `MUNINN_LEARN=off` to disable automatic learning and retrieval in the CLI or IDE process. See [local data and sharing](../SECURITY.md).
 
 When enabled, `muninn hook` runs synchronously on demand and exits immediately:
 - **PreToolUse**: Stores a pure-Rust loose Git blob of the target file, classifies external drift since the last AI write, **denies once** with a content anchor if unmerged human/external edits are present so the agent re-reads before overwriting, warns once when a sibling Orca worktree has uncommitted edits to the same file, and checks strictly local destructive commands (never `git push`, `ssh`, or remote deploys).
@@ -136,14 +137,13 @@ Reference config: [`adapters/harnesses/antigravity/hooks.example.json`](../adapt
 
 ---
 
-## 4. Grammar Plugin Directory (`~/.muninn/grammars`)
+## 4. Built-in Static Tree-sitter Languages
 
-The binary includes Tree-sitter support for TypeScript, TSX, JavaScript, Python, Go, Rust, Astro frontmatter (`---`) and the executable `<script>` sections of Vue, Svelte and Astro files. Muninn also recognizes languages such as C++, Java and Swift in repository overviews and pattern rules. You can place prebuilt grammars for additional languages in `~/.muninn/grammars`.
+The binary includes built-in static Tree-sitter support for TypeScript, TSX, JavaScript, Python, Go, Rust, Astro frontmatter (`---`) and the executable `<script>` sections of Vue, Svelte and Astro files. Muninn also recognizes additional languages such as C++, Java and Swift in repository overviews and pattern rules.
 
 ```bash
-muninn lang list           # Show 7 built-in AST languages + extended languages
+muninn lang list           # Show built-in static Tree-sitter AST languages
 muninn lang detected       # Show languages found in the current repo
-muninn lang add java       # Prepare ~/.muninn/grammars/ for a local prebuilt tree-sitter-java library
 ```
 
 `muninn` never downloads grammars over the network during hook execution.

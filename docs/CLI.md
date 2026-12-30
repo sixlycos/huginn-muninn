@@ -12,6 +12,7 @@ See the [portable agent skill](../skills/muninn/SKILL.md), [IDE setup](./ADE_SET
 | `muninn verify --log HANDLE [--lines START:END]` | Read lines from a saved local failure log without rerunning the test command |
 | `muninn contract [list\|check\|twin\|invariant\|human-fix\|export]` | Inspect or evaluate declarative repo contracts (`.muninn/contracts.toml`, zero shell commands, sorted for conflict-free merges) and local suggestions |
 | `muninn impact [--commits N] [--html NEW_FILE.html] [--json]` | Replay recent non-merge Git commits against the local causal graph and export an offline interactive HTML savings report |
+| `muninn eval [--json]` | Run offline Markdown memory vault replay evaluation (loads `<vault>/.config/eval_cases.json` when present) |
 | `muninn kernel [status\|stop] [--json]` | Inspect or stop the per-repo on-demand micro-kernel (spawns automatically, exits to 0 MB after 10 minutes idle) |
 
 ### Reading verification evidence
@@ -154,6 +155,7 @@ muninn run --flow --focus -- cargo fmt --check ::: git diff --check :then: cargo
 ```
 
 - `--focus` uses 384 bytes by default. It can return just the exit status for a successful command, plus recognized summaries and warnings. It scans for diagnostics and failing tests before falling back to excerpts. Lines longer than 2,048 bytes skip recognition. Summaries can omit important details.
+- For Python's `unittest`, a run count followed by a failing verdict confirms a failure. For the SymPy runner, a named traceback and a failing summary must appear in the same stream. The preview can show up to three test names. Expected failures alone do not stop the flow. Preserve the test process's exit status whenever possible. A nested test run or a replayed report can look like a real failure.
 - `--receipt` enables `--focus` and adds a human-readable line counting successful, failed, incomplete, inconclusive and skipped **commands**, plus any historical hints actually shown. A hint does not prove that a repair worked. Choose either `--receipt` or `--json`.
 - An actual failure takes precedence over incomplete verification. Within each category the first nonzero exit in input order wins. A launch error yields 127, a missing process exit code yields 1. With **both** `--flow --focus`, a group that exits zero with recognized evidence of failure or no tests stops the flow with exit 3. The child exit stays zero. Unknown formats may supply only an exit code.
 
@@ -168,12 +170,8 @@ This narrow rule covers recognized assertions in diagnostics. Plain output and u
 | Command | Result |
 | --- | --- |
 | `muninn guide` | Print the agent skill without discovering a repo or installing anything |
-| `muninn demo` | Time two local commands and replay simulated IDE events in temporary projects |
+| `muninn demo` | Measure parallel command batching offline in temporary directories (read-only) |
 | `muninn replay PACK.json [BASELINE [CANDIDATE]] [--json]` | [Evaluate the project hook offline](./REPLAY.md) with optional trusted absolute binary paths. Reports event differences and label accuracy by source |
-| `muninn demo --html demo.html` | Create a stand-alone, interactive example with the same learning logic |
-| `muninn recall --html project.html` | Snapshot active local compiler recoveries and current and archived project command revisions |
-
-Choose a **new** HTML filename in an existing folder. Open the file locally. The example is synthetic. A project snapshot can reveal relative paths, diagnostic locations, dates and commands. It excludes manual notes, raw logs, source bytes, file hashes and pending candidates.
 
 ## First check
 
@@ -230,21 +228,30 @@ The [project workflow](./ADE_SETUP.md#openai-codex) sends one `systemMessage` at
 
 The snapshot reflects the moment the turn ended. A background test can finish later. Use `muninn auto status` for its current result. If a batch combines edits from several turns, only the worktree report takes credit. Successful checks are still quiet if storage is unavailable, and an unwritten result contributes no count.
 
-## Recall
+## Memory vault, cortex & recall
 
 | Command | Scope |
 | --- | --- |
-| `muninn recall [--auto] [--global] [--archived] [--limit N] [--json] [words...]` | Three active facts by default. All search terms must match. Limit 1–20. Use `--auto` for learned facts only, `--archived` for retired revisions only |
-| `muninn remember [--global] KEY "FACT"` | Save a decision of up to 160 characters. Reusing a key with different text archives the old revision |
-| `muninn archive [--global] KEY` | Retire a manual fact. An unshadowed shared fact may become visible again |
+| `muninn memory status` | Show project count plus active and superseded Markdown card totals |
+| `muninn memory search [--project DIR] [--json] QUERY` | Search active Markdown cards and one-pager clauses via the segmented v16 CSR index (0% superseded leakage) |
+| `muninn memory show [DIR/]SLUG` | Read a topic card with its `[decided]` vs `[verified]` state |
+| `muninn memory upsert --project DIR --slug SLUG --kind KIND --summary TEXT [...]` | Atomically write a card, optionally superseding and archiving an older slug (`--supersede OLD`) |
+| `muninn memory brief-set --project DIR --section <status\|decisions\|todos\|glossary> --content TEXT` | Atomically update one section of `MEMORY.md` within the 120-line cap |
+| `muninn memory todo-done [--project DIR] MATCH` | Remove matching completed item(s) from the one-pager todo section |
+| `muninn memory pending [--project DIR]` | List open todos across non-private active projects |
+| `muninn memory validate [--project DIR]` | Verify one-pager sections, 120-line cap, and core decision links |
+| `muninn memory migrate [--apply]` | Preview or strip legacy `auto:cards` blocks from `MEMORY.md` |
+| `muninn memory eval [--json]` | Run offline vault corpus evaluation (same engine as `muninn eval`) |
+| `muninn cortex [list\|search\|pin\|drop\|prune\|dashboard]` | Recall, audit, pin, prune, or export cross-project toolchain genes |
+| `muninn recall [--global] [--archived] [--limit N] [--json] [words...]` | Recall declarative notes stored in `muninn-vault` (3 active facts by default, limit 1–20; `--archived` for retired revisions) |
+| `muninn remember [--global] KEY "FACT"` | Save a declarative decision (up to 160 chars) as a Markdown card in `muninn-vault` |
+| `muninn archive [--global] KEY` | Retire a declarative note and keep its archive history |
 | `muninn pin ["note"\|--show\|--clear]` | Pin a branch note of up to 120 characters in this worktree |
 | `muninn status [--short\|--json] [--path WORKTREE]` | Read the [worktree handoff](./STATUS_SCHEMA.md). Short mode is silent when empty |
 
-Automatic learning uses [standard commands](../crates/muninn-cli/src/memory/recipe.rs) at a Git root. Use `MUNINN_LEARN=project` to keep learned evidence within the repository or `MUNINN_LEARN=off` to disable learning and automatic recall. Manual notes are independent and take priority. Hints are history. They never trigger edits, checks or retries.
+Vault root discovery checks `MUNINN_MEMORY_ROOT`, then `~/.muninn/vault.path` (single-line path with `~` expansion), then `~/.muninn/vault`. Configure optional local firewall rules (`forbidden_domains`, `forbidden_ssh_hosts`, `protected_private_dirs`, `blocked_ports`, `retired_slugs`, `outer_dirs`, `private_dirs`, `rule_reasons`) in `<vault>/.config/policy.json`, and optional `banned_words`, `exclude_dirs`, and `terminology_aliases` in `<vault>/.config/muninn.json`.
 
-Focused Cargo tests use a [project-only grammar](../crates/muninn-cli/src/memory/target.rs) of `cargo test [-p PACKAGE] --test NAME [--locked]`. Two independent passes within 30 days confirm a target. An observed shell event alone never confirms it. A failure or inconclusive result clears pending evidence. Each target has a separate history from the full suite. Use `muninn recall --auto test` to inspect it. Package names and test names stay in project memory and may appear in local HTML exports.
-
-Discovery supports conventional `tests/NAME.rs` files in root packages and explicitly listed Cargo workspace members. Globs, custom test declarations, filters and arbitrary arguments are outside this grammar. Missing targets leave active recall. Agent hints require a matching test filename, explicit `--test NAME` or a source/test link already learned from an edit. A general request for tests keeps the full-suite suggestion.
+Use `MUNINN_LEARN=project` to keep automatic toolchain pattern reuse within the repository or `MUNINN_LEARN=off` to disable it. Manual notes are independent and take priority. Hints are history and never trigger edits, checks or retries.
 
 ## Project tools
 
@@ -257,10 +264,10 @@ Discovery supports conventional `tests/NAME.rs` files in root packages and expli
 | `muninn doctor` | Inspect local Git, the Muninn home, legacy config and rules |
 | `muninn brief [paths...]` | Inspect subprojects, exports, import-bound callers and the branch pin |
 | `muninn check [files...] [--fast] [--json]` | Check code rules, caller signatures and affected subprojects. Fast mode skips subproject checks |
-| `muninn undo [steps\|cp-id]` and `muninn redo` | Change worktree files using saved file states or shadow checkpoints. Run only on request |
-| `muninn checkpoint [label]` and `muninn timeline` | Create or list shadow checkpoints without adding commits to your branch |
+| `muninn undo [steps\|cp-id]` and `muninn redo` | Restore worktree files using per-file blob ledger or pure-Rust Merkle checkpoints (preserving untouched mtimes). Run only on request |
+| `muninn checkpoint [label]` and `muninn timeline` | Create or list pure-Rust Merkle tree checkpoints without adding commits to your branch |
 | `muninn rules list\|stats` | Inspect active global and project rules |
-| `muninn lang list\|detected\|add NAME` | List built-ins, report detected languages or prepare the grammar directory |
+| `muninn lang list\|detected` | List built-ins or report detected languages |
 
 The legacy `cm` alias prints a deprecation warning. Use `muninn` for new integrations.
 

@@ -69,36 +69,9 @@ muninn recall --json test
 
 首次进入项目可在 Git 根目录运行 `muninn init`。只读预览会分析最近最多 300 次提交的文件名，跳过涉及 30 个以上文件的提交，并参考 GitHub Actions 单行检查和根清单。共同提交只说明文件有关联。确认权限和项目脚本后再运行建议。面向人的 `muninn run --receipt -- ...` 启用 `--focus` 并追加一行命令结果和实际展示的历史提示数，与 `--json` 互斥。Agent 正常检查继续用 `--focus`。
 
-### 正常开发时自动学习
+### Markdown 记忆库与自动模式索引
 
-在 Git 仓库根目录使用已接入的 IDE，或通过 `muninn run` 运行原本要执行的命令。普通终端中的其他活动不可见。没有证据时查询为空。用 `muninn recall --auto --json` 查看自动经验，`--archived` 查退役记录。无需专门执行命令来训练。
-
-| JSON 的 `evidence` | 证据与用途 |
-|---|---|
-| `passed` | Claude 成功事件、Antigravity 明确的零退出码或 `run` 成功。兼容项目可复用 |
-| `observed` | Codex Shell 只证明命令被使用过。仅本项目可见，不能覆盖已验证的命令 |
-| `recovery` | 一小时内同一检查从失败到通过，其间诊断指向的单个文件发生变化。只在当前项目保存路径和位置 |
-| `recheck` | 同一错误码和命令有两次独立恢复，可在兼容项目提示复查命令。两次还确认了相同类型对和改法时，才可复用该改法 |
-| `cochange` | 编辑时复用 Git 关联缓存。源文件与测试共同提交至少 5 次，且占该源文件计入统计的提交数至少 60%。只保留本项目的关联路径 |
-
-标准命令来自[固定列表](../crates/muninn-cli/src/memory/recipe.rs)，覆盖 Rust、Go、Python 和 Node.js。复用前再查项目清单。Node.js 还要匹配脚本、包管理器与锁文件。带任意参数或管道的命令不会进入自动记忆。收到建议仍应检查目标仓库的脚本及执行权限。
-
-项目内还支持 `cargo test [-p PACKAGE] --test NAME [--locked]`，只识别根包或显式工作区成员的常规 `tests/NAME.rs`。两次独立通过才确认，只有使用记录不计入。按包和测试名分别保存，不覆盖全量命令，不跨项目共享。新会话点名测试文件、`--test NAME` 或已有测试关联的源文件时，才会尝试提示。目标消失时停止推荐。
-
-命令在 30 天内获得两次独立证据才生效。同一会话或同一批次重复只算一次，已知失败清除该命令的待确认记录。新命令确认后替换旧版，重复使用不产生新版本。90 天未刷新或项目条件失效的本地经验只在归档查询中出现。项目与全局分别保留最多 64 条候选、64 条现行和 64 条历史记录，锁忙或数据损坏时跳过采集。
-
-默认在本机兼容项目间共享确认过的标准命令和复查经验。设置 `MUNINN_LEARN=project` 可关闭自动经验的跨项目读写，`MUNINN_LEARN=off` 可停用自动学习和自动经验召回。手写笔记和工作树交接独立生效。提示优先匹配错误码，再看文件及任务，歧义时静默。每次只补一条，自动经验不超过 120 字符，交接总预算 600 字符。
-
-### 如何验证一次修复
-
-1. `run` 或可信的失败事件提供唯一的编译诊断。雾尼只读取库内的安全相对路径，文件上限 300 KiB。失败记录按工作树、分支、HEAD 和命令隔离，Hook 另区分会话。项目最多保留 16 次近期失败。
-2. 文件变化后，同一命令在一小时内通过。直接执行会比较重试前后的内容摘要。Hook 同时有前后事件时也会核对。新会话可接手 `run` 失败，必须有匹配的前后事件。未复查的改动可见于 `status --short`。
-3. 只有在诊断所在语法表达式去掉一个[已知插入](../crates/muninn-cli/src/memory/repair.rs)，就能逐字节还原原文件的哈希时，才给改法命名。其他编辑仅建立文件与检查的关联。一次修复只能说明先后关系。
-4. 同项目两次独立验证后，兼容项目再遇匹配的诊断时，`--focus` 在预算内补一行，例如 `global history: x.to_owned()`。自动诊断提示要求错误码与常见类型对匹配。单独查询错误码时能看到历史证据。共享记录不含源码、文件路径、原始日志和测试名称。
-
-`recall --auto --json` 中，`repair.types`、`repair.edit` 和 `repair.site` 都是可选字段。`file_state` 只比较关联文件与通过那一刻的内容，取值 `same`、`changed` 或 `unavailable`，不代表整个工作树仍通过。共享记录不含现场位置。
-
-`muninn demo --html demo.html` 用临时项目模拟事件。`muninn recall --html project.html` 将当前项目的活跃编译恢复记录及命令版本导出为离线快照，含归档命令。两者只写全新的 HTML 文件。快照会显示相对路径，请在分享前检查。
+声明式项目与全局事实统一写入纯 Rust [Markdown 记忆库](../crates/muninn-vault/src/store.rs)（`muninn remember` / `muninn recall` / `muninn archive` 与 `muninn memory` 共享同一卡片真相源），终端与 Hook 失败到恢复的跨项目错误免疫走 `muninn cortex`（[`cortex.rs`](../crates/muninn-cli/src/cortex.rs)）。标准检查命令来自[固定列表](../crates/muninn-cli/src/memory/recipe.rs)，覆盖 Rust、Go、Python 和 Node.js；项目内单测目标识别 `cargo test [-p PACKAGE] --test NAME [--locked]`。设置 `MUNINN_LEARN=project` 可将自动模式索引限制在当前仓库，`MUNINN_LEARN=off` 停用自动模式记录。
 
 ### 可选的手写决策
 
